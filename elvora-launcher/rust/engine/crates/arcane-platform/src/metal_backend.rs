@@ -5,7 +5,7 @@
 //! submission; Part 6 adds the real Metal compiler, compute pipelines and texture readback. No
 //! second device or software shader substitute exists here.
 
-use crate::gpu::GpuError;
+use crate::gpu::{GpuError, Rgba8};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -669,11 +669,78 @@ pub struct MetalComputeRun {
     pub pixel: [u8; 4],
 }
 
+/// One completed offscreen render pass: the real command-buffer status, the number of draws
+/// submitted, and the RGBA8 pixels read back from the shared render target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetalFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub status: MetalCommandStatus,
+    pub draws: u32,
+}
+
+impl MetalFrame {
+    /// How many read-back texels differ from `color`.
+    pub fn pixels_other_than(&self, color: Rgba8) -> usize {
+        let texel = [color.r, color.g, color.b, color.a];
+        self.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel != texel)
+            .count()
+    }
+
+    /// The RGBA8 texel at `x`, `y` read back from the GPU, or `None` outside the target.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let index = usize::try_from(y * self.width + x).ok()? * 4;
+        Some([
+            self.pixels[index],
+            self.pixels[index + 1],
+            self.pixels[index + 2],
+            self.pixels[index + 3],
+        ])
+    }
+}
+
+/// One compiled render pipeline, cached for the life of the backend. The bring-up probe always
+/// uses the same vertex passthrough and uniform-colour fragment stage.
+struct MetalRenderPipeline {
+    pipeline: metal::RenderPipelineState,
+}
+
+/// The bring-up triangle's shaders. Position arrives already in clip space from the caller, so
+/// this is deliberately only a vertex passthrough and a uniform colour fragment stage.
+const TRIANGLE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertexOut {
+    float4 position [[position]];
+};
+
+vertex VertexOut triangle_vertex(const device float2 *positions [[buffer(0)]], uint vertex_id [[vertex_id]]) {
+    VertexOut out;
+    out.position = float4(positions[vertex_id], 0.0, 1.0);
+    return out;
+}
+
+fragment float4 triangle_fragment(constant float4 &color [[buffer(0)]]) {
+    return color;
+}
+"#;
+
 /// The engine's genuine Metal device. It is created once through [`MetalBackend::initialize`] and
 /// retained for the lifetime of the process that uses it.
 pub struct MetalBackend {
     device: metal::Device,
     shader_cache: Mutex<HashMap<String, Arc<MetalComputePipeline>>>,
+    render_cache: Mutex<Option<Arc<MetalRenderPipeline>>>,
+    render_pipeline_compiles: std::sync::atomic::AtomicU64,
 }
 
 impl MetalBackend {
@@ -693,7 +760,71 @@ impl MetalBackend {
         Ok(Self {
             device,
             shader_cache: Mutex::new(HashMap::new()),
+            render_cache: Mutex::new(None),
+            render_pipeline_compiles: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// How many times this backend actually compiled the bring-up render pipeline. A second
+    /// render with the same shaders must not increase it.
+    pub fn render_pipeline_compiles(&self) -> u64 {
+        self.render_pipeline_compiles
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Compile the bring-up render pipeline once per backend and reuse it. The cache stores the
+    /// real `MTLRenderPipelineState`; a compiler failure is returned, never a placeholder.
+    fn render_pipeline(&self) -> Result<Arc<MetalRenderPipeline>, GpuError> {
+        {
+            let cache = self
+                .render_cache
+                .lock()
+                .map_err(|_| GpuError::Shader("the Metal render cache is poisoned".to_owned()))?;
+            if let Some(pipeline) = cache.as_ref() {
+                return Ok(Arc::clone(pipeline));
+            }
+        }
+        let options = metal::CompileOptions::new();
+        let library = self
+            .device
+            .new_library_with_source(TRIANGLE_MSL, &options)
+            .map_err(|error| {
+                GpuError::Shader(format!("Metal rejected the triangle shader: {error}"))
+            })?;
+        let vertex = library
+            .get_function("triangle_vertex", None)
+            .map_err(|error| GpuError::Shader(format!("no triangle_vertex function: {error}")))?;
+        let fragment = library
+            .get_function("triangle_fragment", None)
+            .map_err(|error| GpuError::Shader(format!("no triangle_fragment function: {error}")))?;
+        let descriptor = metal::RenderPipelineDescriptor::new();
+        descriptor.set_vertex_function(Some(&vertex));
+        descriptor.set_fragment_function(Some(&fragment));
+        let attachment = descriptor.color_attachments().object_at(0).ok_or_else(|| {
+            GpuError::Shader("the render pipeline has no colour attachment 0".to_owned())
+        })?;
+        attachment.set_pixel_format(metal::MTLPixelFormat::RGBA8Unorm);
+        let pipeline = Arc::new(MetalRenderPipeline {
+            pipeline: self
+                .device
+                .new_render_pipeline_state(&descriptor)
+                .map_err(|error| {
+                    GpuError::Shader(format!(
+                        "Metal could not create the render pipeline: {error}"
+                    ))
+                })?,
+        });
+        self.render_pipeline_compiles
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut cache = self
+            .render_cache
+            .lock()
+            .map_err(|_| GpuError::Shader("the Metal render cache is poisoned".to_owned()))?;
+        if let Some(existing) = cache.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        *cache = Some(Arc::clone(&pipeline));
+        Ok(pipeline)
     }
 
     /// Compile one MSL source string with Apple's Metal compiler and build a real compute
@@ -1082,6 +1213,127 @@ impl MetalBackend {
             storage: spec.storage,
         })
     }
+
+    /// Draw one triangle into a fresh shared RGBA8 render target with a real Metal render pass,
+    /// wait for the command buffer and read every pixel back. This is a bring-up probe: it proves
+    /// the engine can encode and complete a render pass on the GPU without a window, a swap chain
+    /// or any title resource. It is not a presented frame.
+    pub fn render_triangle(
+        &self,
+        width: u32,
+        height: u32,
+        background: Rgba8,
+        vertices_ndc: [[f32; 2]; 3],
+        color: Rgba8,
+    ) -> Result<MetalFrame, GpuError> {
+        const MAX_DIMENSION: u32 = 16_384;
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(GpuError::InvalidSize(width, height));
+        }
+        let target = self.allocate_texture(&MetalTextureSpec {
+            texture_type: MetalTextureType::D2,
+            width,
+            height,
+            depth: 1,
+            mip_levels: 1,
+            array_length: 1,
+            sample_count: 1,
+            pixel_format: metal::MTLPixelFormat::RGBA8Unorm,
+            storage: MetalResourceStorage::Shared,
+            render_target: true,
+            shader_write: false,
+        })?;
+
+        let pipeline = self.render_pipeline()?;
+
+        let mut positions = [0f32; 6];
+        for (index, vertex) in vertices_ndc.iter().enumerate() {
+            positions[index * 2] = vertex[0];
+            positions[index * 2 + 1] = vertex[1];
+        }
+        let position_buffer = self.allocate_buffer(24, MetalResourceStorage::Shared)?;
+        write_shared(&position_buffer, &positions)?;
+
+        let colour = [
+            f32::from(color.r) / 255.0,
+            f32::from(color.g) / 255.0,
+            f32::from(color.b) / 255.0,
+            f32::from(color.a) / 255.0,
+        ];
+        let colour_buffer = self.allocate_buffer(16, MetalResourceStorage::Shared)?;
+        write_shared(&colour_buffer, &colour)?;
+
+        let queue = self.create_command_queue()?;
+        let pass = metal::RenderPassDescriptor::new();
+        let colour_attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
+            GpuError::Submission("the render pass has no colour attachment 0".to_owned())
+        })?;
+        colour_attachment.set_texture(Some(target.texture_ref()));
+        colour_attachment.set_load_action(metal::MTLLoadAction::Clear);
+        colour_attachment.set_store_action(metal::MTLStoreAction::Store);
+        colour_attachment.set_clear_color(metal::MTLClearColor::new(
+            f64::from(background.r) / 255.0,
+            f64::from(background.g) / 255.0,
+            f64::from(background.b) / 255.0,
+            f64::from(background.a) / 255.0,
+        ));
+
+        let command_buffer = queue.raw().new_command_buffer();
+        let encoder = command_buffer.new_render_command_encoder(pass);
+        encoder.set_render_pipeline_state(&pipeline.pipeline);
+        encoder.set_vertex_buffer(0, Some(position_buffer.buffer_ref()), 0);
+        encoder.set_fragment_buffer(0, Some(colour_buffer.buffer_ref()), 0);
+        encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+        encoder.end_encoding();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+        let status = MetalCommandStatus::from(command_buffer.status());
+        if !status.is_completed() {
+            return Err(GpuError::Submission(format!(
+                "the Metal render pass did not complete: {status:?}"
+            )));
+        }
+
+        let pixels_len = usize::try_from(width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(GpuError::InvalidSize(width, height))?;
+        let mut pixels = vec![0u8; pixels_len];
+        target.read_rgba8(&mut pixels)?;
+
+        Ok(MetalFrame {
+            width,
+            height,
+            pixels,
+            status,
+            draws: 1,
+        })
+    }
+}
+
+/// Copy a typed slice into a shared Metal buffer, checking the destination length first.
+fn write_shared<T: Copy>(buffer: &MetalBuffer, values: &[T]) -> Result<(), GpuError> {
+    let bytes = std::mem::size_of_val(values);
+    if bytes as u64 > buffer.len() {
+        return Err(GpuError::Resource(format!(
+            "a {bytes}-byte write does not fit a {}-byte buffer",
+            buffer.len()
+        )));
+    }
+    let pointer = buffer
+        .contents()
+        .ok_or_else(|| GpuError::Resource("the buffer is not CPU-visible".to_owned()))?;
+    // SAFETY: the destination is a CPU-visible Metal allocation of at least `bytes`, checked
+    // above, and `values` is a contiguous slice of `T`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), pointer.cast::<T>(), values.len());
+    }
+    Ok(())
 }
 
 fn validate_texture(spec: &MetalTextureSpec) -> Result<(), GpuError> {
@@ -1591,5 +1843,106 @@ kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
                 .expect("fence wait"),
             "the waiting queue never observed the signal"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_metal_render_pass_draws_a_triangle_offscreen() {
+        let backend = backend();
+        let compiles_before = backend.render_pipeline_compiles();
+        let frame = backend
+            .render_triangle(
+                64,
+                64,
+                Rgba8::BLACK,
+                [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                Rgba8::RED,
+            )
+            .expect("the render pass must complete");
+        assert_eq!(
+            backend.render_pipeline_compiles(),
+            compiles_before + 1,
+            "the first render compiles the pipeline once"
+        );
+        assert!(
+            frame.status.is_completed(),
+            "Metal status {:?}",
+            frame.status
+        );
+        assert_eq!(frame.draws, 1);
+        assert_eq!(
+            frame.pixel(32, 32),
+            Some([255, 0, 0, 255]),
+            "the triangle must cover the centre pixel"
+        );
+        assert_eq!(
+            frame.pixel(2, 2),
+            Some([0, 0, 0, 255]),
+            "the clear colour must survive outside the triangle"
+        );
+        assert_eq!(
+            frame.pixel(64, 0),
+            None,
+            "outside the target is not a pixel"
+        );
+
+        let second = backend
+            .render_triangle(
+                64,
+                64,
+                Rgba8::BLACK,
+                [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                Rgba8::RED,
+            )
+            .expect("the cached pipeline must render again");
+        assert_eq!(
+            backend.render_pipeline_compiles(),
+            compiles_before + 1,
+            "the second render must reuse the cached pipeline"
+        );
+        assert_eq!(
+            second, frame,
+            "the cached pipeline must render the same frame"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_metal_render_pass_covers_a_one_pixel_target() {
+        let backend = backend();
+        let frame = backend
+            .render_triangle(
+                1,
+                1,
+                Rgba8::BLACK,
+                [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]],
+                Rgba8::RED,
+            )
+            .expect("a one-pixel render pass must complete");
+        assert_eq!(frame.pixel(0, 0), Some([255, 0, 0, 255]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_metal_render_pass_keeps_the_clear_for_a_degenerate_triangle() {
+        let backend = backend();
+        let frame = backend
+            .render_triangle(8, 8, Rgba8::BLACK, [[0.0, 0.0]; 3], Rgba8::RED)
+            .expect("a degenerate triangle is still a completed pass");
+        assert_eq!(frame.pixels_other_than(Rgba8::BLACK), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_metal_render_pass_refuses_invalid_sizes() {
+        let backend = backend();
+        assert!(matches!(
+            backend.render_triangle(0, 64, Rgba8::BLACK, [[0.0, 0.0]; 3], Rgba8::RED),
+            Err(GpuError::InvalidSize(0, 64))
+        ));
+        assert!(matches!(
+            backend.render_triangle(16_385, 64, Rgba8::BLACK, [[0.0, 0.0]; 3], Rgba8::RED),
+            Err(GpuError::InvalidSize(16_385, 64))
+        ));
     }
 }

@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         [command] if command == "hello" => hello(),
         [command] if command == "selftest" => selftest(),
         [command] if command == "gpu-info" => gpu_info(),
+        [command] if command == "gpu-triangle" => gpu_triangle(),
         [command, path] if command == "inspect" => inspect(Path::new(path)),
         [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "xbox-map" => xbox_map(Path::new(path), rest),
@@ -52,6 +53,7 @@ fn usage() -> ExitCode {
         "usage: arcane hello\n       \
          arcane selftest\n       \
          arcane gpu-info   (initialise ARCANE's Metal device and report it)\n       \
+         arcane gpu-triangle   (render one offscreen triangle through Metal and read it back)\n       \
          arcane inspect <elf>\n       \
          arcane xbox <dump-folder-or-image>\n       \
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
@@ -122,6 +124,95 @@ fn gpu_info() -> ExitCode {
         serde_json::json!({
             "available": false,
             "backend": "metal",
+            "error": "Metal is only available on macOS",
+        })
+    );
+    ExitCode::FAILURE
+}
+
+/// Render ARCANE's own bring-up triangle through a real Metal render pass into an offscreen
+/// texture and read the pixels back. This is one counted frame and no presenter: no window, no
+/// drawable, no title content and no FPS claim.
+#[cfg(target_os = "macos")]
+fn gpu_triangle() -> ExitCode {
+    use arcane_platform::gpu::Rgba8;
+    match arcane_platform::gpu::MetalBackend::initialize() {
+        Ok(backend) => {
+            let device = backend.info().name.clone();
+            match backend.render_triangle(
+                64,
+                64,
+                Rgba8::BLACK,
+                [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                Rgba8::RED,
+            ) {
+                Ok(frame) => {
+                    let width = frame.width;
+                    let height = frame.height;
+                    let draws = frame.draws;
+                    let status = frame.status.label();
+                    let center = frame.pixel(32, 32).unwrap_or_default();
+                    let triangle_pixels = frame.pixels_other_than(Rgba8::BLACK);
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "available": true,
+                            "backend": "metal",
+                            "device": device,
+                            "width": width,
+                            "height": height,
+                            "frames": 1,
+                            "draws": draws,
+                            "status": status,
+                            "triangle_pixels": triangle_pixels,
+                            "center": center,
+                        })
+                    );
+                    // The 64x64 full-height NDC triangle covers exactly 1/8 of the target.
+                    if triangle_pixels != 512 || center != [255, 0, 0, 255] {
+                        eprintln!("the Metal render pass completed but the triangle is missing");
+                        return ExitCode::FAILURE;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "available": true,
+                            "backend": "metal",
+                            "device": device,
+                            "frames": 0,
+                            "error": error.to_string(),
+                        })
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": false,
+                    "backend": "metal",
+                    "frames": 0,
+                    "error": error.to_string(),
+                })
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_triangle() -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({
+            "available": false,
+            "backend": "metal",
+            "frames": 0,
             "error": "Metal is only available on macOS",
         })
     );
