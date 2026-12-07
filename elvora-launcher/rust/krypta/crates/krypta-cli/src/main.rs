@@ -3,7 +3,8 @@
 //! Commands are read-only. `scan` uses KRYPTA's ordered parallel worker map over the existing
 //! Xbox detectors; `inspect` and `hash` operate on one input.
 
-use krypta_core::{hash_file, VERSION};
+use krypta_assets::{extract, parse_bytes, ExtractOptions, Kinds};
+use krypta_core::{format_bytes, hash_file, VERSION};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,6 +13,8 @@ const USAGE: &str = "usage: krypta <command> [options]\n\
   hash <file>\n\
   inspect <path> [--json]\n\
   scan <path> [--jobs N] [--json]\n\
+  extract <archive.rpf> --out DIR [--limit BYTES] [--max-bytes BYTES]\n\
+          [--only mesh,rbf0,psi,meta,xml,raw] [--json]\n\
 \n\
 scan jobs default to available parallelism, capped at 8.";
 
@@ -159,6 +162,131 @@ fn command_scan(arguments: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn command_extract(arguments: &[String]) -> ExitCode {
+    let mut archive: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut limit = 0;
+    let mut max_bytes = 0;
+    let mut only: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        match argument.as_str() {
+            "--out" => {
+                let Some(value) = arguments.get(index + 1) else {
+                    return usage();
+                };
+                out = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--limit" => {
+                let Some(value) = arguments
+                    .get(index + 1)
+                    .and_then(|value| parse_bytes(value))
+                else {
+                    return usage();
+                };
+                limit = value;
+                index += 2;
+            }
+            "--max-bytes" => {
+                let Some(value) = arguments
+                    .get(index + 1)
+                    .and_then(|value| parse_bytes(value))
+                else {
+                    return usage();
+                };
+                max_bytes = value;
+                index += 2;
+            }
+            "--only" => {
+                let Some(value) = arguments.get(index + 1) else {
+                    return usage();
+                };
+                only = Some(value.clone());
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            value if value.starts_with('-') => return usage(),
+            value => {
+                if archive.is_some() {
+                    return usage();
+                }
+                archive = Some(PathBuf::from(value));
+                index += 1;
+            }
+        }
+    }
+    let (Some(archive), Some(out)) = (archive, out) else {
+        return usage();
+    };
+    let mut kinds = Kinds::all();
+    if let Some(only) = &only {
+        kinds = Kinds::none();
+        if !kinds.select(only) {
+            eprintln!("krypta: unknown kind list {only}");
+            return usage();
+        }
+    }
+    let options = ExtractOptions {
+        limit,
+        max_bytes,
+        kinds,
+    };
+    let report = match extract(&archive, &out, &options) {
+        Ok(report) => report,
+        Err(error) => return fail(error),
+    };
+    if json {
+        if let Err(error) = print_json(&report) {
+            return fail(error);
+        }
+    } else {
+        println!(
+            "{}: {} streams, {} inflated, {} unread",
+            report.archive,
+            report.streams,
+            format_bytes(report.inflated),
+            format_bytes(report.unread)
+        );
+        println!(
+            "wrote {} files, {} decoded{}",
+            report.files,
+            format_bytes(report.bytes),
+            if report.stopped {
+                " (stopped at --max-bytes)"
+            } else {
+                ""
+            }
+        );
+        println!("  {:<6} {:>7} files  {:>10}", "kind", "", "bytes");
+        for (kind, totals) in &report.by_kind {
+            println!(
+                "  {kind:<6} {:>7} files  {:>10}",
+                totals.files,
+                format_bytes(totals.bytes)
+            );
+        }
+        println!(
+            "  {} meshes carry a recovered asset name, {} blank streams skipped",
+            report.named, report.blank
+        );
+        println!("manifest written to {}", report.manifest);
+    }
+    for warning in &report.warnings {
+        eprintln!("krypta: {warning}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = arguments.split_first() else {
@@ -172,6 +300,7 @@ fn main() -> ExitCode {
         "hash" if rest.len() == 1 => command_hash(PathBuf::from(&rest[0])),
         "inspect" => command_inspect(rest),
         "scan" => command_scan(rest),
+        "extract" => command_extract(rest),
         _ => usage(),
     }
 }

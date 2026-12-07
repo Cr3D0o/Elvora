@@ -12,10 +12,14 @@ name = "krypta"
 path = "src/main.rs"
 
 [dependencies]
+krypta-assets = { path = "../krypta-assets" }
 krypta-core = { path = "../krypta-core" }
 krypta-xbox = { path = "../krypta-xbox" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+flate2 = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

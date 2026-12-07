@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "captured_at": "2026-12-07",
+  "provenance": "Observed on the machine below with release binaries built from this checkout. One-machine measurements, not universal claims. No game data is committed.",
+  "machine": {
+    "model": "Mac15,3",
+    "chip": "Apple M3",
+    "memory_gib": 8,
+    "os": "macOS 27.2.1",
+    "os_build": "26B131",
+    "architecture": "arm64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "archive": {
+    "path": "/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf",
+    "bytes": 481544304,
+    "sha256": "e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c"
+  },
+  "commands": {
+    "xbox_extract": "./target/release/xbox-extract <archive> --out <dir>",
+    "krypta_extract": "./target/release/krypta extract <archive> --out <dir>"
+  },
+  "result": {
+    "decoded_files": 21918,
+    "files_including_manifest": 21919,
+    "decoded_bytes": 303430691,
+    "decoded_mib": 289.4,
+    "manifest_bytes": 1250608,
+    "manifest_sha256": "165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338",
+    "by_kind": {
+      "mesh": {"files": 2672, "bytes": 162.2, "unit": "MiB"},
+      "meta": {"files": 15767, "bytes": 23.5, "unit": "MiB"},
+      "psi": {"files": 2217, "bytes": 32.7, "unit": "MiB"},
+      "rbf0": {"files": 1262, "bytes": 71.0, "unit": "MiB"}
+    },
+    "named_meshes": 2664,
+    "blank_streams": 0,
+    "parity": {
+      "manifest_byte_equal": true,
+      "manifest_sha256_equal": true,
+      "decoded_file_count_equal": true,
+      "tree_diff_clean": true
+    }
+  },
+  "paired_run": {
+    "method": "Fresh output directories, existing tool first then KRYPTA, each under /usr/bin/time -l; one clean pair after a sequence of repeated measurements.",
+    "xbox_extract": {
+      "wall_seconds": 17.76,
+      "user_seconds": 7.64,
+      "sys_seconds": 2.85,
+      "max_rss_bytes": 137183232,
+      "files_per_second": 1234.1,
+      "mib_per_second": 16.29
+    },
+    "krypta_extract": {
+      "wall_seconds": 17.95,
+      "user_seconds": 7.64,
+      "sys_seconds": 2.83,
+      "max_rss_bytes": 238026752,
+      "files_per_second": 1221.1,
+      "mib_per_second": 16.12
+    },
+    "wall_speedup_xbox_over_krypta": 0.99,
+    "note": "CPU time was identical; no stable speedup, memory improvement or 2x claim."
+  },
+  "final_pair": {
+    "method": "Final run-baseline.sh --full --json after the test, dependency and JSON changes; fresh outputs.",
+    "xbox_extract": {
+      "wall_seconds": 10.30,
+      "user_seconds": 7.07,
+      "sys_seconds": 2.05,
+      "max_rss_bytes": 339296256,
+      "files_per_second": 2128.2,
+      "mib_per_second": 28.10
+    },
+    "krypta_extract": {
+      "wall_seconds": 10.38,
+      "user_seconds": 7.00,
+      "sys_seconds": 1.96,
+      "max_rss_bytes": 342294528,
+      "files_per_second": 2111.7,
+      "mib_per_second": 27.88
+    },
+    "wall_speedup_xbox_over_krypta": 0.99,
+    "parity": {
+      "manifest_sha256_equal": true,
+      "decoded_file_count_equal": true,
+      "tree_equal": true
+    },
+    "note": "Essentially equal wall time and peak RSS; no speedup or memory improvement."
+  },
+  "additional_pair": {
+    "method": "run-baseline.sh --full --json after the harness CPU parser was corrected; same archive and defaults, fresh outputs.",
+    "xbox_extract": {
+      "wall_seconds": 10.31,
+      "user_seconds": 7.14,
+      "sys_seconds": 1.97,
+      "max_rss_bytes": 361218048
+    },
+    "krypta_extract": {
+      "wall_seconds": 13.96,
+      "user_seconds": 7.31,
+      "sys_seconds": 2.28,
+      "max_rss_bytes": 178536448
+    },
+    "parity": {
+      "manifest_sha256_equal": true,
+      "decoded_file_count_equal": true,
+      "tree_equal": true
+    },
+    "note": "The direction of the wall-time and RSS differences changed between paired runs. This reinforces that the observations are not a stable speed or memory result."
+  },
+  "unreproduced_first_pair": {
+    "xbox_extract_wall_seconds": 10.52,
+    "krypta_extract_wall_seconds": 8.94,
+    "note": "The first pair was faster for KRYPTA, but later runs and repeated measurements did not reproduce that difference. Not used as a performance claim."
+  },
+  "rss_observations_bytes": {
+    "xbox_extract": [137183232, 234520576, 277528576, 305971200, 361218048, 397787136, 437059584],
+    "krypta_extract": [178536448, 238026752, 282066944, 344260608, 353746944, 448806912],
+    "note": "Different runs and system states; not a controlled memory benchmark."
+  }
+}

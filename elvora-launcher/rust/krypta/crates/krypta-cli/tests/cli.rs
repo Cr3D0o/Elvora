@@ -1,4 +1,7 @@
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use serde_json::Value;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -11,6 +14,37 @@ fn scratch(name: &str) -> PathBuf {
 
 fn krypta() -> Command {
     Command::new(env!("CARGO_BIN_EXE_krypta"))
+}
+
+fn synthetic_xml_archive() -> Vec<u8> {
+    let mut archive = vec![0u8; 0x80];
+    archive[0..4].copy_from_slice(b"9FPR");
+    archive[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+    archive[8..12].copy_from_slice(&0x60u32.to_le_bytes());
+    archive[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    archive[0x10..0x18].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+    archive[0x18..0x1C].copy_from_slice(&0x0004_7A00u32.to_le_bytes());
+    archive[0x1C..0x20].copy_from_slice(&0x150u32.to_le_bytes());
+    archive[0x20..0x24].copy_from_slice(&0x0001_0006u32.to_le_bytes());
+    archive[0x24..0x28].copy_from_slice(&3u32.to_le_bytes());
+    archive[0x28..0x2C].copy_from_slice(&0xD980_04D5u32.to_le_bytes());
+    archive[0x2C..0x30].copy_from_slice(&0x0009_0F01u32.to_le_bytes());
+    archive[0x30..0x34].copy_from_slice(&0x10u32.to_le_bytes());
+    archive[0x40..0x50].copy_from_slice(&[
+        0x5f, 0x08, 0xda, 0xab, 0xec, 0xbd, 0xd4, 0x02, 0x58, 0xc3, 0x51, 0x68, 0x07, 0x02, 0x4c,
+        0x24,
+    ]);
+    archive[0x50..0x60].copy_from_slice(&[0xAB; 16]);
+    while archive.len() % 16 != 0 {
+        archive.push(0);
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(b"<?xml version=\"1.0\"?><synthetic/>")
+        .unwrap();
+    archive.extend_from_slice(&encoder.finish().unwrap());
+    archive.extend_from_slice(&[0u8; 16]);
+    archive
 }
 
 #[test]
@@ -81,6 +115,68 @@ fn inspect_json_returns_a_detection() {
             .as_str()
             .is_some_and(|format| format.contains("XML"))));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extract_synthetic_archive_raw_json() {
+    let root = scratch("extract-synthetic");
+    let archive = root.join("synthetic.rpf");
+    std::fs::write(&archive, synthetic_xml_archive()).unwrap();
+    let out = root.join("out");
+    let output = krypta()
+        .arg("extract")
+        .arg(&archive)
+        .arg("--out")
+        .arg(&out)
+        .arg("--only")
+        .arg("raw")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["files"], 1);
+    assert_eq!(value["by_kind"]["raw"]["files"], 1);
+    assert_eq!(value["by_kind"]["raw"]["bytes"], 33);
+    assert!(out.join("raw").is_dir());
+    assert!(out.join(value["manifest"].as_str().unwrap()).is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extract_rejects_a_non_rpf9_file() {
+    let root = scratch("extract-not-rpf9");
+    let path = root.join("not-an-archive.rpf");
+    std::fs::write(&path, b"not an RPF9 archive").unwrap();
+    let output = krypta()
+        .arg("extract")
+        .arg(&path)
+        .arg("--out")
+        .arg(root.join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not an RPF9 archive"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extract_help_and_bad_kind_list_exit_codes() {
+    let help = krypta().arg("extract").arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("extract <archive.rpf>"));
+
+    let bad = krypta()
+        .arg("extract")
+        .arg("archive.rpf")
+        .arg("--out")
+        .arg("out")
+        .arg("--only")
+        .arg("not-a-kind")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown kind list"));
 }
 
 #[test]

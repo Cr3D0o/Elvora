@@ -1,8 +1,9 @@
 # KRYPTA baseline
 
 This directory preserves the audit and reproducible measurements for the existing Elvora
-Toolkit and the first KRYPTA CLI increment. It is deliberately separate from the launcher's
-release notes: these are one-machine observations, not universal performance claims.
+Toolkit and the KRYPTA CLI increments, including RPF9 extraction. It is deliberately separate
+from the launcher's release notes: these are one-machine observations, not universal
+performance claims.
 
 No game data is stored in this repository.
 
@@ -159,12 +160,40 @@ FAIL: sce_module/*.prx was not found in: /private/tmp/elvora-gta5-relink/source.
 
 This is a real unsupported case in the installed Toolkit, not a KRYPTA success.
 
+## KRYPTA RPF9 extraction increment
+
+KRYPTA now has a real RPF9 extraction path: `krypta extract <archive.rpf> --out DIR`. It reuses
+the existing `xbox-detect` carver and decoders, preserves the existing naming, joining, blank
+stream, collision, manifest and default-kind rules, and writes the same `meshes/`, `meta/`,
+`psi/`, `xml/`, `rbf0/` and optional `raw/` trees. It does not overwrite-protect an existing
+output tree; like the existing extractor, it replaces files with the same names.
+
+On the 481,544,304-byte GTA VI `data.rpf`, both tools produced **21,918 decoded files**
+(21,919 files including `manifest.tsv`) and **303,430,691 decoded bytes**. The manifests were
+byte-for-byte identical (`cmp`, 1,250,608 bytes each), both with SHA-256
+`165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338`; `diff -qr` reported no
+differences.
+
+The final paired run, after the test and harness fixes (fresh output directories, same defaults):
+
+| Tool | Wall | User | Sys | Peak RSS | Files/s | MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Existing `xbox-extract` | 10.30 s | 7.07 s | 2.05 s | 339,296,256 B | 2,128.2 | 28.10 |
+| KRYPTA `extract` | 10.38 s | 7.00 s | 1.96 s | 342,294,528 B | 2,111.7 | 27.88 |
+
+Files/s and MiB/s use the 21,918 decoded files and 303,430,691 decoded bytes; wall time includes
+reading the archive, inflating, decoding and writing. Peak RSS was noisy across runs, so this table
+is not evidence of a memory improvement. Two earlier paired runs measured 17.76/17.95 s and
+10.31/13.96 s; the direction of both wall and RSS differences changed between pairs. An unpaced
+pair measured 10.52 s for the existing tool and 8.94 s for KRYPTA, but repeated runs did not
+reproduce that difference. **No stable speedup or 2× result is claimed.** The exact parity is a
+same-logic port, not an independent semantic oracle.
+
 ## KRYPTA first increment
 
 The first KRYPTA CLI increment is a read-only file/folder scanner. It reuses the existing
-`xbox-detect` readers and parallelises inspection; it does **not** carve or extract RPF9 and does
-**not** replace the PS5 relinker. The measurement below is therefore an identification only
-comparison, not an archive-processing comparison.
+`xbox-detect` readers and parallelises inspection; it does **not** replace the PS5 relinker. The
+measurement below is an identification-only comparison, not an archive-processing comparison.
 
 Twenty-one warm runs per command in randomized order; reproduce with
 `python3 benchmarks/krypta/scan-medians.py --json-out /tmp/krypta-scan.json`. The script runs
@@ -178,7 +207,7 @@ peak RSS:
 
 Both tools found the same PvZ file count (157) and the same AppleDouble/symlink skips (191
 sidecars, 1 other entry). KRYPTA's single-file scan identifies `data.rpf` as a high-confidence
-RPF9 archive, but it cannot enumerate that archive. Earlier 21-run batches measured
+RPF9 archive; extraction is measured separately above. Earlier 21-run batches measured
 0.99–1.07× on PvZ and 0.95–1.07× on GTA VI, so the small lead is not stable; no speedup,
 lower-memory result or 2× target has been demonstrated.
 
@@ -200,9 +229,13 @@ cd elvora-launcher/rust
 ### Xbox extraction
 
 ```sh
-rm -rf /tmp/elvora-extract-1
+rm -rf /tmp/elvora-extract-1 /tmp/krypta-extract-1
 /usr/bin/time -l ./target/release/xbox-extract \
   "/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf" --out /tmp/elvora-extract-1
+/usr/bin/time -l ./target/release/krypta extract \
+  "/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf" --out /tmp/krypta-extract-1
+cmp /tmp/elvora-extract-1/manifest.tsv /tmp/krypta-extract-1/manifest.tsv
+diff -qr /tmp/elvora-extract-1 /tmp/krypta-extract-1
 ```
 
 ### PvZ PS5 relink
@@ -239,16 +272,17 @@ cd "$TMP/source"
 ## Accuracy checks
 
 - The real GTA VI archive passed all 8 RPF9 header checks.
-- Extraction produced exactly 21,918 decoded files and a manifest SHA-256 for the observed
-  output. Only one extraction run was made; repeatability was not tested, and this is not an
-  independent semantic oracle.
+- Extraction produced exactly 21,918 decoded files. KRYPTA's tree, file bytes and
+  `manifest.tsv` matched `xbox-extract` exactly on the real archive. This is a same-logic port,
+  not an independent semantic oracle, and it does not validate every decoded byte against the
+  original game's intent.
 - The PvZ relink produced 10 files; two independent runs matched byte-for-byte by SHA-256.
 - The GTA V failure was reproduced with the exact unsupported-instruction text above.
 - PS5 outputs were not executed as games. No frame, gameplay or runtime-compatibility claim is
   made.
-- Xbox extraction was not compared against a separate reference extractor; the existing
-  Toolkit has no such reference for this RPF9 path. Counts and manifest are self-consistency
-  checks only.
+- Xbox extraction was not compared against an independent reference extractor; the existing
+  Toolkit has no such reference for this RPF9 path. The KRYPTA comparison is against the
+  same-logic `xbox-extract` implementation, not an independent semantic oracle.
 
 ## Reproduce
 
@@ -260,9 +294,9 @@ separately by `scan-medians.py`, so the preserved harness keeps its single-run b
 benchmarks/krypta/run-baseline.sh --light
 ```
 
-Full mode adds the 21,918-file extraction and both PS5 relink cases. It is intentionally
-opt-in because it writes a few hundred MiB under a temporary directory and the PS5 runs take
-about 30 seconds plus setup.
+Full mode adds the 21,918-file extraction with both tools (and verifies their trees match),
+plus both PS5 relink cases. It is intentionally opt-in because it writes several hundred MiB
+under a temporary directory and the PS5 runs take about 30 seconds plus setup.
 
 ```sh
 benchmarks/krypta/run-baseline.sh --full --json
@@ -292,8 +326,9 @@ volume.
 - **GTA V is unsupported by the installed Toolkit.** `--skip-sce-module` is required to reach
   the instruction failure.
 - **One machine, few runs.** These figures are not universal, and cold/warm is not a controlled
-  storage benchmark. The PvZ runs have noticeable run-to-run RSS variation.
-- **KRYPTA has only identification measurements.** Its first CLI increment measured 0.99–1.11× on the PvZ folder and 0.95–1.07× on the GTA VI `Game` folder across repeated batches, and it does not yet carve or extract RPF9. No stable speedup, lower-memory result or archive-processing/2× claim is made. KRYPTA's measured peak RSS was higher than `xbox-scan`'s. The harness records its scan row when the binary is present.
+  storage benchmark. The PvZ relink and RPF extraction runs have noticeable run-to-run wall-time
+  and RSS variation.
+- **KRYPTA extraction has parity but no demonstrated speedup.** Its RPF9 output matched the existing extractor byte-for-byte, but one paired run measured 17.95 s versus 17.76 s and higher peak RSS; repeated runs were noisy. Its scan increment measured 0.99–1.11× on the PvZ folder and 0.95–1.07× on the GTA VI `Game` folder. No stable lower-memory result or 2× claim is made. The harness records the KRYPTA scan rows when the binary is present and both extraction rows in full mode.
 - **No GUI launch.** These measurements exercise command-line tools only.
 
 The preserved JSON is in [`results/2026-12-08-baseline.json`](results/2026-12-08-baseline.json);

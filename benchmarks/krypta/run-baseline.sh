@@ -2,8 +2,9 @@
 # Reproducible KRYPTA baseline harness.
 #
 # Light mode (default) measures the existing RPF scanner and, when a KRYPTA binary exists,
-# its first scan row. Full mode also extracts the real RPF and runs both PS5 relink cases.
-# All outputs live under a private temporary directory; game inputs are only opened read-only.
+# its first scan row. Full mode also extracts the real RPF with both tools, checks their trees,
+# and runs both PS5 relink cases. All outputs live under a private temporary directory; game
+# inputs are only opened read-only.
 #
 #     benchmarks/krypta/run-baseline.sh --light
 #     benchmarks/krypta/run-baseline.sh --full --json --out /tmp/krypta.json
@@ -121,8 +122,8 @@ measure() {
         status=$?
     fi
     wall="$(awk '$2 == "real" { print $1; exit }' "$time_file")"
-    user="$(awk '$2 == "user" { print $1; exit }' "$time_file")"
-    sys="$(awk '$2 == "sys" { print $1; exit }' "$time_file")"
+    user="$(awk '$4 == "user" { print $3; exit }' "$time_file")"
+    sys="$(awk '$6 == "sys" { print $5; exit }' "$time_file")"
     rss="$(awk '$2 == "maximum" && $3 == "resident" { print $1; exit }' "$time_file")"
     [ -n "$wall" ] || die "$label produced no wall time; see $time_file"
     [ -n "$user" ] || user=0
@@ -158,8 +159,9 @@ if [ "$krypta_available" -eq 1 ]; then
 fi
 
 if [ "$mode" = "full" ]; then
-    # Extraction. The decoded count excludes manifest.tsv.
-    mkdir -p "$tmp/extract"
+    # Extraction. The decoded count excludes manifest.tsv. KRYPTA is measured on the same
+    # archive with the same defaults, then both trees are compared byte-for-byte.
+    mkdir -p "$tmp/extract" "$tmp/extract-krypta"
     measure extract "$xbox_extract" "$data" --out "$tmp/extract"
     decoded_files="$(find "$tmp/extract" -type f ! -name manifest.tsv | wc -l | tr -d ' ')"
     if [ -f "$tmp/extract/manifest.tsv" ]; then
@@ -167,6 +169,20 @@ if [ "$mode" = "full" ]; then
     else
         manifest_sha256=""
     fi
+    measure extract_krypta "$krypta" extract "$data" --out "$tmp/extract-krypta"
+    [ "$last_exit" -eq 0 ] || die "extract_krypta exited $last_exit"
+    krypta_decoded_files="$(find "$tmp/extract-krypta" -type f ! -name manifest.tsv | wc -l | tr -d ' ')"
+    if [ -f "$tmp/extract-krypta/manifest.tsv" ]; then
+        krypta_manifest_sha256="$(shasum -a 256 "$tmp/extract-krypta/manifest.tsv" | cut -d' ' -f1)"
+    else
+        krypta_manifest_sha256=""
+    fi
+    extract_tree_match=0
+    if diff -qr "$tmp/extract" "$tmp/extract-krypta" >/dev/null 2>&1; then
+        extract_tree_match=1
+    fi
+    [ "$extract_tree_match" -eq 1 ] || die "KRYPTA extraction tree differs from xbox-extract"
+    [ "$manifest_sha256" = "$krypta_manifest_sha256" ] || die "KRYPTA extraction manifest differs"
 
     # PvZ full module relink: unwrap eboot and every non-AppleDouble PRX, then relink with
     # relative module directories exactly as the launcher does.
@@ -206,6 +222,9 @@ if [ "$mode" = "full" ]; then
 else
     decoded_files=0
     manifest_sha256=""
+    krypta_decoded_files=0
+    krypta_manifest_sha256=""
+    extract_tree_match=0
     pvz_outputs=0
     pvz_eboot_bytes=0
 fi
@@ -216,13 +235,14 @@ if [ "$json" -eq 1 ]; then
         mkdir -p "$(dirname "$out")"
     fi
     python3 - "$measurements" "$out" "$mode" "$data" "$toolkit" "$dataset_root" \
-        "$scan_streams" "$decoded_files" "$manifest_sha256" "$pvz_outputs" \
-        "$pvz_eboot_bytes" <<'PY'
+        "$scan_streams" "$decoded_files" "$manifest_sha256" "$krypta_decoded_files" \
+        "$krypta_manifest_sha256" "$extract_tree_match" "$pvz_outputs" "$pvz_eboot_bytes" <<'PY'
 import json
 import sys
 
 (tsv, out, mode, data, toolkit, dataset_root, scan_streams,
- decoded_files, manifest_sha256, pvz_outputs, pvz_eboot_bytes) = sys.argv[1:]
+ decoded_files, manifest_sha256, krypta_decoded_files, krypta_manifest_sha256,
+ extract_tree_match, pvz_outputs, pvz_eboot_bytes) = sys.argv[1:]
 
 runs = []
 with open(tsv, encoding="utf-8") as handle:
@@ -251,6 +271,19 @@ document = {
     "extraction": {
         "decoded_files": int(decoded_files),
         "manifest_sha256": manifest_sha256 or None,
+        "krypta": {
+            "decoded_files": int(krypta_decoded_files),
+            "manifest_sha256": krypta_manifest_sha256 or None,
+        },
+        "parity": {
+            "manifest_sha256_equal": (
+                manifest_sha256 == krypta_manifest_sha256 if mode == "full" else None
+            ),
+            "decoded_file_count_equal": (
+                int(decoded_files) == int(krypta_decoded_files) if mode == "full" else None
+            ),
+            "tree_equal": extract_tree_match == "1" if mode == "full" else None,
+        },
     },
     "pvz_relink": {
         "outputs": int(pvz_outputs),
