@@ -4,6 +4,12 @@ This development prerelease continues the 0.9 series. It is not a stable release
 replace stable `v0.8.3`. It supersedes `v0.9.0-rc.16` with the game-runtime mouse work. The older
 prerelease and stable release remain available.
 
+**This archive does not contain the VIctory or Wine runtime.** The mouse support is in the
+vendored runtime source and is not shipped inside `Elvora.app`. A normal external-first launch
+will not use it until `~/Documents/VIctory-macOS` is updated through its normal runtime update
+path, or an owned-runtime selection is added. To test the owned build now, launch with
+`VICTORY_ROOT=elvora-launcher/third_party/victory-macos`.
+
 ## Mouse input for Xbox titles
 
 - Adds a GameInput v0 mouse device to the vendored VIctory runtime: the documented 40-byte
