@@ -26,6 +26,15 @@ final class LanguageCheckTests: XCTestCase {
         XCTAssertEqual(Language.english.locale.identifier, "en_US")
     }
 
+    /// VX is now only the legacy code prefix. A future UI edit must not reintroduce it as the
+    /// Xbox product name; every localized value can be checked cheaply.
+    func testNoEnglishTextStillNamesTheOldXboxIdentity() throws {
+        let english = try file("en").texts
+        for (key, value) in english {
+            XCTAssertFalse(value.contains("VX"), "\(key) still names the old VX identity")
+        }
+    }
+
     func testEnglishFilePassesTheCheck() throws {
         let english = try file("en").texts
         let data = try Data(contentsOf: folder.appendingPathComponent("en.json"))

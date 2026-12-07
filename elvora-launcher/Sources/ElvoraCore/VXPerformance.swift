@@ -1,6 +1,6 @@
 import Foundation
 
-// The measured, low-memory side of VX. Everything here is either a switch documented by the
+// The measured, low-memory side of VORTEX. Everything here is either a switch documented by the
 // runtime, a volume check, or a policy over the frame lines the runtime itself printed. Nothing
 // predicts a frame rate: a run is evidence, and a change is kept only when two sides of an
 // interleaved comparison disagree by more than the noise.
@@ -361,7 +361,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var profile: String
     /// The runtime's own build marker, so two title builds are never compared.
     public var build: String
-    /// The VX title the run belongs to; two games' evidence is never pooled. Optional so a file
+    /// The VORTEX title the run belongs to; two games' evidence is never pooled. Optional so a file
     /// written before this field existed still decodes.
     public var titleID: String?
     public var startedAt: Date
@@ -560,7 +560,7 @@ public enum VXABPolicy {
     public static let bootstrapIterations = 2_000
 
     public static func evaluate(runs allRuns: [VXABRun], titleID: String? = nil) -> VXABEvaluation {
-        // A title update starts a new comparison, and evidence from two VX titles is never
+        // A title update starts a new comparison, and evidence from two VORTEX titles is never
         // pooled. Runs from an older build or title are kept as history but cannot be paired.
         // A run whose log carried no build marker does not get to choose the build.
         let latestTitle = titleID ?? allRuns.filter { !($0.titleID ?? "").isEmpty }
@@ -1510,7 +1510,7 @@ public enum VXCache {
 }
 
 /// Run logs are small, but a checkout can accumulate years of them. Only logs older than two
-/// weeks go, and the newest one always stays; a run of another VX title is never pruned for being
+/// weeks go, and the newest one always stays; a run of another VORTEX title is never pruned for being
 /// past a count, and the runner never deletes a game file.
 public enum VXSessionHygiene {
     public static let maximumAge: TimeInterval = 14 * 24 * 60 * 60

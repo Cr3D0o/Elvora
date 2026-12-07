@@ -695,7 +695,7 @@ func diagnosticGame(_ game: Game, root: URL) -> [String: Any] {
     }
     let install = installState(of: game, root: root)
     var blockers: [String] = []
-    if game.executable == .xbox { blockers.append("Xbox play is the GUI's VX path, not this PS5 compatibility check.") }
+    if game.executable == .xbox { blockers.append("Xbox play is the GUI's VORTEX path, not this PS5 compatibility check.") }
     if game.isDecoy { blockers.append("Decoy build: no game executable.") }
     if !install.installed && game.executable != .xbox && !game.isDecoy { blockers.append("Not installed; the game must be unlocked before launch.") }
     object["compatibility"] = ["execution": game.executable == .xbox ? "gui_vx" : install.installed ? "launch_available" : "install_first",

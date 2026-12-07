@@ -1,5 +1,9 @@
 # GTA VI: next steps toward >30 fps and toward an ARCANE frame — 2026-12-05
 
+> **Naming note (2026-12-07):** the Xbox layer formerly called **VX** is now **VORTEX**
+> (Virtualized Orchestration Runtime for Translated EXecution). This plan keeps the name used at
+> the time; code identifiers, environment variables and cache paths are unchanged.
+
 This is a plan, not a result. It is built from the measured 2026-12-05 run
 (`docs/gta6-frame-measurement-2026-12-05.md`), from the title's own frame-interval call, from
 Rockstar's published 30 fps target and Digital Foundry's launch testing, and from a read-only look

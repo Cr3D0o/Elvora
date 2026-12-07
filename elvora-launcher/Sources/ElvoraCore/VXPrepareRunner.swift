@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// The bounded driver-cache warm. It runs `victory.sh warm --selection` in the same checkout
-/// and environment as a VX run, but it never starts the title and never calls the host-library
+/// and environment as a VORTEX run, but it never starts the title and never calls the host-library
 /// prebuild path.
 public enum VXPrepareRunner {
     public static let defaultTimeout: TimeInterval = 30 * 60
@@ -363,9 +363,9 @@ public enum VXPrepareError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .locked(let url):
-            return "Another VX heavy job holds \(url.path); stop the title or warm first."
+            return "Another VORTEX heavy job holds \(url.path); stop the title or warm first."
         case .noCache:
-            return "No VX cache is available for the warm."
+            return "No VORTEX cache is available for the warm."
         }
     }
 }

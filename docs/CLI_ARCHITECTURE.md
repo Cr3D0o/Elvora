@@ -92,7 +92,7 @@ No scan, conversion, disk-space or launch algorithm was copied into the CLI.
 - `game test-runtime` is unsupported because there is no reliable verified startup milestone to report.
 - Controller lifecycle commands are not exposed; they belong to the GUI lifecycle.
 - An install started by one CLI process cannot be cancelled by another process; the store makes this explicit instead of pretending.
-- Xbox play is the GUI's VX path, not `game launch`; the CLI does not silently route an Xbox title onto the PS5 launch path.
+- Xbox play is the GUI's VORTEX path, not `game launch`; the CLI does not silently route an Xbox title onto the PS5 launch path.
 - ARCANE remains early-stage; launch acceptance is not a compatibility or playability claim.
 - MCP is not shipped; the CLI is the model-independent integration point.
 

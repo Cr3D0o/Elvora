@@ -76,7 +76,7 @@ func performanceRecord(context: Context) throws -> CLIOutcome {
     guard let image = resolved.game.xbox else {
         throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to record.")
     }
-    try requireConfirmation(context, "Record VX pipeline selection for \(resolved.game.name)")
+    try requireConfirmation(context, "Record VORTEX pipeline selection for \(resolved.game.name)")
     let seconds = min(max(context.options.int("seconds") ?? 35, 5), 300)
     let plan = try VXPlay.preparePlay(executable: image.path,
                                       tuning: VXTuningStore().load(),
@@ -114,7 +114,7 @@ func performanceRecord(context: Context) throws -> CLIOutcome {
                   "clean": clean, "log": log.path, "cache": cache.layout.cacheURL.path,
                   "seconds": seconds, "forced_stop": stop.forced]) { _, new in new }
     return CLIOutcome(data: json,
-                      human: "Recorded \(manifest.keys.count) VX pipeline key(s) from a clean run · \(manifest.shortFingerprint)")
+                      human: "Recorded \(manifest.keys.count) VORTEX pipeline key(s) from a clean run · \(manifest.shortFingerprint)")
 }
 
 /// Warms only the recorded selection. It never calls the host prebuild or `translate`, and its
@@ -125,7 +125,7 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
     guard let image = resolved.game.xbox else {
         throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to warm.")
     }
-    try requireConfirmation(context, "Warm the recorded VX selection for \(resolved.game.name)")
+    try requireConfirmation(context, "Warm the recorded VORTEX selection for \(resolved.game.name)")
     let plan = try VXPlay.preparePlay(executable: image.path,
                                       tuning: VXTuningStore().load(),
                                       titleID: resolved.game.titleID,
@@ -182,7 +182,7 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
                 "worker_limit": result.workerLimit ?? NSNull(),
                 "log": result.logPath ?? NSNull()]) { _, new in new }
     let memory = result.peakResidentMB.map { String(format: "; peak RSS %.0f MB", $0) } ?? ""
-    let human = "VX selection warm: \(result.made) made, \(result.bad) bad in \(String(format: "%.1f", result.durationSeconds)) s"
+    let human = "VORTEX selection warm: \(result.made) made, \(result.bad) bad in \(String(format: "%.1f", result.durationSeconds)) s"
         + (result.driverCacheGrowthBytes.map { "; driver cache \(byteText($0))" } ?? "")
         + (result.hostPipelineBuilt ? "; HOST LIBRARY CHANGED" : "; host library unchanged")
         + memory
@@ -198,7 +198,7 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
     guard let image = resolved.game.xbox else {
         throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to prebuild.")
     }
-    try requireConfirmation(context, "Prebuild the recorded VX host-pipeline selection for \(resolved.game.name)")
+    try requireConfirmation(context, "Prebuild the recorded VORTEX host-pipeline selection for \(resolved.game.name)")
     let plan = try VXPlay.preparePlay(executable: image.path,
                                       tuning: VXTuningStore().load(),
                                       titleID: resolved.game.titleID,
@@ -261,7 +261,7 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
                 "succeeded": result.succeeded, "completed": result.completed,
                 "failure": result.failure ?? NSNull(), "log": result.logPath]) { _, new in new }
     let memory = result.peakResidentMB.map { String(format: "; peak RSS %.0f MB", $0) } ?? ""
-    let human = "VX host prebuild: \(result.matchedKeys)/\(result.requestedKeys) matched, "
+    let human = "VORTEX host prebuild: \(result.matchedKeys)/\(result.requestedKeys) matched, "
         + "\(result.successfulKeys ?? 0) successful, \(result.newlyBuilt) newly built, "
         + "\(result.alreadyPrebuilt) already prebuilt, \(result.refused) refused "
         + "in \(String(format: "%.1f", result.durationSeconds)) s"
@@ -278,7 +278,7 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     guard let image = resolved.game.xbox else {
         throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to play.")
     }
-    try requireConfirmation(context, "Launch the prepared VX run for \(resolved.game.name)")
+    try requireConfirmation(context, "Launch the prepared VORTEX run for \(resolved.game.name)")
     let seconds = min(max(context.options.int("seconds") ?? 30, 5), 300)
     let lever: VXMemoryLever?
     if let raw = context.options.value("lever") {
@@ -412,7 +412,7 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     } else {
         aheadText = ""
     }
-    let human = "Prepared VX run: \(ttff) s to first frame; clean \(clean ? "yes" : "no"); driver cache \(byteText(report.driverBytes ?? 0))\(aheadText)."
+    let human = "Prepared VORTEX run: \(ttff) s to first frame; clean \(clean ? "yes" : "no"); driver cache \(byteText(report.driverBytes ?? 0))\(aheadText)."
     return CLIOutcome(data: data, human: human, exit: clean ? 0 : 1)
 }
 
@@ -423,10 +423,10 @@ private func manifestJSON(_ manifest: VXManifest, path: String) -> [String: Any]
      "source_run_token": manifest.sourceRunToken]
 }
 
-/// Reads the frame lines a finished VX log carries. It records nothing and refuses a log without
+/// Reads the frame lines a finished VORTEX log carries. It records nothing and refuses a log without
 /// the runtime's own frame report instead of summarising frames that were never measured.
 func performanceFrames(context: Context) throws -> CLIOutcome {
-    try requireArguments(context, 1, "performance frames needs a finished VX log")
+    try requireArguments(context, 1, "performance frames needs a finished VORTEX log")
     let path = (context.arguments[0] as NSString).expandingTildeInPath
     let warmup = context.options.int("warmup") ?? VXFrameLog.defaultWarmupFrames
     let summary: VXFrameSummary

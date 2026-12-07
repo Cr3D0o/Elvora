@@ -1,6 +1,6 @@
 import Foundation
 
-/// The VX Xbox play path for an Xbox title: the user's VIctory checkout, started
+/// The VORTEX Xbox play path for an Xbox title: the user's VIctory checkout, started
 /// through its own `tools/macos/victory.sh` under CrossOver Wine and Apple's D3DMetal (or
 /// VIctory's own D3D12-on-Metal host when that Wine has it installed). The title still runs on
 /// VIctory's GPL runtime and Metal; no VIctory code is linked into the Elvora process or app.
@@ -66,7 +66,7 @@ public enum VXPlay {
         public var pipelineAheadEnvironment: [String: String] { pipelineAhead.environment }
     }
 
-    /// Which side of the VX A/B a run is on: the checkout's own defaults, or the candidate profile.
+    /// Which side of the VORTEX A/B a run is on: the checkout's own defaults, or the candidate profile.
     /// The candidate remains unproven until a real GTA VI comparison is recorded; `.checkout` is
     /// the default so an unmeasured profile is never applied by accident.
     public enum PerformanceMode: String, Codable, CaseIterable, Sendable {
@@ -148,7 +148,7 @@ public enum VXPlay {
                 return "build \(build)\(console)\(gpu)\(dlls)\(missing)"
             }
             if !missingDLLs.isEmpty { return "Missing DLLs: \(missingDLLs.joined(separator: ", "))" }
-            return "Starting the VX runtime… (a cold first run can take minutes)"
+            return "Starting the VIctory runtime… (a cold first run can take minutes)"
         }
 
     }
@@ -181,12 +181,12 @@ public enum VXPlay {
 
             public var title: String {
                 switch self {
-                case .script: return "VX runtime script"
+                case .script: return "VIctory runtime script"
                 case .wine: return "Wine"
                 case .wineserver: return "wineserver"
                 case .d3dMetal: return "D3DMetal"
                 case .victory: return "victory.exe"
-                case .profile: return "VX profile"
+                case .profile: return "VORTEX profile"
                 case .title: return "Game executable"
                 case .packages: return "Flat game packages"
                 case .prefix: return "Wine prefix"
@@ -216,7 +216,7 @@ public enum VXPlay {
         /// DirectStorage workers are documented for a share, and the user chose the dump.
         public var blocksPlay: Bool { missing.allSatisfy { $0.requirement == .storage } }
         public var summary: String {
-            if isReady { return "All VX runtime prerequisites are ready." }
+            if isReady { return "All VIctory runtime prerequisites are ready." }
             return missing.map { "\($0.requirement.title): \($0.detail)" }.joined(separator: "\n")
         }
     }
@@ -521,7 +521,7 @@ public enum VXPlay {
         let root = try resolveRoot(environment: environment, explicitScript: script, fileManager: manager)
         let script = script ?? root.appendingPathComponent("tools/macos/victory.sh")
         guard manager.isExecutableFile(atPath: script.path) else {
-            throw Failure("The VX runtime is not set up",
+            throw Failure("The VIctory runtime is not set up",
                           "\(script.path) is missing or not executable. Run ./setup.sh in \(root.path).")
         }
         let wine = try resolveWine(root: root, environment: environment, home: home, fileManager: manager)
@@ -538,7 +538,7 @@ public enum VXPlay {
         }
         let victory = root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
         guard manager.isExecutableFile(atPath: victory.path) else {
-            throw Failure("The VX runtime is not built",
+            throw Failure("The VIctory runtime is not built",
                           "victory.exe is missing at \(victory.path). Run ./setup.sh in \(root.path).")
         }
         let startup = gameFolder.appendingPathComponent("appdata0.rpf")
@@ -570,7 +570,7 @@ public enum VXPlay {
             mode = .optimised
         } else if let raw = environment["VX_PERFORMANCE_MODE"], !raw.isEmpty {
             guard let parsed = PerformanceMode(rawValue: raw) else {
-                throw Failure("No such VX performance mode",
+                throw Failure("No such VORTEX performance mode",
                               "VX_PERFORMANCE_MODE is optimised or checkout, not \(raw).")
             }
             mode = parsed
@@ -579,7 +579,7 @@ public enum VXPlay {
             // the five-run A/B without editing the environment. The environment still wins.
             mode = parsed
         } else {
-            // Until a real GTA VI A/B proves the candidate profile, VX starts on the untouched
+            // Until a real GTA VI A/B proves the candidate profile, VORTEX starts on the untouched
             // checkout. The candidate is opt-in, not an assumed improvement.
             mode = .checkout
         }
@@ -768,7 +768,7 @@ public enum VXPlay {
                                   fileManager: fileManager,
                                   driverCacheURL: driverCacheURL)
         guard readiness.blocksPlay else {
-            throw Failure("VX is not ready", readiness.summary)
+            throw Failure("VORTEX is not ready", readiness.summary)
         }
         let prepared = try plan(executable: staged, environment: environment, script: script, log: log,
                                 lock: lock, quit: quit, profile: profile, console: console,
@@ -818,7 +818,7 @@ public enum VXPlay {
             } catch {
                 try? log.close()
                 releaseLock(plan)
-                throw Failure("VX could not start", "\(plan.script.path): \(error.localizedDescription)")
+                throw Failure("VIctory could not start", "\(plan.script.path): \(error.localizedDescription)")
             }
             // From here the lock names the Wine process, so a launcher restart can tell a live
             // run from a stale lock. A process that already exited must not leave a lock behind.
@@ -966,7 +966,7 @@ public enum VXPlay {
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
             guard fileManager.fileExists(atPath: root.path) else {
-                throw Failure("The VX runtime is not set up", "The checkout at \(root.path) does not exist.")
+                throw Failure("The VIctory runtime is not set up", "The checkout at \(root.path) does not exist.")
             }
             return root
         }
@@ -987,10 +987,10 @@ public enum VXPlay {
             return root
         }
         if let first = roots.first {
-            throw Failure("The VX runtime is not set up",
+            throw Failure("The VIctory runtime is not set up",
                           "No tools/macos/victory.sh was found under \(first.path). Run ./setup.sh there, or set VICTORY_ROOT.")
         }
-        throw Failure("The VX runtime is not set up", "No VIctory checkout was found. Set VICTORY_ROOT.")
+        throw Failure("The VIctory runtime is not set up", "No VIctory checkout was found. Set VICTORY_ROOT.")
     }
 
     private static func resolveWine(root: URL,
@@ -1072,7 +1072,7 @@ public enum VXPlay {
             host = resolved
         } else {
             let requested = environment["VICTORY_HOST"]?.trimmingCharacters(in: .whitespaces) ?? ""
-            throw Failure("No such VX GPU host",
+            throw Failure("No such VORTEX GPU host",
                           "VICTORY_HOST is metal or d3d12, not \(requested).")
         }
 
@@ -1095,7 +1095,7 @@ public enum VXPlay {
             return min(49_152, max(VXGPUBudgetLadder.floor, ((raw + 511) / 512) * 512))
         }()
         if mode == .checkout {
-            // The baseline side of a VX A/B: leave every checkout value untouched.
+            // The baseline side of a VORTEX A/B: leave every checkout value untouched.
             return Performance(memoryGB: memoryGB, profile: "checkout-default", console: console, host: host,
                                gpuBudgetMB: 0, memorySaver: false, mode: mode, ceilingProbe: false,
                                tuning: .baseline)
@@ -1178,7 +1178,7 @@ public enum VXPlay {
         }
         let file = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
         guard fileManager.fileExists(atPath: file.path) else {
-            throw Failure("No such VX profile",
+            throw Failure("No such VORTEX profile",
                           "VICTORY_SET=\(profile) has no tools/macos/sets/\(profile).txt. The sets are: "
                           + supportedProfiles.joined(separator: ", ") + ".")
         }

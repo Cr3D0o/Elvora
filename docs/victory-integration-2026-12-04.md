@@ -1,4 +1,4 @@
-# VX / VIctory-macOS integration: 2026-12-04
+# VORTEX / VIctory-macOS integration: 2026-12-04
 
 This is the engineering record of integrating the GPL-3.0-or-later
 VIctory-macOS codebase into Elvora: what was imported, what was built, how the
@@ -6,12 +6,13 @@ two programs talk, what the licence boundary is, and what was actually
 measured. It is not legal advice; the specific licensing questions are flagged
 for counsel at the end.
 
-> **Update (2026-12-05):** the launcher's Xbox Play action is **VX**, Elvora's
-> abbreviation for its Xbox runtime: `AppModel.playViaVX` calls `VXPlay`, which
-> starts the user's separate GPL VIctory checkout under Wine. The bundled
+> **Update (2026-12-07):** the launcher's Xbox Play action is **VORTEX**
+> (Virtualized Orchestration Runtime for Translated EXecution), formerly **VX**:
+> `AppModel.playViaVX` calls `VXPlay`, which starts the user's separate GPL
+> VIctory checkout under Wine. The bundled
 > `xbox-stages` native start remains as the **ARCANE native diagnostic**. No
 > VIctory code is linked into Elvora or shipped in `Elvora.app`; the process and
-> licence boundary in §2 is unchanged. The 2026-12-04 note below is kept as
+> licence boundary in §2 is unchanged. The 2026-12-04/05 notes below are kept as
 > history. Performance evidence gates are in [performance-lab.md](performance-lab.md).
 
 ## 1. What was integrated
@@ -23,7 +24,7 @@ for counsel at the end.
 | `arcane-victory`, the client and protocol types | `elvora-launcher/rust/engine/crates/arcane-victory/` | Elvora licence | Links no VIctory code; spawns the bridge |
 | `arcane victory ...`, the CLI | `elvora-launcher/rust/engine/crates/arcane/src/victory.rs` | Elvora licence | Calls the client; cross-checks imports against Elvora's tables |
 | `arcane xbox-load --victory`, the runtime applier | `arcane/src/main.rs`, `arcane/src/victory.rs` | Elvora licence | Queries the bridge, verifies each build patch against guest memory and applies it; no file is written |
-| `VXPlay`, the VX Xbox play path | `Sources/ElvoraCore/VXPlay.swift` | Elvora licence | Starts the separate VIctory checkout as a process; no VIctory code is linked |
+| `VXPlay`, the VORTEX Xbox play path | `Sources/ElvoraCore/VXPlay.swift` | Elvora licence | Starts the separate VIctory checkout as a process; no VIctory code is linked |
 
 Four capabilities are now available to ARCANE from VIctory's parsers:
 
@@ -385,13 +386,13 @@ used by the test suite.
   on 2026-12-04; that is not an ARCANE frame.
 - **No Metal/D3D12 device, swapchain, PSO or frame on the ARCANE path.**
 
-### 6.1 The VX Xbox play path (restored 2026-12-05)
+### 6.1 The VORTEX Xbox play path (formerly VX; restored 2026-12-05)
 
 The launcher's Xbox Play action calls `AppModel.playViaVX`, which starts the
 user's VIctory checkout through `tools/macos/victory.sh` as a separate process.
 The bundled ARCANE `xbox-stages` start remains as the native diagnostic; it is
 not the play path. The runtime is deliberately **not** the Elvora engine: the
-button says "Play in VX", and the panel names VIctory (GPL-3.0-or-later),
+button says "Play in VORTEX", and the panel names VIctory (GPL-3.0-or-later),
 CrossOver Wine and Metal so the attribution and boundary stay visible.
 
 The plan follows the runtime's contract, not a reimplementation:
@@ -434,13 +435,13 @@ Lifecycle:
 - the launcher polls the log every two seconds and shows `build`, `console`,
   `title dll`, `missing dlls` and `title exited with` markers (the host capture is
   every six seconds since 0.8.3);
-- while any VX runtime is live, starting another title is refused, an
+- while any VORTEX session is live, starting another title is refused, an
   in-flight report scan is cancelled, and the panel hides the native diagnostic,
   Retry and (once stopping) Stop so no second heavy job can run;
 - Stop writes `VICTORY_QUIT_FILE`, waits 20 s, then uses `wineserver -k` with the
   same prefix and says it did; the quit file and lock are removed either way;
 - a nonzero exit keeps the last 12 log lines in the panel; the full log and the
-  `crashes.log` path under the prefix are on disk, reachable through **Open VX log**
+  `crashes.log` path under the prefix are on disk, reachable through **Open VORTEX log**
   (the panel does not add a separate crash-log row).
 
 State on this machine (2026-12-04): the external checkout exists, its CrossOver
@@ -453,15 +454,15 @@ profile; it is launch configuration, not a frame-rate claim.
 
 The 28 Swift focused tests cover the plan and exact arguments, profiles,
 readiness, staging, the lock, a real quit-file stop, long-log status parsing, a
-corrupt lock and the crash-log locator. The launcher also has an **Open VX log**
-row, a live status row and **Stop VX**; quitting the launcher stops a
+corrupt lock and the crash-log locator. The launcher also has an **Open VORTEX log**
+row, a live status row and **Stop the VORTEX session**; quitting the launcher stops a
 live run through the same quit file. Starting the retail title still requires
 the user to install Apple's Game Porting Toolkit and run VIctory's `setup.sh`;
 the result runs under Wine, not on ARCANE.
 
 #### Launch profile added 2026-12-05
 
-VX starts in `checkout` mode by default: it leaves every checkout value untouched. The following
+VORTEX starts in `checkout` mode by default: it leaves every checkout value untouched. The following
 candidate profile is applied only when the caller explicitly sets
 `VX_PERFORMANCE_MODE=optimised`. `VXPlay.applyPerformance` keeps the checkout's set as the base and
 adds only values the caller has not set; the GPU budget is the one exception, clamped to the policy

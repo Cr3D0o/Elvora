@@ -1,6 +1,6 @@
 import Foundation
 
-/// One host frame line from a VX runtime log, exactly as the runtime measured it. Elvora reads
+/// One host frame line from a VIctory runtime log, exactly as the runtime measured it. Elvora reads
 /// these numbers; it never estimates a frame the runtime did not print.
 public struct VXFrameSample: Equatable, Sendable {
     public let frameTimeMS: Double
@@ -97,9 +97,9 @@ public enum VXFrameLogError: Error, Equatable {
     public var message: String {
         switch self {
         case .notFound(let path):
-            return "VX log not found: \(path)"
+            return "VORTEX log not found: \(path)"
         case .unreadable(let path):
-            return "\(path) exists but could not be read as UTF-8 text. A VX log is the runtime's text output."
+            return "\(path) exists but could not be read as UTF-8 text. A VORTEX log is the runtime's text output."
         case .noFrames(let path):
             return "No host frame lines were found in \(path). A run only reports the frames the runtime measured; this log has none."
         case .noPositiveFrameTime(let path, let lines):
@@ -110,7 +110,7 @@ public enum VXFrameLogError: Error, Equatable {
     }
 }
 
-/// Reads the runtime's own frame report out of a finished VX log. This is the only path in Elvora
+/// Reads the runtime's own frame report out of a finished VORTEX log. This is the only path in Elvora
 /// that turns a log into frame times, and it reports exactly what the runtime printed.
 public enum VXFrameLog {
     /// The warm-up Elvora's own command uses when the caller does not pass one. The library

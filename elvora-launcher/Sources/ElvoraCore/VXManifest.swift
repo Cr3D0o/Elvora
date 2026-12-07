@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// One reproducible selection of pipeline keys recorded from a clean VX run.
+/// One reproducible selection of pipeline keys recorded from a clean VORTEX run.
 ///
 /// The key order is significant: it is the order the runtime printed in
 /// `early-pipelines.txt`, most recently drawn first. `fingerprint` names the exact
@@ -180,7 +180,7 @@ public enum VXManifestError: LocalizedError, Equatable, Sendable {
         case .tooFewKeys(let count):
             return "The pipeline manifest has only \(count) keys; at least \(VXManifest.minimumWarmKeys) are needed to warm."
         case .empty: return "The pipeline manifest is empty; record a clean run before warming."
-        case .cacheNotActive: return "The VX identity cache is not active yet; seed its wide-store lists first."
+        case .cacheNotActive: return "The VORTEX identity cache is not active yet; seed its wide-store lists first."
         case .cleanRunRequired: return "Only a clean recording run can create a pipeline manifest."
         }
     }

@@ -97,13 +97,13 @@ public enum VXRuntimeStatus: Equatable, Sendable {
     public var detail: String {
         switch self {
         case .missing:
-            return "No verified prebuilt VX runtime; the next launch may run Cargo."
+            return "No verified prebuilt VIctory runtime; the next launch may run Cargo."
         case .ready(let runtime):
-            return "Verified prebuilt VX runtime \(runtime.manifest.executableSHA256.prefix(12)); its Cargo build is skipped."
+            return "Verified prebuilt VIctory runtime \(runtime.manifest.executableSHA256.prefix(12)); its Cargo build is skipped."
         case .stale(let reason):
-            return "The prebuilt VX runtime is stale: \(reason). The next launch rebuilds it."
+            return "The prebuilt VIctory runtime is stale: \(reason). The next launch rebuilds it."
         case .invalid(let reason):
-            return "The prebuilt VX runtime cannot be used: \(reason). The next launch rebuilds it."
+            return "The prebuilt VIctory runtime cannot be used: \(reason). The next launch rebuilds it."
         }
     }
 }

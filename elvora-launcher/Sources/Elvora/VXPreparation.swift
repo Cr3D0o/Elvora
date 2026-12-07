@@ -49,7 +49,7 @@ extension AppModel {
     /// Starts the one deliberate recording run. The runtime book is only enabled for this plan.
     func recordVXManifest(_ game: Game) {
         guard xboxVX?.isLive != true, xboxVXStopTask == nil, xboxVXWarmTask == nil else {
-            show("Finish the current VX run or warm before recording another manifest.",
+            show("Finish the current VORTEX run or warm before recording another manifest.",
                  symbol: "exclamationmark.triangle.fill")
             return
         }
@@ -57,7 +57,7 @@ extension AppModel {
                                                message: "Recording the early pipeline selection; this run is not an A/B measurement.",
                                                manifest: currentVXManifest(gameID: game.id),
                                                result: nil)
-        show("Recording VX pipeline selection. A clean title exit is required.", symbol: "record.circle")
+        show("Recording VORTEX pipeline selection. A clean title exit is required.", symbol: "record.circle")
         playViaVX(game, recordPipelines: true)
     }
 
@@ -87,11 +87,11 @@ extension AppModel {
             return
         }
         guard xboxVX?.isLive != true, xboxVXStopTask == nil else {
-            show("Stop the VX title before warming its pipeline selection.", symbol: "stop.circle")
+            show("Stop the VORTEX title before warming its pipeline selection.", symbol: "stop.circle")
             return
         }
         guard xboxVXWarmTask == nil else {
-            show("A VX pipeline warm is already running.", symbol: "hourglass")
+            show("A VORTEX pipeline warm is already running.", symbol: "hourglass")
             return
         }
         let cancellation = VXWarmCancellation()
@@ -100,7 +100,7 @@ extension AppModel {
                                                message: "Warming the recorded selection only; the host pipeline library is not rebuilt.",
                                                manifest: currentVXManifest(gameID: game.id),
                                                result: currentVXWarmResult(gameID: game.id))
-        show("Warming VX driver cache from the recorded manifest.", symbol: "flame")
+        show("Warming VORTEX driver cache from the recorded manifest.", symbol: "flame")
         let id = game.id
         xboxVXWarmTask = Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) { () -> VXPreparationOutcome in
@@ -148,17 +148,17 @@ extension AppModel {
                                                             result: result)
                 if result.succeeded {
                     let growth = result.driverCacheGrowthBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "unknown"
-                    self.show("VX warmed \(result.made) selected pipeline(s) in \(Int(result.durationSeconds)) s; driver cache grew \(growth).",
+                    self.show("VORTEX warmed \(result.made) selected pipeline(s) in \(Int(result.durationSeconds)) s; driver cache grew \(growth).",
                               symbol: "flame")
                 } else {
-                    self.show("VX warm finished partially: \(result.failure ?? "the runtime did not complete")",
+                    self.show("VORTEX warm finished partially: \(result.failure ?? "the runtime did not complete")",
                               symbol: "exclamationmark.triangle.fill")
                 }
             case .failed(let message):
                 self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .failed, message: message,
                                                             manifest: self.currentVXManifest(gameID: id),
                                                             result: self.currentVXWarmResult(gameID: id))
-                self.show("VX warm did not start: \(message)", symbol: "exclamationmark.triangle.fill")
+                self.show("VORTEX warm did not start: \(message)", symbol: "exclamationmark.triangle.fill")
             case .prebuilt:
                 break
             }
@@ -177,11 +177,11 @@ extension AppModel {
             return
         }
         guard xboxVX?.isLive != true, xboxVXStopTask == nil, xboxVXWarmTask == nil else {
-            show("Stop the VX title or warm before prebuilding the host library.", symbol: "stop.circle")
+            show("Stop the VORTEX title or warm before prebuilding the host library.", symbol: "stop.circle")
             return
         }
         guard xboxVXPrebuildTask == nil else {
-            show("A VX host prebuild is already running.", symbol: "hourglass")
+            show("A VORTEX host prebuild is already running.", symbol: "hourglass")
             return
         }
         let cancellation = VXWarmCancellation()
@@ -191,7 +191,7 @@ extension AppModel {
                                                manifest: currentVXManifest(gameID: game.id),
                                                result: currentVXWarmResult(gameID: game.id),
                                                prebuild: currentVXPrebuildResult(gameID: game.id))
-        show("Prebuilding VX host pipelines from the recorded selection.", symbol: "shippingbox")
+        show("Prebuilding VORTEX host pipelines from the recorded selection.", symbol: "shippingbox")
         let id = game.id
         xboxVXPrebuildTask = Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) { () -> VXPreparationOutcome in
@@ -247,13 +247,13 @@ extension AppModel {
                                                             result: self.currentVXWarmResult(gameID: id),
                                                             prebuild: result)
                 if result.succeeded {
-                    self.show("VX host prebuild matched \(result.matchedKeys)/\(result.requestedKeys) key(s); \(result.newlyBuilt) newly built.",
+                    self.show("VORTEX host prebuild matched \(result.matchedKeys)/\(result.requestedKeys) key(s); \(result.newlyBuilt) newly built.",
                               symbol: "shippingbox")
                 } else if partialSuccess {
-                    self.show("VX host prebuild finished partially: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected ready, \(result.refused) refused.",
+                    self.show("VORTEX host prebuild finished partially: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected ready, \(result.refused) refused.",
                               symbol: "exclamationmark.triangle.fill")
                 } else {
-                    self.show("VX host prebuild could not complete: \(result.failure ?? "the runtime did not report a result")",
+                    self.show("VORTEX host prebuild could not complete: \(result.failure ?? "the runtime did not report a result")",
                               symbol: "exclamationmark.triangle.fill")
                 }
             case .failed(let message):
@@ -261,7 +261,7 @@ extension AppModel {
                                                             manifest: self.currentVXManifest(gameID: id),
                                                             result: self.currentVXWarmResult(gameID: id),
                                                             prebuild: self.currentVXPrebuildResult(gameID: id))
-                self.show("VX host prebuild could not complete: \(message)", symbol: "exclamationmark.triangle.fill")
+                self.show("VORTEX host prebuild could not complete: \(message)", symbol: "exclamationmark.triangle.fill")
             case .warmed:
                 break
             }

@@ -8,17 +8,17 @@ final class ConsoleEngineTests: XCTestCase {
         XCTAssertEqual(ConsoleEngine.forExecutable(.unreadable), .arcane)
     }
 
-    func testXboxImagesBelongToVX() {
+    func testXboxImagesBelongToVortex() {
         XCTAssertEqual(ConsoleEngine.forExecutable(.xbox), .vx)
     }
 
     func testTheNamesAreTheAbbreviationStyleUsedByTheOtherSystems() {
         XCTAssertEqual(ConsoleEngine.arcane.name, "ARCANE")
-        XCTAssertEqual(ConsoleEngine.vx.name, "VX")
+        XCTAssertEqual(ConsoleEngine.vx.name, "VORTEX")
         XCTAssertEqual(ConsoleEngine.arcane.platform, "PlayStation")
         XCTAssertEqual(ConsoleEngine.vx.platform, "Xbox")
-        XCTAssertEqual(Set(ConsoleEngine.allCases.map(\.name)), Set(["ARCANE", "VX"]))
-        XCTAssertEqual(ConsoleEngine.vx.expansion, "Victory eXecution")
+        XCTAssertEqual(Set(ConsoleEngine.allCases.map(\.name)), Set(["ARCANE", "VORTEX"]))
+        XCTAssertEqual(ConsoleEngine.vx.expansion, "Virtualized Orchestration Runtime for Translated EXecution")
         XCTAssertEqual(ConsoleEngine.arcane.expansion, "Advanced Runtime for Compatibility And Native Execution")
     }
 }

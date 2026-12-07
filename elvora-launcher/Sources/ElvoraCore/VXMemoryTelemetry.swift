@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// A bounded, read-only memory observation of one launched process tree. The VX title is a
+/// A bounded, read-only memory observation of one launched process tree. The VORTEX title is a
 /// separate Wine process tree, so this sums its descendants through `ps` and asks the kernel for
 /// each process's physical footprint. It never patches the runtime and never writes into a cache.
 public struct VXMemorySnapshot: Equatable, Sendable {

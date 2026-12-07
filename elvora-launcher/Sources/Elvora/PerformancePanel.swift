@@ -12,13 +12,13 @@ extension AppModel {
         if let latest = real.first {
             measuredDetail = "\(real.count) real GTA VI run(s) recorded; latest profile \(latest.profile), \(latest.effectiveSamples.count) samples after warm-up. A verdict still needs three same-scene runs per profile."
         } else if let latest = hostCaptures.first {
-            measuredDetail = "\(hostCaptures.count) partial VX host capture(s); latest profile \(latest.profile), \(latest.effectiveSamples.count) samples after warm-up, no frame metrics. Host CPU/memory is evidence, not an FPS claim."
+            measuredDetail = "\(hostCaptures.count) partial VORTEX host capture(s); latest profile \(latest.profile), \(latest.effectiveSamples.count) samples after warm-up, no frame metrics. Host CPU/memory is evidence, not an FPS claim."
         } else {
             measuredDetail = "None recorded in this build. No FPS, frame-time, memory or CPU claim is made until three same-scene runs exist per profile."
         }
         var rows: [PanelRow] = [
             PanelRow(id: "performance-section", title: "Measurement-first optimisation",
-                     detail: "Every technique is catalogued and gated by ARCANE or VX and needs a real GTA VI A/B run before it can be called an improvement.",
+                     detail: "Every technique is catalogued and gated by ARCANE or VORTEX and needs a real GTA VI A/B run before it can be called an improvement.",
                      kind: .info(""), section: true),
             PanelRow(id: "performance-real", title: "Measured GTA VI runs",
                      detail: measuredDetail,
@@ -26,8 +26,8 @@ extension AppModel {
             PanelRow(id: "performance-arcane", title: "ARCANE · PlayStation",
                      detail: "The native diagnostic path has no command-list or presenter frame yet. Renderer, JIT, culling, LOD and streaming changes stay gated until a frame path exists.",
                      symbol: "gearshape.2", kind: .info("diagnostic only"), wraps: true),
-            PanelRow(id: "performance-vx", title: "VX · Xbox",
-                     detail: "VX drives the separate GPL VIctory process. It starts on the untouched checkout by default; VX_PERFORMANCE_MODE=optimised opts into the candidate profile, which on an 8 GB Mac adds 16 MB texture heaps, no empty heap spare, a 30 s idle release and the 420 MiB shader arena. Its effect is unmeasured until a real A/B run is compared.",
+            PanelRow(id: "performance-vx", title: "VORTEX · Xbox",
+                     detail: "VORTEX drives the separate GPL VIctory process. It starts on the untouched checkout by default; VX_PERFORMANCE_MODE=optimised opts into the candidate profile, which on an 8 GB Mac adds 16 MB texture heaps, no empty heap spare, a 30 s idle release and the 420 MiB shader arena. Its effect is unmeasured until a real A/B run is compared.",
                      symbol: "xbox.logo", kind: .info("external runtime"), wraps: true),
             cacheRow(),
         ]
@@ -45,7 +45,7 @@ extension AppModel {
         // must not lend it its evidence.
         let titleID = currentVXCache?.identity.titleID ?? selectedGame?.titleID
         let runCount = titleID.map { id in tuning.runs.filter { $0.titleID == id }.count } ?? tuning.runs.count
-        rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VX tuning and A/B evidence",
+        rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VORTEX tuning and A/B evidence",
                              detail: tuning.summary(titleID: titleID) + ". "
                                  + tuning.abEvaluation(titleID: titleID).summary
                                  + leverScreening(tuning.runs)
@@ -53,7 +53,7 @@ extension AppModel {
                              symbol: "memorychip", kind: .info("\(runCount) run(s)"), wraps: true))
         let sides: [(name: String, mode: VXPlay.PerformanceMode)] = [("Checkout default", .checkout),
                                                                      ("Optimised 8 GB ladder", .optimised)]
-        rows.append(PanelRow(id: "performance-vx-mode", title: "VX performance side (next launch)",
+        rows.append(PanelRow(id: "performance-vx-mode", title: "VORTEX performance side (next launch)",
                              detail: "Alternate this with the other side for the A/B: five ten-minute runs each, launched alternately. Checkout leaves the runtime's own profile untouched; optimised applies the 8 GB memory ladder. VX_PERFORMANCE_MODE still wins when it is set.",
                              symbol: "arrow.left.arrow.right",
                              kind: .choice(options: sides.map { $0.name },
@@ -61,42 +61,42 @@ extension AppModel {
                                  self?.setVXPerformanceMode(sides[index].mode)
                              }, wraps: true))
         let leverOptions = ["Automatic 8 GB bundle"] + VXMemoryLever.allCases.map(\.title)
-        rows.append(PanelRow(id: "performance-vx-lever", title: "VX single memory lever (next launch)",
+        rows.append(PanelRow(id: "performance-vx-lever", title: "VORTEX single memory lever (next launch)",
                              detail: "Opt in to exactly one documented memory switch over the checkout base. A candidate is kept only after comparable runs show lower RSS or pressure without a p50 regression; the automatic bundle remains the default. The next launch switches to the optimised side.",
                              symbol: "slider.horizontal.3",
                              kind: .choice(options: leverOptions,
                                            selected: tuning.selectedLever.flatMap { VXMemoryLever.allCases.firstIndex(of: $0).map { $0 + 1 } } ?? 0) { [weak self] index in
                                  self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.allCases[index - 1])
                              }, wraps: true))
-        rows.append(PanelRow(id: "performance-vx-pipeline-ahead", title: "VX pipeline ahead (experimental)",
+        rows.append(PanelRow(id: "performance-vx-pipeline-ahead", title: "VORTEX pipeline ahead (experimental)",
                              detail: "Off by default. When the title sets a pipeline, the runtime may start it before the first draw, bounded to 2,048 admitted-but-not-started jobs and paused by the memory-pressure watchdog. It requires a recorded manifest, a completed warm and a host prebuild for this exact cache identity. The measured menu/loading pair admitted 0 pipelines and held p50 33.10 ms both sides, so it is not part of the automatic bundle until gameplay evidence shows fewer first-use stalls.",
                              symbol: "clock.arrow.circlepath",
                              kind: .toggle(tuning.pipelineAheadEnabled) { [weak self] value in
                                  self?.setVXPipelineAhead(value)
                              }, wraps: true))
-        rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VX low-detail draw experiment",
+        rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VORTEX low-detail draw experiment",
                              detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. On an M5 Air that cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is an experiment to compare, not a promised gain.",
                              symbol: "scissors", kind: .toggle(tuning.lowDetail) { [weak self] value in
                                  self?.setVXLowDetail(value)
                              }, wraps: true))
-        rows.append(PanelRow(id: "performance-vx-ladder", title: "VX GPU budget ladder",
+        rows.append(PanelRow(id: "performance-vx-ladder", title: "VORTEX GPU budget ladder",
                              detail: "On an 8 GB Mac it starts at 2,560 MB, moves up one rung (3,072, then 4,096) after two clean runs, and steps back after an out-of-memory stop. Off by default; 2,048 MB is known to stop this title. A larger Mac seeds the ladder from its own budget.",
                              symbol: "stairs", kind: .toggle(tuning.ladderEnabled) { [weak self] value in
                                  self?.setVXBudgetLadder(value)
                              }, wraps: true))
-        rows.append(PanelRow(id: "performance-vx-governor", title: "VX render-scale governor",
+        rows.append(PanelRow(id: "performance-vx-governor", title: "VORTEX render-scale governor",
                              detail: "Off by default. After a GPU-bound run of at least two minutes, the next launch renders at 0.5; if that run is not 5 % faster, the lever reverts and locks. A live title cannot be resized, so this only ever changes the next launch.",
                              symbol: "arrow.down.right.and.arrow.up.left",
                              kind: .toggle(tuning.resolutionGovernorEnabled) { [weak self] value in
                                  self?.setVXResolutionGovernor(value)
                              }, wraps: true))
-        rows.append(PanelRow(id: "performance-vx-ceiling", title: "VX CPU ceiling probe (one run)",
+        rows.append(PanelRow(id: "performance-vx-ceiling", title: "VORTEX CPU ceiling probe (one run)",
                              detail: "Runs the optimised side with VICTORY_NO_DRAWS=1: every draw is dropped and the window stays black, but the title's own CPU work runs, so the frame time is the ceiling no GPU lever can raise. The switch turns itself off after that run; it does not apply to the checkout side.",
                              symbol: "rectangle.slash",
                              kind: .toggle(tuning.ceilingProbe) { [weak self] value in
                                  self?.setVXCeilingProbe(value)
                              }, wraps: true))
-        rows.append(PanelRow(id: "performance-vx-reset", title: "Reset VX tuning",
+        rows.append(PanelRow(id: "performance-vx-reset", title: "Reset VORTEX tuning",
                              detail: "Forgets the GPU budget ladder, the render-scale lock, the pressure thresholds and the A/B history. The next launch is the untouched checkout again.",
                              symbol: "arrow.counterclockwise",
                              kind: .action(destructive: true) { [weak self] in self?.resetVXTuning() }))
@@ -108,7 +108,7 @@ extension AppModel {
                                  symbol: "arrow.left.arrow.right", kind: .info(verdict), wraps: true))
         }
         rows.append(PanelRow(id: "performance-protocol", title: "Real-run protocol",
-                             detail: "Same title build, stage and scene; five ten-minute runs per VX profile, warm-up excluded, the two sides launched alternately so the Mac's heat cannot favour one. ARCANE and VX samples are never mixed.",
+                             detail: "Same title build, stage and scene; five ten-minute runs per VORTEX profile, warm-up excluded, the two sides launched alternately so the Mac's heat cannot favour one. ARCANE and VORTEX samples are never mixed.",
                              symbol: "list.number", kind: .info("5-run minimum"), wraps: true))
         return rows
     }
@@ -117,8 +117,8 @@ extension AppModel {
     /// explicit move, never a delete; it is omitted until a plan has recorded an identity.
     private func cacheRow() -> PanelRow {
         guard let cache = currentVXCache else {
-            return PanelRow(id: "performance-vx-cache", title: "VX cache identity",
-                            detail: "No VX plan is recorded in this launcher session. The next Play keys its shader cache by title, build, runtime, profile and host under ~/Library/Caches/Elvora/Victory/<title>/<identity>/cache.",
+            return PanelRow(id: "performance-vx-cache", title: "VORTEX cache identity",
+                            detail: "No VORTEX plan is recorded in this launcher session. The next Play keys its shader cache by title, build, runtime, profile and host under ~/Library/Caches/Elvora/Victory/<title>/<identity>/cache.",
                             symbol: "externaldrive", kind: .info("not planned"), wraps: true)
         }
         let log = xboxVX?.gameID == selectedGame?.id ? xboxVX?.log : nil
@@ -135,7 +135,7 @@ extension AppModel {
         case true:
             pending = ""
         }
-        return PanelRow(id: "performance-vx-cache", title: "VX cache identity",
+        return PanelRow(id: "performance-vx-cache", title: "VORTEX cache identity",
                         detail: "\(cache.identity.short) · \(cache.layout.cacheURL.path)\n\(report.detail)\(pending)\nQuarantine moves only this identity's cache into \(cache.layout.quarantineRoot.path); it never deletes it, touches the Wine prefix, saves or the shared D3DMetal cache.",
                         symbol: "externaldrive",
                         kind: .action(destructive: false) { [weak self] in self?.quarantineVXCache() },
@@ -159,10 +159,10 @@ extension AppModel {
             let truncated = manifest.truncated ? " · first-pass cap reached, tail omitted" : ""
             manifestDetail = "\(manifest.keys.count) key(s) · mode \(manifest.mode) · fingerprint \(manifest.shortFingerprint)\(truncated). The selection is archived only after a clean exit."
         } else {
-            manifestDetail = "No recorded selection yet. Record one clean VX run; the launcher keeps the runtime's early-pipeline order and never warms the full catalogue."
+            manifestDetail = "No recorded selection yet. Record one clean VORTEX run; the launcher keeps the runtime's early-pipeline order and never warms the full catalogue."
         }
         var rows = [PanelRow(id: "performance-vx-manifest",
-                             title: recording ? "Recording VX pipeline manifest" : "VX pipeline manifest",
+                             title: recording ? "Recording VORTEX pipeline manifest" : "VORTEX pipeline manifest",
                              detail: manifestDetail + (recording ? " Recording is running now." : ""),
                              symbol: "list.bullet.rectangle",
                              kind: .action(destructive: false) { [weak self] in
@@ -198,7 +198,7 @@ extension AppModel {
             warmDetail = "\(warmDetail) \(result.made) made, \(result.selectedKnownKeys) selected known, \(result.bad) bad\(refused) in \(String(format: "%.1f", result.durationSeconds)) s; driver cache \(growth); \(host); \(ttff)\(memory)\(footprint)\(swap)\(pressure)."
         }
         rows.append(PanelRow(id: "performance-vx-warm",
-                             title: warming ? "VX driver-cache warm running" : "Warm VX pipeline selection",
+                             title: warming ? "VORTEX driver-cache warm running" : "Warm VORTEX pipeline selection",
                              detail: warmDetail,
                              symbol: "flame",
                              kind: .action(destructive: false) { [weak self] in
@@ -221,7 +221,7 @@ extension AppModel {
             prebuildDetail = "Prebuilding only the recorded selection from one verified shader archive; two workers (one after memory pressure). " + prebuildDetail
         }
         rows.append(PanelRow(id: "performance-vx-prebuild",
-                             title: prebuilding ? "VX host-pipeline prebuild running" : "Prebuild VX host pipelines",
+                             title: prebuilding ? "VORTEX host-pipeline prebuild running" : "Prebuild VORTEX host pipelines",
                              detail: prebuildDetail,
                              symbol: "shippingbox",
                              kind: .action(destructive: false) { [weak self] in
@@ -234,8 +234,8 @@ extension AppModel {
     /// The A/B side is a persisted choice, read at the next launch; a live title is untouched.
     func setVXPerformanceMode(_ mode: VXPlay.PerformanceMode) {
         _ = try? VXTuningStore().update { $0.mode = mode.rawValue }
-        show(mode == .optimised ? "Next VX launch: optimised 8 GB ladder."
-                                : "Next VX launch: checkout default.",
+        show(mode == .optimised ? "Next VORTEX launch: optimised 8 GB ladder."
+                                : "Next VORTEX launch: checkout default.",
              symbol: "arrow.left.arrow.right")
     }
 
@@ -247,9 +247,9 @@ extension AppModel {
             if lever != nil { $0.mode = VXPlay.PerformanceMode.optimised.rawValue }
         }
         if let lever {
-            show("Next VX launch: single lever \(lever.title).", symbol: "slider.horizontal.3")
+            show("Next VORTEX launch: single lever \(lever.title).", symbol: "slider.horizontal.3")
         } else {
-            show("Next VX launch: automatic 8 GB bundle.", symbol: "slider.horizontal.3")
+            show("Next VORTEX launch: automatic 8 GB bundle.", symbol: "slider.horizontal.3")
         }
     }
 
@@ -257,8 +257,8 @@ extension AppModel {
     /// gate still has to pass at launch; the toggle alone does not bypass a missing warm.
     func setVXPipelineAhead(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.pipelineAheadEnabled = on }
-        show(on ? "VX pipeline ahead is on for the next prepared launch; the warm gate still applies."
-                : "VX pipeline ahead is off.",
+        show(on ? "VORTEX pipeline ahead is on for the next prepared launch; the warm gate still applies."
+                : "VORTEX pipeline ahead is off.",
              symbol: "clock.arrow.circlepath")
     }
 
@@ -266,34 +266,34 @@ extension AppModel {
     /// now cannot alter a title that is already running.
     func setVXLowDetail(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.lowDetail = on }
-        show(on ? "VX low-detail draws are on for the next launch." : "VX low-detail draws are off.",
+        show(on ? "VORTEX low-detail draws are on for the next launch." : "VORTEX low-detail draws are off.",
              symbol: "scissors")
     }
 
     /// The budget ladder steps up only after two clean runs; a stop must be explicit.
     func setVXBudgetLadder(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.ladderEnabled = on }
-        show(on ? "VX GPU budget ladder is on." : "VX GPU budget ladder is off.", symbol: "stairs")
+        show(on ? "VORTEX GPU budget ladder is on." : "VORTEX GPU budget ladder is off.", symbol: "stairs")
     }
 
     /// The governor is an experiment with an inconclusive own measurement, so it is opt-in.
     func setVXResolutionGovernor(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.resolutionGovernorEnabled = on }
-        show(on ? "VX render-scale governor is on." : "VX render-scale governor is off.",
+        show(on ? "VORTEX render-scale governor is on." : "VORTEX render-scale governor is off.",
              symbol: "arrow.down.right.and.arrow.up.left")
     }
 
     /// One black-screen run measures the CPU ceiling; it turns itself off when the run settles.
     func setVXCeilingProbe(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.ceilingProbe = on }
-        show(on ? "Next VX launch is a CPU ceiling probe (the window stays black)."
-                : "VX CPU ceiling probe is off.",
+        show(on ? "Next VORTEX launch is a CPU ceiling probe (the window stays black)."
+                : "VORTEX CPU ceiling probe is off.",
              symbol: "rectangle.slash")
     }
 
     func resetVXTuning() {
         VXTuningStore().reset()
-        show("VX tuning reset; the next launch is the checkout default.", symbol: "arrow.counterclockwise")
+        show("VORTEX tuning reset; the next launch is the checkout default.", symbol: "arrow.counterclockwise")
     }
 
     /// The newest run's runtime counters, when it printed a pipeline-ahead summary. A switch that

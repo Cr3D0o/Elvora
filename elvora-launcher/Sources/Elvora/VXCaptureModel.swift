@@ -1,7 +1,7 @@
 import ElvoraCore
 import Foundation
 
-/// The only Elvora-owned performance capture in this build. VX runs a shell, Wine and the title,
+/// The only Elvora-owned performance capture in this build. VORTEX runs a shell, Wine and the title,
 /// so the launcher can measure that process tree's CPU and resident memory without patching the
 /// GPL runtime. It deliberately records `realOther` and `frameMetricsAvailable: false`: host work
 /// is evidence, but it is not a real GTA VI frame or an FPS claim.
@@ -73,7 +73,7 @@ extension AppModel {
         vxCaptureSampling = false
         guard !capture.samples.isEmpty else { return }
         let run = capture.makeRun(warmupSeconds: 5,
-                                  notes: "VX host-process capture; no frame metrics; not a GTA VI FPS claim.")
+                                  notes: "VORTEX host-process capture; no frame metrics; not a GTA VI FPS claim.")
         try? PerformanceStore().save(run)
     }
 }

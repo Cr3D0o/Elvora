@@ -2,16 +2,16 @@ import ElvoraCore
 import AppKit
 import SwiftUI
 
-/// Settings → Engine: ARCANE is the native Rust engine for PlayStation titles; VX is the Xbox
-/// runtime identity that drives the separate GPL VIctory process. ARCANE's row reports the version
-/// built into this copy of the launcher; VX reports its external-runtime boundary; the toolkit row
+/// Settings → Engine: ARCANE is the native Rust engine for PlayStation titles; VORTEX is the Xbox
+/// orchestration identity that drives the separate GPL VIctory process. ARCANE's row reports the version
+/// built into this copy of the launcher; VORTEX reports its external-runtime boundary; the toolkit row
 /// reports the relinker the unlock path needs. There is no engine picker or download.
 extension AppModel {
     // MARK: Choosing
 
     /// The unlock engine is ARCANE; an install unlocked with another engine keeps resolving to it,
-    /// so its rebuilds and saves still find the engine that made them. VX is not an unlock engine:
-    /// it is the separate Xbox execution path.
+    /// so its rebuilds and saves still find the engine that made them. VORTEX is not an unlock engine:
+    /// it is the Xbox orchestration path around the separate runtime.
     func engineChoice(for game: Game) -> EngineChoice {
         EngineChoice.resolve(game: settings(for: game).engine, default: preferences.engine)
     }
@@ -63,8 +63,8 @@ extension AppModel {
 
     // MARK: Rows
 
-    /// Settings → Engine: ARCANE owns PlayStation and VX owns Xbox. The toolkit row reports the
-    /// relinker the PlayStation path needs; VX's row names its separate GPL VIctory process.
+    /// Settings → Engine: ARCANE owns PlayStation and VORTEX owns Xbox. The toolkit row reports the
+    /// relinker the PlayStation path needs; VORTEX's row names its separate GPL VIctory process.
     func engineRows() -> [PanelRow] {
         var rows = [
             PanelRow(id: "engineArcane", title: ConsoleEngine.arcane.name, detail: TE.text(.engineArcaneDetail),

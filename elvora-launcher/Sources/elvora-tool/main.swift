@@ -61,7 +61,7 @@ case "install":
     guard arguments.count == 3 else { fail(usage) }
     guard let game = GameLibrary.inspect(URL(fileURLWithPath: arguments[1])) else { fail("not a game folder: \(arguments[1])") }
     guard !game.isDecoy else { fail("decoy build: no game executable to install") }
-    guard game.executable != .xbox else { fail("Xbox play is the GUI's VX path; this installer only converts PS5 dumps") }
+    guard game.executable != .xbox else { fail("Xbox play is the GUI's VORTEX path; this installer only converts PS5 dumps") }
     guard let toolkit = Toolkit.locate() else { fail("no toolkit: set CONCORDIA_TOOLKIT") }
     let installer = Installer(game: game, toolkit: toolkit, progress: { step, fraction in
         print(String(format: "[%@ %3.0f%%]", "\(step)", fraction * 100))

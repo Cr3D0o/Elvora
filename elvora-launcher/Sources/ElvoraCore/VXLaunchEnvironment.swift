@@ -1,6 +1,6 @@
 import Foundation
 
-/// The one place the launcher adds cache placement to a VX child environment. `VICTORY_DATA_DIR`
+/// The one place the launcher adds cache placement to a VORTEX child environment. `VICTORY_DATA_DIR`
 /// is deliberately never set here: title saves stay in the Wine prefix and outside the cache, as
 /// the runtime requires. A caller that already set `VICTORY_DATA_DIR` keeps that value.
 public enum VXLaunchEnvironment {
@@ -153,7 +153,7 @@ public enum VXLaunchEnvironmentError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .dataInsideCache(let path):
-            return "VICTORY_DATA_DIR is inside the VX cache (\(path)); saves must stay outside it."
+            return "VICTORY_DATA_DIR is inside the VORTEX cache (\(path)); saves must stay outside it."
         }
     }
 }

@@ -219,7 +219,7 @@ struct XboxArcaneState: Equatable {
     var isInspecting: Bool
 }
 
-/// One run of VX on an Xbox title: starting, playing, stopping, or the last report after it
+/// One run of VORTEX on an Xbox title: starting, playing, stopping, or the last report after it
 /// ended. The runtime itself is the separate GPL VIctory program.
 struct XboxVXState: Equatable {
     enum Phase: Equatable {
@@ -662,7 +662,7 @@ final class AppModel: ObservableObject {
     @Published var xboxArcane: XboxArcaneState?
     private var xboxArcaneTask: Task<Void, Never>?
     private var xboxArcaneRun: ArcanePlay.Run?
-    /// VX's run of the selected Xbox title.
+    /// VORTEX's run of the selected Xbox title.
     @Published var xboxVX: XboxVXState?
     /// The title's recorded pipeline selection and the bounded warm derived from it. It is a
     /// separate local phase: it never starts the title and never calls the runtime's host prebuild.
@@ -688,9 +688,9 @@ final class AppModel: ObservableObject {
     private var vxPollTick = 0
     /// The run whose report was already settled, so one run joins the evidence once.
     private var vxAnalyzed: String?
-    /// macOS memory-pressure notices while a VX run is live.
+    /// macOS memory-pressure notices while a VORTEX run is live.
     private var vxPressure: DispatchSourceMemoryPressure?
-    /// The host-only VX capture for the live run; nil when no launch has produced one.
+    /// The host-only VORTEX capture for the live run; nil when no launch has produced one.
     var vxCapture: PerformanceCapture?
     var vxCaptureStarted: Date?
     var vxCaptureSampling = false
@@ -2655,7 +2655,7 @@ final class AppModel: ObservableObject {
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
         case .xbox:
-            // Play starts VX. A second press while it is live opens its panel,
+            // Play starts VORTEX. A second press while it is live opens its panel,
             // where Stop and the runtime's own log are.
             if let victory = xboxVX, victory.gameID == game.id, victory.isLive {
                 openXboxRuntime(game)
@@ -4125,7 +4125,7 @@ final class AppModel: ObservableObject {
 
     // MARK: Xbox play and preflight
 
-    /// Starts an Xbox title on VX: the user's separate VIctory
+    /// Starts an Xbox title on VORTEX: the user's separate VIctory
     /// checkout under Wine, with Metal doing the GPU work. It stages only a flat symlink view when
     /// the dump is nested, keeps one run at a time, and reads the runtime's own log.
     func playViaVX(_ game: Game, recordPipelines: Bool = false) {
@@ -4234,7 +4234,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// A VX start failure before the runtime runs leaves no runtime log of its own, so one line
+    /// A VORTEX start failure before the runtime runs leaves no runtime log of its own, so one line
     /// is kept here for a terminal to read after the panel is gone.
     private func recordVXFailure(_ message: String, game: Game) {
         let oneLine = message.replacingOccurrences(of: "\n", with: " | ")
@@ -4453,8 +4453,8 @@ final class AppModel: ObservableObject {
                 }
             }
             self.show(aheadPaused
-                       ? "Memory pressure: pipeline-ahead work paused for this run; the next VX launch keeps more memory free."
-                       : "Memory pressure: the pipeline-ahead pause marker could not be written; the next VX launch keeps more memory free.",
+                       ? "Memory pressure: pipeline-ahead work paused for this run; the next VORTEX launch keeps more memory free."
+                       : "Memory pressure: the pipeline-ahead pause marker could not be written; the next VORTEX launch keeps more memory free.",
                        symbol: "memorychip")
             self.xboxVX?.tuning = state.summary(titleID: self.xboxVX?.gameID)
         }
@@ -4559,22 +4559,22 @@ final class AppModel: ObservableObject {
     func quarantineVXCache() {
         let cache = currentVXCache
         guard let cache else {
-            show("No VX cache identity is recorded in this launcher session.", symbol: "archivebox")
+            show("No VORTEX cache identity is recorded in this launcher session.", symbol: "archivebox")
             return
         }
         guard xboxVX?.isLive != true else {
-            show("Stop the VX title before quarantining its cache.", symbol: "stop.circle")
+            show("Stop the VORTEX title before quarantining its cache.", symbol: "stop.circle")
             return
         }
         do {
             if let moved = try cache.layout.quarantine(reason: "user") {
-                show("VX cache moved to \(moved.lastPathComponent); nothing was deleted.",
+                show("VORTEX cache moved to \(moved.lastPathComponent); nothing was deleted.",
                      symbol: "archivebox")
             } else {
-                show("No VX cache exists yet for this identity.", symbol: "archivebox")
+                show("No VORTEX cache exists yet for this identity.", symbol: "archivebox")
             }
         } catch {
-            show("The VX cache was not moved: \(error.localizedDescription)",
+            show("The VORTEX cache was not moved: \(error.localizedDescription)",
                  symbol: "exclamationmark.triangle.fill")
         }
     }
@@ -4622,7 +4622,7 @@ final class AppModel: ObservableObject {
 
     /// Starts an Xbox title with the bundled ARCANE engine for a bounded guest-instruction budget.
     /// This executes the real entry and TLS path, reports the exact stop, and never claims a frame.
-    /// It stages no game file and never falls back to the separate VX runtime.
+    /// It stages no game file and never falls back to the separate VIctory runtime.
     func playViaArcane(_ game: Game) {
         if xboxVX?.isLive == true {
             show(T.text(.xboxVXStopFirst), symbol: "exclamationmark.triangle.fill")

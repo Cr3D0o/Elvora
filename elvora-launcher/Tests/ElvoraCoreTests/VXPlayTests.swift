@@ -480,7 +480,7 @@ final class VXPlayTests: XCTestCase {
 
     func testAnUnknownPerformanceModeIsRefused() throws {
         XCTAssertThrowsError(try plan(environment: ["VX_PERFORMANCE_MODE": "fast"])) { error in
-            XCTAssertEqual((error as? VXPlay.Failure)?.title, "No such VX performance mode")
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "No such VORTEX performance mode")
         }
     }
 
@@ -513,7 +513,7 @@ final class VXPlayTests: XCTestCase {
         // to the ladder's floor.
         XCTAssertEqual(try plan(environment: ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_GPU_BUDGET_MB": "512"]).performance.gpuBudgetMB, 2_560)
         XCTAssertThrowsError(try plan(environment: ["VICTORY_HOST": "vulkan"])) { error in
-            XCTAssertEqual((error as? VXPlay.Failure)?.title, "No such VX GPU host")
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "No such VORTEX GPU host")
         }
     }
 
@@ -532,7 +532,7 @@ final class VXPlayTests: XCTestCase {
     func testAnUnknownProfileListsTheSets() throws {
         XCTAssertThrowsError(try plan(profile: "8gb")) { error in
             let failure = error as? VXPlay.Failure
-            XCTAssertEqual(failure?.title, "No such VX profile")
+            XCTAssertEqual(failure?.title, "No such VORTEX profile")
             XCTAssertTrue(failure?.message.contains("16gb") ?? false)
         }
     }
@@ -578,7 +578,7 @@ final class VXPlayTests: XCTestCase {
         try manager.removeItem(at: checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
         XCTAssertThrowsError(try plan()) { error in
             let failure = error as? VXPlay.Failure
-            XCTAssertEqual(failure?.title, "The VX runtime is not built")
+            XCTAssertEqual(failure?.title, "The VIctory runtime is not built")
             XCTAssertTrue(failure?.message.contains("setup.sh") ?? false)
         }
     }

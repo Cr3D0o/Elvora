@@ -1,12 +1,16 @@
-# Performance lab: ARCANE and VX
+# Performance lab: ARCANE and VORTEX
 
-Elvora has two engine identities:
+Elvora has two console identities:
 
 - **ARCANE** owns PlayStation titles. The current PlayStation play path is the existing
   relinker/MoltenVK bundle; ARCANE's native renderer has no command-list/presenter frame yet.
-- **VX** (Victory eXecution) owns Xbox titles. VX is Elvora's abbreviation for its Xbox runtime
-  identity; it drives the user's separate **VIctory** GPL process under Wine and Metal. No VIctory
-  code is linked into `Elvora.app`.
+- **VORTEX** manages Xbox sessions. VORTEX is Elvora's Xbox orchestration, caching and evidence layer;
+  it drives the user's separate **VIctory** GPL process under Wine and Metal. No VIctory code is
+  linked into `Elvora.app`. VORTEX does not execute guest code; the native engine remains ARCANE.
+
+`VX` remains the internal code prefix and persisted key (`ConsoleEngine.vx`, `VXPlay`, panel IDs,
+`VX_PERFORMANCE_MODE`), not the product name. The naming and comparison record is
+[`vortex-engine-2026-12-07.md`](vortex-engine-2026-12-07.md).
 
 The performance work is measurement-first. A launch flag, a model or a short menu sample is not a
 performance result. The only claim this build makes is that the measurement and model layer
@@ -26,7 +30,8 @@ GTA VI A/B run is recorded.
   with `importRun(from:)` for a JSON run produced by an external sampler. The store does not read
   the file again after the copy.
 - `PerformanceLaunchLedger`, which writes the launch token before a runtime starts; an imported
-  run carrying that VX capture method is accepted only when its token is in this local ledger.
+  run carrying that VORTEX capture method (`vx-process-tree-ps`) is accepted only when its token
+  is in this local ledger.
 - `PerformanceLab.compare`, which takes three runs per side. It refuses a verdict for synthetic
   data, a changed build/scene/input/machine, mixed profiles, fewer than three runs, a run with
   fewer than 120 samples after warm-up, or the same profile on both sides.
@@ -36,14 +41,14 @@ GTA VI A/B run is recorded.
   in the brief.
 
 `Settings → Performance lab` reads the local store and shows the honest state: recorded runs (or
-none), ARCANE's native frame path is diagnostic-only, and VX's profile effect is measured only in
-a present-capped menu scene (see `docs/gta6-frame-measurement-2026-12-05.md`).
+none), ARCANE's native frame path is diagnostic-only, and VORTEX's profile effect is measured only
+in a present-capped menu scene (see `docs/gta6-frame-measurement-2026-12-05.md`).
 `elvora performance list`, `performance compare`, `performance frames` and `performance import`
 expose the same evidence from the CLI; import copies a JSON run produced by an external sampler
 without changing its source.
 
-`elvora performance frames <log>` reads the runtime's own host frame report out of a finished VX
-log (`N fps, M ms/frame (...)`, with its preparing and GPU shares), drops the first five frames
+`elvora performance frames <log>` reads the runtime's own host frame report out of a finished
+VORTEX log (`N fps, M ms/frame (...)`, with its preparing and GPU shares), drops the first five frames
 (`--warmup <n>` changes that) and reports nearest-rank p50/p95/max plus median preparing time, GPU
 time and draws.
 It records nothing and refuses a log without a frame report; a log's numbers do not become a
@@ -51,7 +56,7 @@ claimable GTA VI run by themselves. A log whose frame lines are all inside the w
 with its line count, not reported as a log without frames, and frame lines without a positive frame
 time are counted in `unmeasurable_frames` instead of being dropped silently.
 
-VX also records a small **partial host capture** for each launch: once every six seconds it sums
+VORTEX also records a small **partial host capture** for each launch: once every six seconds it sums
 the CPU% and resident memory of the shell/Wine/title process tree under the launch PID. It is
 stored as `source = realOther`, `frameMetricsAvailable = false`, with the launch token as its
 provenance. It is useful for spotting CPU or memory pressure, but it cannot produce an FPS claim
@@ -96,7 +101,7 @@ baseline exist.
 ## Real GTA VI protocol
 
 1. Use the same title build, stage path, machine, macOS version, scene and input fingerprint.
-2. VX now starts on its checkout-default profile: it leaves the checkout's environment untouched
+2. VORTEX now starts on its checkout-default profile: it leaves the checkout's environment untouched
    and records `checkout default` in its summary. The candidate is opt-in with
    `VX_PERFORMANCE_MODE=optimised`. The profile string is deliberately outside the fingerprint.
 3. Warm up, then record at least 120 comparable samples per run; three runs per side is the
@@ -112,23 +117,23 @@ baseline exist.
 
 ARCANE's current PlayStation path cannot satisfy this protocol: it has no frame/presenter path, so
 its renderer/JIT/culling/streaming entries remain gated. The native `xbox-start` diagnostic is an
-instruction-budget probe, not a VX performance run.
+instruction-budget probe, not a VORTEX performance run.
 
 ## Current evidence
 
 | Item | Evidence |
 | --- | --- |
 | ARCANE native Xbox diagnostic | Bounded instruction budget and exact stop; no frame |
-| VX external runtime | Real Account Picker frame on 2026-12-04 under VIctory/Wine; not produced by this profile |
-| VX checkout default | Menu/loading A/B on 2026-12-05: p50 33.30 ms, p95/max 34.50 ms after the two startup frames (53.7 and 47.1 ms); 30.0 fps ceiling set by the title's 33.333 ms interval |
-| VX candidate profile | Same capped scene: p50 33.30 ms, p95/max 33.60 ms after its two startup frames (47.3 and 60.4 ms), FSR4 config mismatch removed; opt-in, not a gameplay result |
+| VORTEX + VIctory external runtime | Real Account Picker frame on 2026-12-04 under VIctory/Wine; not produced by this profile |
+| VORTEX checkout default | Menu/loading A/B on 2026-12-05: p50 33.30 ms, p95/max 34.50 ms after the two startup frames (53.7 and 47.1 ms); 30.0 fps ceiling set by the title's 33.333 ms interval |
+| VORTEX candidate profile | Same capped scene: p50 33.30 ms, p95/max 33.60 ms after its two startup frames (47.3 and 60.4 ms), FSR4 config mismatch removed; opt-in, not a gameplay result |
 | ASTRIX Vision | Host-side post-capture frame generation; menu/loading measurements only |
 | Real GTA VI gameplay A/B | **None** |
 
-Focused checks for 0.8.3: the VX cache/play/performance suite passed 105/105, and the full
-`swift test` run passed with 0 failures (the opt-in VX integration and CI-only window tests were
-skipped). The cache report is read-only; the only write in the cache path is copying an existing
+Focused checks for 0.8.3: the VX-prefixed cache/play/performance suite passed 105/105, and the
+full `swift test` run passed with 0 failures (the opt-in VX integration and CI-only window tests
+were skipped). The cache report is read-only; the only write in the cache path is copying an existing
 prefix's wide-store lists into the new identity, so fault tracking keeps its Rosetta lists.
 
-The 8 GB M3 used for the earlier VX check is below the memory range VIctory's testers document.
+The 8 GB M3 used for the earlier VORTEX check is below the memory range VIctory's testers document.
 That makes it a setup/readiness machine, not a source of credible FPS claims.

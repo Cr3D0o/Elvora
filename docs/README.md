@@ -12,6 +12,7 @@ covers the project overview and build steps.
 | [elvora-memory-review.md](elvora-memory-review.md) | Memory architecture investigation, option scores, the retain-and-harden decision and its evidence |
 | [findings-macos-address-space.md](findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS, with the experiments run |
 | [launcher-fixes.md](launcher-fixes.md) | Three launcher fixes, with their tests |
+| [vortex-engine-2026-12-07.md](vortex-engine-2026-12-07.md) | VORTEX identity, the comparison with the external VIctory runtime, and evidence-based improvements for both layers |
 | [theme-system.md](theme-system.md) | Theme model, appearance recipes, gallery previews, Studio, presets, persistence and accessibility |
 | [elvora-overhaul-scorecard-2026-12.md](elvora-overhaul-scorecard-2026-12.md) | Compatibility scorecard and the work still outstanding |
 | [victory-elvora-engineering-audit-2026-12-03.md](victory-elvora-engineering-audit-2026-12-03.md) | VIctory-macOS architecture and licensing audit, Elvora comparison, four-system map and the measured XMem/ASTRIX implementation |

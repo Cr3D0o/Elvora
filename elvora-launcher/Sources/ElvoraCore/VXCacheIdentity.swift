@@ -12,16 +12,16 @@ public enum VXCacheIdentityError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingTitle:
-            return "The title has no identifier for a VX cache."
+            return "The title has no identifier for a VORTEX cache."
         case .unreadable(let path):
-            return "The VX cache identity cannot read \(path)."
+            return "The VORTEX cache identity cannot read \(path)."
         case .notAFile(let path):
-            return "The VX cache identity expects a regular file at \(path)."
+            return "The VORTEX cache identity expects a regular file at \(path)."
         }
     }
 }
 
-/// What a VX cache is keyed by. The digest is the path component; the individual fields are kept
+/// What a VORTEX cache is keyed by. The digest is the path component; the individual fields are kept
 /// so the panel can explain why a cache is cold after a runtime, profile or host change.
 public struct VXCacheIdentity: Equatable, Sendable {
     public let titleID: String
@@ -281,14 +281,14 @@ public enum VXCacheQuarantineError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .outsideCacheRoot:
-            return "The VX cache path is outside Elvora's cache root."
+            return "The VORTEX cache path is outside Elvora's cache root."
         case .symbolicLink:
-            return "The VX cache path is a symbolic link; it was not moved."
+            return "The VORTEX cache path is a symbolic link; it was not moved."
         }
     }
 }
 
-/// The one owner of a VX cache identity and its placement, carried by `VXPlay.Plan` and the
+/// The one owner of a VORTEX cache identity and its placement, carried by `VXPlay.Plan` and the
 /// panel. It is computed from the original game executable, so a nested symlink stage shares the
 /// source's identity. `prepareFingerprint` is the digest this prepare uses; a caller can compare
 /// it with a later state's digest to detect a changed runtime, profile, host or title.

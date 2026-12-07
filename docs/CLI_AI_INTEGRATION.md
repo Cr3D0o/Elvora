@@ -61,7 +61,7 @@ The accepted launch response is deliberately not a success claim:
 }
 ```
 
-Use `game status` after a short delay. States are observed from the GUI, not invented. Xbox titles use VX's external VIctory process; ARCANE is early-stage, and a process existing or a request being accepted is not the same as a playable game.
+Use `game status` after a short delay. States are observed from the GUI, not invented. Xbox titles use VORTEX, which drives the external VIctory process; ARCANE is early-stage, and a process existing or a request being accepted is not the same as a playable game.
 
 `elvora test simulation` is only the legacy remote interface's pretend-launch mode. Never report a simulation as a real launch.
 

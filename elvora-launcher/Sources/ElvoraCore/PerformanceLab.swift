@@ -133,7 +133,7 @@ public enum PerformanceEngine: String, Codable, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .arcane: return "ARCANE"
-        case .vx: return "VX"
+        case .vx: return ConsoleEngine.vortexName
         }
     }
 }
@@ -147,7 +147,7 @@ public enum PerformanceSource: String, Codable, Sendable {
 }
 
 /// Everything that must match before two runs can be compared. The profile is deliberately not
-/// part of the fingerprint: comparing the checkout default with the VX profile is the point.
+/// part of the fingerprint: comparing the checkout default with the VORTEX profile is the point.
 public struct PerformanceFingerprint: Codable, Equatable, Sendable {
     public var engine: PerformanceEngine
     public var titleID: String
@@ -197,7 +197,7 @@ public struct PerformanceProvenance: Codable, Equatable, Sendable {
 }
 
 /// The launch ledger records the tokens Elvora minted before starting a runtime. An imported run
-/// can carry any string; a comparison accepts the VX host capture method only when its token is
+/// can carry any string; a comparison accepts the VORTEX host capture method only when its token is
 /// in this local ledger. The ledger is evidence of a local launch, not a cryptographic signature.
 public struct PerformanceLaunchLedger: Sendable {
     public struct Entry: Codable, Equatable, Sendable {

@@ -1,5 +1,9 @@
 # GTA VI frame measurement — 2026-12-05
 
+> **Naming note (2026-12-07):** the Xbox layer formerly called **VX** is now **VORTEX**
+> (Virtualized Orchestration Runtime for Translated EXecution). This measured report keeps the
+> name used at the time; code identifiers, environment variables and cache paths are unchanged.
+
 This report records what the real Xbox GTA VI package did when Elvora ran it through VX on this
 machine, and what ARCANE's bounded start measured on the same machine. It does not claim gameplay
 FPS for either engine. Every number below comes from a run that happened; nothing is modelled or

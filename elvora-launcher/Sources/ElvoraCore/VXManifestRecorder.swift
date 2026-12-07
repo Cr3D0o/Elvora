@@ -1,6 +1,6 @@
 import Foundation
 
-/// The one policy for turning a clean VX run into a manifest and for attaching a prepared
+/// The one policy for turning a clean VORTEX run into a manifest and for attaching a prepared
 /// launch's first frame to the exact warm result. The app and the CLI both call this, so a
 /// ceiling probe or a forced stop cannot be archived as a normal selection in one surface while
 /// the other refuses it.

@@ -322,7 +322,7 @@ func compatibility(context: Context) throws -> CLIOutcome {
     let game = resolved.game, root = resolved.root
     var blockers: [String] = []
     var warnings: [String] = []
-    if game.executable == .xbox { blockers.append("Xbox play is the GUI's VX path; this compatibility report has no PS5 launch path.") }
+    if game.executable == .xbox { blockers.append("Xbox play is the GUI's VORTEX path; this compatibility report has no PS5 launch path.") }
     if game.isDecoy { blockers.append("Decoy build: no game executable.") }
     let state = installState(of: game, root: root)
     if !state.installed { blockers.append("Not installed; the game must be unlocked before launch.") }

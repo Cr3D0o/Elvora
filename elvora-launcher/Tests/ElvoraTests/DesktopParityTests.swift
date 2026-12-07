@@ -101,12 +101,12 @@ final class DesktopParityTests: XCTestCase {
         XCTAssertEqual(try row(model.togetherRows(), "privacy-public-profile").detail, TChat.text(.publicProfileHint))
     }
 
-    func testSettingsNamesArcaneForPlayStationAndVXForXbox() throws {
+    func testSettingsNamesArcaneForPlayStationAndVortexForXbox() throws {
         let engine = try rows(try LauncherFixture.model(), "engine")
         XCTAssertEqual(engine.map(\.id), ["engineArcane", "engineVX", "engineToolkit"])
         XCTAssertEqual(try row(engine, "engineArcane").title, "ARCANE")
         XCTAssertEqual(try row(engine, "engineArcane").detail, TE.text(.engineArcaneDetail))
-        XCTAssertEqual(try row(engine, "engineVX").title, "VX")
+        XCTAssertEqual(try row(engine, "engineVX").title, "VORTEX")
         XCTAssertEqual(try row(engine, "engineVX").detail, TE.text(.engineVXDetail))
         XCTAssertEqual(try row(engine, "engineToolkit").title, "Toolkit")
     }
@@ -120,11 +120,11 @@ final class DesktopParityTests: XCTestCase {
                 XCTAssertEqual(rows.map(\.id), ["performance-section", "performance-real", "performance-arcane", "performance-vx", "performance-vx-cache", "performance-models", "performance-gates", "performance-vx-tuning", "performance-vx-mode", "performance-vx-lever", "performance-vx-pipeline-ahead", "performance-vx-lowdetail", "performance-vx-ladder", "performance-vx-governor", "performance-vx-ceiling", "performance-vx-reset", "performance-protocol"])
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("None recorded"))
         XCTAssertTrue(try row(rows, "performance-arcane").title.contains("ARCANE"))
-        XCTAssertTrue(try row(rows, "performance-vx").title.contains("VX"))
+        XCTAssertTrue(try row(rows, "performance-vx").title.contains("VORTEX"))
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-gates").detail).contains("50 techniques"))
     }
 
-    func testThePerformanceLabShowsAPartialVXHostCapture() throws {
+    func testThePerformanceLabShowsAPartialVortexHostCapture() throws {
         let model = try LauncherFixture.model()
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("Elvora-performance-\(UUID().uuidString)", isDirectory: true)
@@ -139,7 +139,7 @@ final class DesktopParityTests: XCTestCase {
         capture.record(atSeconds: 10, cpuPercent: 50, residentMB: 2_000)
         try store.save(capture.makeRun(warmupSeconds: 5, notes: "host only"))
         let rows = model.performanceRows(store: store)
-        XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("partial VX host capture"))
+        XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("partial VORTEX host capture"))
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-gates").detail).contains("50 techniques"))
     }
 

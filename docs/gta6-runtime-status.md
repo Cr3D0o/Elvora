@@ -1,5 +1,9 @@
 # GTA VI Xbox runtime status — 2026-12-05
 
+> **Naming note (2026-12-07):** the Xbox layer formerly called **VX** is now **VORTEX**
+> (Virtualized Orchestration Runtime for Translated EXecution). This report keeps the name used at
+> the time; code identifiers, environment variables and cache paths are unchanged.
+
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable or that Xbox services are emulated. A genuine Metal-backed
@@ -764,7 +768,7 @@ across the three runs. The 290 M rate is more than twice the 20 M rate, and the 
 like-for-like: the 20 M runs stop at `H GFX: BLOCKED` before the guest creates the D3D12.X device,
 while the 290 M run reaches it (`H GFX: PARTIAL`, slots 78/79) and executes a different stretch of
 the program. Only the order of magnitude is stable. The stop is unchanged — slots 78/79 and 0
-frames — and no FPS is claimed. The same session's VX frame
+frames — and no FPS is claimed. The same session's VORTEX frame
 A/B, the title-requested 33.333 ms interval that caps the menu at 30 fps, and the measurement
 tooling are recorded in `docs/gta6-frame-measurement-2026-12-05.md`.
 

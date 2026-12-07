@@ -352,7 +352,7 @@ final class PerformanceLabTests: XCTestCase {
         } catch let error as VXFrameLogError {
             XCTAssertEqual(error, .notFound(path: path))
             XCTAssertTrue(error.isNotFound)
-            XCTAssertEqual(error.message, "VX log not found: \(path)")
+            XCTAssertEqual(error.message, "VORTEX log not found: \(path)")
         } catch {
             XCTFail("unexpected error: \(error)")
         }

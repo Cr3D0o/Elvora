@@ -14,7 +14,7 @@ func installInspect(context: Context) throws -> CLIOutcome {
     let plan = toolkit.map { Installer.plan(game: game, toolkit: $0, root: root) }
     let free = FreeSpace.available(at: root)
     var blockers: [String] = []
-    if game.executable == .xbox { blockers.append("Xbox titles are not converted by the PS5 installer; start them with the GUI's VX Play action.") }
+    if game.executable == .xbox { blockers.append("Xbox titles are not converted by the PS5 installer; start them with the GUI's VORTEX Play action.") }
     if game.isDecoy { blockers.append("This is a decoy build with no usable executable.") }
     if game.executable == .unreadable { blockers.append("The executable cannot be read.") }
     if toolkit == nil { blockers.append("No unlock toolkit was found.") }
@@ -37,7 +37,7 @@ func install(context: Context) throws -> CLIOutcome {
     try requireArguments(context, 1, "install needs a game ID or title ID")
     let resolved = try resolveGame(context.arguments[0])
     let game = resolved.game, root = resolved.root
-    guard game.executable != .xbox else { throw CLIError.unsupported("Xbox titles are not converted by the PS5 installer; use the GUI's VX Play action.") }
+    guard game.executable != .xbox else { throw CLIError.unsupported("Xbox titles are not converted by the PS5 installer; use the GUI's VORTEX Play action.") }
     guard !game.isDecoy else { throw CLIError.compatibility("This is a decoy build and cannot be installed.") }
     guard game.executable != .unreadable else { throw CLIError.compatibility("The game executable cannot be read.") }
     guard let toolkit = Toolkit.locate() else { throw CLIError.compatibility("No unlock toolkit was found; install one in Elvora or set ELVORA_TOOLKIT.") }
@@ -174,7 +174,7 @@ func gameLaunch(context: Context) throws -> CLIOutcome {
     try requireArguments(context, 1, "game launch needs a game ID or title ID")
     let resolved = try resolveGame(context.arguments[0])
     let game = resolved.game
-    guard game.executable != .xbox else { throw CLIError.unsupported("Xbox launch is the GUI's VX path; `game launch` is PlayStation-only.") }
+    guard game.executable != .xbox else { throw CLIError.unsupported("Xbox launch is the GUI's VORTEX path; `game launch` is PlayStation-only.") }
     guard !game.isDecoy else { throw CLIError.compatibility("This decoy build has no executable.") }
     let state = installState(of: game, root: resolved.root)
     guard state.installed else { throw CLIError.compatibility("The game is not installed; run install inspect and install first.") }

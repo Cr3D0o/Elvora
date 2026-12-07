@@ -149,7 +149,7 @@ public enum VXPrebuildError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .noCache: return "The VX identity cache is not active, so host prebuild was not started."
+        case .noCache: return "The VORTEX identity cache is not active, so host prebuild was not started."
         case .noPackRoot: return "No regular Game/shaders.rpf was found in the original title dump."
         case .packNotRegular(let path): return "The pack root is not a regular shader archive: \(path)"
         case .packIsSymbolicLink(let path): return "The pack root is a symbolic link; pass the original archive: \(path)"

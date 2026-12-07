@@ -270,7 +270,7 @@ func capabilities(context: Context) -> CLIOutcome {
         "commands": specs,
         "global_options": CLICommandSpec.globalOptions.map { ["name": $0.name, "takes_value": $0.takesValue, "description": $0.description] },
         "application": ["name": "Elvora", "bundle_identifier": ElvoraPreferences.bundleIdentifier, "gui_required_for": ["game launch", "game stop", "processes", "controller", "game test-runtime"]],
-        "notes": ["run is not reported as running until Elvora observes a process", "simulation is available only as `test simulation` through elvora-tool remote", "Xbox titles can be launched through the Elvora GUI's VX path; `game launch` is the PlayStation path"],
+        "notes": ["run is not reported as running until Elvora observes a process", "simulation is available only as `test simulation` through elvora-tool remote", "Xbox titles can be launched through the Elvora GUI's VORTEX path; `game launch` is the PlayStation path"],
     ]
     if context.options.has("json") { return CLIOutcome(data: data, human: "") }
     var text = "Elvora CLI \(ElvoraCLI.version), schema \(ElvoraCLI.schemaVersion)\n\n"
@@ -467,7 +467,7 @@ func gameTest(context: Context) throws -> CLIOutcome {
     check("executable", FileManager.default.isReadableFile(atPath: folder.appendingPathComponent("eboot.bin").path), "eboot.bin", critical: true)
     check("metadata", FileManager.default.fileExists(atPath: folder.appendingPathComponent("sce_sys/param.json").path), "sce_sys/param.json")
     check("executable_format", game.executable != .unreadable, executableName(game.executable), critical: true)
-    check("platform_runtime", true, game.executable == .xbox ? "Xbox play is the GUI's VX path" : "PS5")
+    check("platform_runtime", true, game.executable == .xbox ? "Xbox play is the GUI's VORTEX path" : "PS5")
     let state = installState(of: game, root: root)
     check("installation", state.installed && !state.outdated, state.state, critical: true)
     let toolkit = Toolkit.locate()

@@ -6,7 +6,7 @@
 
 **PS5 and Xbox compatibility work for Apple silicon.**
 
-One native macOS launcher, with its clean-room Rust ARCANE engine and VX's external GPL VIctory Xbox runtime.
+One native macOS launcher, with its clean-room Rust ARCANE engine and VORTEX, the Elvora-owned Xbox layer that drives the external GPL VIctory runtime.
 
 [![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![License](https://img.shields.io/badge/license-source--available-2563EB?style=flat-square)](LICENSE)
@@ -14,7 +14,7 @@ One native macOS launcher, with its clean-room Rust ARCANE engine and VX's exter
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=white)](elvora-launcher/rust)
 
-[Download](https://github.com/Cr3D0o/Elvora/releases/latest) · [Build from source](#build-from-source) · [ARCANE engine](#arcane) · [Documentation](#documentation)
+[Download](https://github.com/Cr3D0o/Elvora/releases/latest) · [Build from source](#build-from-source) · [ARCANE engine](#arcane) · [VORTEX Xbox layer](docs/vortex-engine-2026-12-07.md) · [Documentation](#documentation)
 
 </div>
 
@@ -27,20 +27,21 @@ One native macOS launcher, with its clean-room Rust ARCANE engine and VX's exter
 
 ## What is Elvora?
 
-Elvora is one macOS app. It has two engine identities: **ARCANE** for PlayStation titles and
-**VX** (Victory eXecution) for Xbox titles. ARCANE and the Xbox preflight are Rust crates in the launcher's workspace,
-built by the launcher's build script. VX is Elvora's abbreviation for its Xbox runtime; it drives
-the separate GPL VIctory process under Wine/Metal and contains no VIctory code.
+Elvora is one macOS app. It has two console identities: **ARCANE** for PlayStation titles and
+**VORTEX** for Xbox titles. ARCANE is the built-in native Rust engine; its Xbox preflight is a Rust
+crate in the launcher's workspace, built by the launcher's build script. VORTEX is Elvora's Xbox
+orchestration, caching and evidence layer: it drives the separate GPL VIctory process under
+Wine/Metal and contains no VIctory code. (`VX` remains the internal code prefix and persisted key.)
 
 | | Part | What it does |
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. The current PlayStation play path still uses the relinker/MoltenVK bundle; ARCANE's native presenter is not wired into it yet. |
-| 🎮 | **VX · Xbox**, external runtime identity | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness and logs. It starts with the checkout's own configuration; the candidate launch profile is opt-in, and its A/B is a present-capped loading scene, not gameplay. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
+| 🎮 | **VORTEX · Xbox**, external-runtime orchestration | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness, cache identity, preparation and logs. It starts with the checkout's own configuration; the candidate launch profile is opt-in, and its A/B is a present-capped loading scene, not gameplay. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
 
-Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. VX is
-the exception by design: it starts a separate GPL process, which is why no VIctory code is linked
-into `Elvora.app`. ARCANE has a genuine Metal-backed D3D12.X device, real buffer/texture resources,
+Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime.
+VORTEX is the exception by design: it starts a separate GPL process, which is why no VIctory code
+is linked into `Elvora.app`. ARCANE has a genuine Metal-backed D3D12.X device, real buffer/texture resources,
 real DIRECT/COMPUTE/COPY command queues and genuine `MTLSharedEvent`-backed fences; the app-level
 queue probe submits completed Metal command buffers and a verified blit fill, and the fence probe
 waits on a real guest event after Metal completion. Command lists, a Metal presenter, a frame and
@@ -52,11 +53,11 @@ gameplay remain unimplemented, so no native ARCANE frame is claimed.
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; command lists, general RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
-| VX Xbox runtime | **External, play-oriented.** The Play action starts VX, which drives the user's separate GPL VIctory process under Wine and Metal; the launcher owns readiness, staging, one-run lifecycle, logs and stop. The bundled `arcane xbox-start` native start remains a separate diagnostic and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with no frame. No VIctory code is linked or shipped. |
+| VORTEX Xbox layer | **External runtime, Elvora-managed.** The Play action starts a VORTEX session, which drives the user's separate GPL VIctory process under Wine and Metal; the launcher owns readiness, staging, cache identity, one-run lifecycle, logs and stop. The bundled `arcane xbox-start` native start remains a separate diagnostic and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with no frame. No VIctory code is linked or shipped. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
 The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
-repository. `Settings → Engine` lists **ARCANE · PlayStation**, **VX · Xbox** and the unlock
+repository. `Settings → Engine` lists **ARCANE · PlayStation**, **VORTEX · Xbox** and the unlock
 toolkit's version, or says when the toolkit is missing; there is no engine picker or download.
 ARCANE is built and shipped with the app, but its native renderer is not yet wired into the
 PlayStation unlock/play path. Performance work is tracked in
@@ -70,11 +71,11 @@ PlayStation unlock/play path. Performance work is tracked in
 
 Releases are ad-hoc signed and ship `SHA256SUMS` plus `SHA256SUMS.sig`; the app is not Developer ID signed or notarized.
 
-VX does not bundle VIctory. To use Xbox titles, set `VICTORY_ROOT` (or `ELVORA_VICTORY_ROOT`) to a
-separate VIctory checkout containing `tools/macos/victory.sh`, run its `./setup.sh`, and launch
+VORTEX does not bundle VIctory. To use Xbox titles, set `VICTORY_ROOT` (or `ELVORA_VICTORY_ROOT`)
+to a separate VIctory checkout containing `tools/macos/victory.sh`, run its `./setup.sh`, and launch
 Elvora from Terminal so the app inherits the variable:
 `VICTORY_ROOT="$HOME/VIctory-macOS" /Applications/Elvora.app/Contents/MacOS/Elvora`. Without it,
-Play in VX reports that the runtime is not set up.
+Play in VORTEX reports that the runtime is not set up.
 
 ## Build from source
 
@@ -176,6 +177,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | VORTEX identity, the comparison with the external VIctory runtime, and evidence-based improvements for both layers |
 | [docs/releases/0.8.3.md](docs/releases/0.8.3.md) | 0.8.3 release notes: ARCANE's offscreen Metal render pass and VX's per-title cache identity and non-destructive quarantine |
 | [docs/releases/0.8.2.md](docs/releases/0.8.2.md) | 0.8.2 release notes: the runtime's GPU backend stays visible after exit, and the CPU/GPU split stated precisely |
 | [docs/releases/0.8.1.md](docs/releases/0.8.1.md) | 0.8.1 release notes: Play after the first staging fixed, pre-start failures logged, and the runtime's GPU backend shown in the panel |
