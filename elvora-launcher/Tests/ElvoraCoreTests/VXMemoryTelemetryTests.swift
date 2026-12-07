@@ -92,7 +92,7 @@ final class VXMemoryTelemetryTests: XCTestCase {
             VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta",
                     frames: 120, p50MS: 99, p95MS: 119, maxMS: 198,
                     medianGPUMS: 10, draws: 100, lever: "idle-release",
-                    leverSwitches: ["VICTORY_IDLE_RELEASE_S"],
+                    leverSwitches: ["VICTORY_IDLE_RELEASE_S=30"],
                     peakResidentMB: 900, pressureEvents: 0)
         }
         let evaluation = VXSingleLeverAB.evaluate(baseline: baseline, candidate: candidate)
@@ -110,7 +110,7 @@ final class VXMemoryTelemetryTests: XCTestCase {
                                      titleID: "gta", durationSeconds: 600, frames: 120,
                                      p50MS: 99, p95MS: 119, maxMS: 198, medianGPUMS: 10,
                                      draws: 100, lever: "idle-release",
-                                     leverSwitches: ["VICTORY_IDLE_RELEASE_S"],
+                                     leverSwitches: ["VICTORY_IDLE_RELEASE_S=30"],
                                      peakResidentMB: 900, pressureEvents: 3)]
         let pressureEvaluation = VXSingleLeverAB.evaluate(baseline: baseline,
                                                           candidate: worsePressure)
@@ -119,11 +119,19 @@ final class VXMemoryTelemetryTests: XCTestCase {
 
         var twoSwitches = worsePressure
         twoSwitches[0].pressureEvents = 0
-        twoSwitches[0].leverSwitches = ["VICTORY_IDLE_RELEASE_S", "VICTORY_WRITTEN_CACHE"]
+        twoSwitches[0].leverSwitches = ["VICTORY_IDLE_RELEASE_S=30", "VICTORY_WRITTEN_CACHE=1"]
         let switchEvaluation = VXSingleLeverAB.evaluate(baseline: baseline,
                                                         candidate: twoSwitches)
         XCTAssertEqual(switchEvaluation.verdict, .invalid)
         XCTAssertTrue(switchEvaluation.reasons.contains { $0.contains("single environment switch") })
+
+        var mismatchedValue = [worsePressure[0], worsePressure[0]]
+        mismatchedValue[0].pressureEvents = 0
+        mismatchedValue[1].pressureEvents = 0
+        mismatchedValue[1].leverSwitches = ["VICTORY_IDLE_RELEASE_S=45"]
+        let valueEvaluation = VXSingleLeverAB.evaluate(baseline: baseline, candidate: mismatchedValue)
+        XCTAssertEqual(valueEvaluation.verdict, .invalid)
+        XCTAssertTrue(valueEvaluation.reasons.contains { $0.contains("same single environment switch") })
     }
 
     func testSingleLeverEvaluatorRejectsBundleAndFrameRegression() {
@@ -143,7 +151,7 @@ final class VXMemoryTelemetryTests: XCTestCase {
             VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta",
                     frames: 120, p50MS: 110, p95MS: 130, maxMS: 210,
                     medianGPUMS: 10, draws: 100, lever: "idle-release",
-                    leverSwitches: ["VICTORY_IDLE_RELEASE_S"],
+                    leverSwitches: ["VICTORY_IDLE_RELEASE_S=30"],
                     peakResidentMB: 900, pressureEvents: 0)
         }
         let regression = VXSingleLeverAB.evaluate(baseline: baseline, candidate: slower)

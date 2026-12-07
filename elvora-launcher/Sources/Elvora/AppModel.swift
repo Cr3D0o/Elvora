@@ -4316,7 +4316,8 @@ final class AppModel: ObservableObject {
                 VXABRun(mode: mode, profile: profile, build: build, titleID: id,
                         durationSeconds: duration, summary: $0,
                         lever: plan.performance.tuning.lever?.rawValue,
-                        leverSwitches: Array(plan.performance.tuning.environment.keys).sorted(),
+                        leverSwitches: plan.performance.tuning.environment
+                            .map { "\($0.key)=\($0.value)" }.sorted(),
                         cacheIdentity: plan.cache?.identity.digest,
                         peakResidentMB: capturePeakResidentMB,
                         peakSwapUsedMB: capturePeakSwapMB,

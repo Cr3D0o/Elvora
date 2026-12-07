@@ -207,7 +207,8 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var draws: Int
     /// Rank 3 evidence. Optional so old A/B files still decode.
     public var lever: String?
-    /// The environment keys a single-lever run actually set. Optional for older evidence.
+    /// The environment `key=value` switches a single-lever run actually set. Optional for older
+    /// evidence. Values matter: a key alone cannot prove the lever's documented setting.
     public var leverSwitches: [String]?
     public var cacheIdentity: String?
     public var peakResidentMB: Double?

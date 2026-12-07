@@ -1,14 +1,16 @@
-# Elvora 0.9.0-rc.5 — VX memory telemetry and single-lever controls
+# Elvora 0.9.0-rc.6 — VX memory telemetry and single-lever controls
 
 This is a development prerelease for the Rank 3 pass on the VX path. It does not replace the
-stable 0.8.3 release, and it supersedes 0.9.0-rc.2, rc.3 and rc.4 for testing. Rank 4 and Rank 5
-are not part of this release.
+stable 0.8.3 release, and it supersedes 0.9.0-rc.2 through rc.5 for testing. Rank 4 and Rank 5 are
+not part of this release.
 
 ## What changed
 
 - VX warm runs now sample the real process tree once a second for resident memory, physical
-  footprint, system swap and macOS memory-pressure level. Only peaks and pressure transitions are
-  retained, so a long warm cannot grow the evidence in memory.
+  footprint, system swap and macOS memory-pressure level. One immediate sample is taken at launch,
+  and completion requires at least one real memory sample; a warm that exits before any
+  measurement cannot report success. Only peaks and pressure transitions are retained, so a long
+  warm cannot grow the evidence in memory.
 - A warm has an explicit **4,096 MB process-tree budget** (CLI `--memory-limit`, 512–8,192 MB).
   Crossing it stops and reaps the warm tree; a survivor keeps the existing lock rule.
 - Warm workers are pressure-aware: two at normal pressure, one when macOS already reports warning
@@ -25,9 +27,10 @@ are not part of this release.
   `pipeline-ahead` are selectable; each sets exactly one runtime switch over the checkout base.
   The rejected `texture-heap`, pressure-regressing `shader-arena`, and visual
   `render-scale`/`low-detail` experiments are not offered. The normal 8 GB bundle stays the
-  default. `VXSingleLeverAB` rejects a comparison that changed more than one environment switch,
-  mixed a title/build/cache, used a short or unmatched run, regressed p50 by more than 2 %, or
-  increased pressure.
+  default. `VXSingleLeverAB` requires every candidate run to carry the same single
+  `key=value` environment switch (a key name alone cannot prove its value), and rejects a
+  comparison that changed more than one switch, mixed a title/build/cache, used a short or
+  unmatched run, regressed p50 by more than 2 %, or increased pressure.
 - The live VX host capture now records the same process-tree RSS and swap evidence into the
   settled A/B run, in addition to the runtime's own frame report.
 
@@ -91,12 +94,13 @@ This exercises the budget and sampler, but it is not a before/after claim agains
 
 ## Verification
 
-- Swift full suite: **1,597 tests, 20 skipped, 0 failures**. The separate CLI, SharePlay, online,
+- Swift full suite: **1,596 tests, 20 skipped, 0 failures**. The separate CLI, SharePlay, online,
   media-server, Astrix and app targets also passed in the same run.
-- Focused Rank 3 tests: 13 telemetry/lever tests, 12 warm tests and 46 VX Play tests passed.
+- Focused Rank 3 tests: 13 telemetry/lever tests, 12 warm tests, 46 VX Play tests and the
+  Performance lab tests passed.
 - Rust workspace tests passed; `cargo clippy --workspace --all-targets -- -D warnings` passed.
 - The packaged app is built and launched as part of the release check. The final rerun is after
-the pressure-escalation, hard-budget, selector and label fixes.
+  the pressure-escalation, hard-budget, selector, strict switch-evidence and duplicate-sampler fixes.
 
 ## Limits
 

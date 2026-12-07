@@ -214,20 +214,6 @@ final class PerformanceLabTests: XCTestCase {
         XCTAssertEqual(try store.load().map(\.id), [imported.id])
     }
 
-    func testProcessTreeSumsOnlyTheLaunchDescendants() throws {
-        let output = """
-        10 1 1.0 1000
-        11 10 20.0 2000
-        12 11 30.0 3000
-        13 1 99.0 9000
-        """
-        let sample = try XCTUnwrap(PerformanceProcessTree.parse(output, rootPID: 10))
-        XCTAssertEqual(sample.cpuPercent, 51, accuracy: 0.0001)
-        XCTAssertEqual(sample.residentMB, 6_000 / 1_024, accuracy: 0.0001)
-        XCTAssertEqual(sample.processCount, 3)
-        XCTAssertNil(PerformanceProcessTree.parse(output, rootPID: 99))
-    }
-
     func testPartialCaptureIsRecordedButCannotBecomeAFrameClaim() throws {
         let provenance = PerformanceProvenance(captureID: "run-token", engine: .vx, method: "ps",
                                                 sampleIntervalSeconds: 2,

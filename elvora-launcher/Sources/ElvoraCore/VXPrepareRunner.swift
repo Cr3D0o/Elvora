@@ -121,6 +121,11 @@ public enum VXPrepareRunner {
         }
 
         if failure == nil {
+            // Take one sample before the loop so a warm that finishes inside the first second still
+            // has at least one real measurement for its budget decision.
+            if let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
+                memory.observe(snapshot)
+            }
             let deadline = started.addingTimeInterval(max(1, timeout))
             var nextMemorySample = Date()
             while process.isRunning {
@@ -182,6 +187,9 @@ public enum VXPrepareRunner {
                                                  initialPressureLevel: initialPressureLevel) {
             failure = stop + " The process had already exited."
         }
+        if failure == nil, memory.sampleCount == 0 {
+            failure = "The warm finished without a memory sample; its budget is unverified."
+        }
         let finished = Date()
         // Make sure the log is flushed before parsing it.
         try? handle.synchronize()
@@ -190,7 +198,8 @@ public enum VXPrepareRunner {
         let after = VXCache.report(cache: cacheURL, driver: driver)
         let hostAfter = hostLibraryBytes(cacheURL)
         let status = process.terminationStatus
-        let succeeded = failure == nil && status == 0 && parsed?.completed == true && !memory.overBudget
+        let succeeded = failure == nil && status == 0 && parsed?.completed == true
+            && memory.sampleCount > 0 && !memory.overBudget
         let result = VXWarmResult(
             manifestFingerprint: manifest.fingerprint,
             runtimeFingerprint: parsed?.runtimeFingerprint,
