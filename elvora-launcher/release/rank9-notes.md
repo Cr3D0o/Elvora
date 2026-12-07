@@ -15,15 +15,18 @@ update path, or an owned-runtime selection is added. To test the owned build now
 
 - `177fc2a` adds the same runtime-packaging warning to the tracked rc.17 notes that the published
   rc.17 GitHub body already carried.
-- There are **no source, runtime or asset changes** in this release. `Elvora.app` is rebuilt from
-  the same launcher code as rc.17; the only source-tree commit after rc.17 is the documentation
-  clarification.
+- There are **no source-code, runtime or asset changes** in this release. `Elvora.app` is
+  rebuilt from the same launcher code as rc.17; the commits after rc.17 only add release
+  documentation.
 - No FPS, frame-time, memory, CPU or GPU improvement is claimed. No new game-runtime or gameplay
   capability is claimed.
 
 ## Verification
 
-- Full Swift suite: **1663 tests executed, 21 skipped, 0 failures**.
+- Full `swift test` run across every test bundle: **1953 tests executed, 35 skipped, 0 failures**.
+  The run was made on `177fc2a`; the only later change is the release-notes commit, which does not
+  affect executable code. The skipped tests are opt-in integration or window tests whose
+  environment was not supplied.
 - `scripts/test-release-version.sh`: passed.
 - The release is built and signed by `scripts/make-release.sh`; its archive version and bundle
   identifier are checked before publication.
@@ -39,3 +42,9 @@ update path, or an owned-runtime selection is added. To test the owned build now
 - The external `~/Documents/VIctory-macOS` checkout is not modified by this release. Normal
   external-first launches do not use the vendored mouse implementation until that checkout
   receives the matching source update, or an explicit owned-runtime launch is used.
+- **Install rc.18 manually if you are running rc.17.** The updater in rc.17 and earlier does not
+  order `-rc.N` tags, so it will not offer rc.18 as an update. Download `Elvora-macOS.zip` from
+  this release page and replace the app yourself. This packaging refresh does not change the
+  updater.
+- The app bundle was validated structurally, by version and by code signature; this packaging
+  refresh was not launched as a GUI here.

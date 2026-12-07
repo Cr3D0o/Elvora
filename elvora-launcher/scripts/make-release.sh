@@ -21,6 +21,11 @@ if ! is_release_version "$version"; then
     echo "a release version looks like 0.1.1, not $version" >&2
     exit 2
 fi
+# BUILD-INFO records HEAD, so refuse to package uncommitted tracked or untracked files.
+if [ -n "$(git -C "$root" status --porcelain)" ]; then
+    echo "the working tree is not clean; commit or remove changes before building a release" >&2
+    exit 1
+fi
 
 key="${ELVORA_RELEASE_KEY:-${CONCORDIA_RELEASE_KEY:-$root/.release/release-signing.key}}"
 pub="$root/release/release-signing.pub"
