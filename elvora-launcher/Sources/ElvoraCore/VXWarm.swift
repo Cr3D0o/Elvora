@@ -41,6 +41,41 @@ public enum VXWarmPolicy {
             throw VXManifestError.tooFewKeys(manifest.keys.count)
         }
     }
+
+    /// Validate the exact manifest against the active cache and launch side before a warm
+    /// process starts. This is the same schema/identity/build/mode/text contract the prebuild
+    /// path enforces; a future manifest must never reach `--selection`. A truncated first-pass
+    /// manifest is valid for warm: its keys are already bounded to `firstPassKeyLimit`.
+    public static func validate(_ manifest: VXManifest,
+                                cache: VXCacheState,
+                                manifestURL: URL,
+                                mode: String) throws {
+        try validate(manifest)
+        guard manifest.version == VXManifest.schemaVersion else {
+            throw VXManifestError.unsupportedVersion(manifest.version)
+        }
+        guard manifest.identity == cache.identity.digest else {
+            throw VXPrebuildError.manifestIdentityMismatch
+        }
+        guard manifest.titleID == cache.identity.titleID else {
+            throw VXPrebuildError.manifestIdentityMismatch
+        }
+        guard manifest.mode == mode else {
+            throw VXPrebuildError.manifestModeMismatch(manifest.mode, mode)
+        }
+        if !manifest.build.isEmpty, manifest.build != cache.identity.build {
+            throw VXPrebuildError.manifestBuildMismatch(manifest.build, cache.identity.build)
+        }
+        guard let values = try? manifestURL.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize,
+              size <= VXManifestStore.maximumTextBytes else {
+            throw VXManifestError.textMismatch
+        }
+        guard let text = try? String(contentsOf: manifestURL, encoding: .utf8),
+              text == manifest.text else {
+            throw VXManifestError.textMismatch
+        }
+    }
 }
 
 /// The user-visible state of the preparation phase. `warming` is not persisted; a record with
@@ -95,6 +130,13 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
     public var memorySamples: Int?
     public var memoryBudgetMB: Int?
     public var workerLimit: Int?
+    /// Rank 7 scoped ledger evidence. Optional so every Rank 2–6 record still decodes.
+    public var driverIdentity: String?
+    public var manifestVersion: Int?
+    public var currentFingerprintBad: Int?
+    public var foreignFingerprintEntries: Int?
+    public var malformedLedgerLines: Int?
+    public var ledgerVerified: Bool?
 
     public init(id: UUID = UUID(),
                 version: Int = VXWarmResult.schemaVersion,
@@ -128,7 +170,13 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
                 pressureEvents: Int? = nil,
                 memorySamples: Int? = nil,
                 memoryBudgetMB: Int? = nil,
-                workerLimit: Int? = nil) {
+                workerLimit: Int? = nil,
+                driverIdentity: String? = nil,
+                manifestVersion: Int? = nil,
+                currentFingerprintBad: Int? = nil,
+                foreignFingerprintEntries: Int? = nil,
+                malformedLedgerLines: Int? = nil,
+                ledgerVerified: Bool? = nil) {
         self.id = id
         self.version = version
         self.manifestFingerprint = manifestFingerprint
@@ -162,6 +210,12 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
         self.memorySamples = memorySamples
         self.memoryBudgetMB = memoryBudgetMB
         self.workerLimit = workerLimit
+        self.driverIdentity = driverIdentity
+        self.manifestVersion = manifestVersion
+        self.currentFingerprintBad = currentFingerprintBad
+        self.foreignFingerprintEntries = foreignFingerprintEntries
+        self.malformedLedgerLines = malformedLedgerLines
+        self.ledgerVerified = ledgerVerified
     }
 
     /// The unambiguous name for the system-wide swap evidence above.
@@ -192,6 +246,8 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
         guard completed else { return .partial }
         guard succeeded else { return .partial }
         guard bad == 0 else { return .partial }
+        guard currentFingerprintBad ?? 0 == 0 else { return .partial }
+        guard ledgerVerified != false else { return .partial }
         guard runtimeFingerprint?.isEmpty == false else { return .partial }
         return .warm
     }
@@ -217,6 +273,23 @@ public struct VXWarmRecords: Codable, Equatable, Sendable {
 
 /// A small versioned JSON store beside `vx-tuning.json`. It never writes into a game dump, a
 /// save, a cache or a `.Elvora` store.
+public enum VXWarmStoreError: LocalizedError, Equatable, Sendable {
+    case unreadable(String)
+    case corrupt(String)
+    case unsupportedVersion(Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadable(let path):
+            return "The VORTEX warm record at \(path) could not be read."
+        case .corrupt(let path):
+            return "The VORTEX warm record at \(path) is corrupt; it was not treated as empty."
+        case .unsupportedVersion(let version):
+            return "The VORTEX warm record schema \(version) is newer than this launcher supports."
+        }
+    }
+}
+
 public struct VXWarmStore: @unchecked Sendable {
     public let folder: URL
     public let fileManager: FileManager
@@ -229,12 +302,31 @@ public struct VXWarmStore: @unchecked Sendable {
     public var file: URL { folder.appendingPathComponent("vx-warm.json") }
 
     private static let mutationLock = NSLock()
+    private static let maximumBytes = 16 << 20
 
-    public func load() -> VXWarmRecords {
-        guard let data = try? Data(contentsOf: file) else { return VXWarmRecords() }
+    /// A corrupt or future record is an error, not an empty history. Callers that only display
+    /// evidence may use `try?`; preparation and launch gates must not.
+    public func load() throws -> VXWarmRecords {
+        guard fileManager.fileExists(atPath: file.path) else { return VXWarmRecords() }
+        guard let values = try? file.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize, size <= Self.maximumBytes else {
+            throw VXWarmStoreError.corrupt(file.path)
+        }
+        guard let data = try? Data(contentsOf: file) else {
+            throw VXWarmStoreError.unreadable(file.path)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        return (try? decoder.decode(VXWarmRecords.self, from: data)) ?? VXWarmRecords()
+        let records: VXWarmRecords
+        do {
+            records = try decoder.decode(VXWarmRecords.self, from: data)
+        } catch {
+            throw VXWarmStoreError.corrupt(file.path)
+        }
+        guard records.version <= VXWarmRecords.schemaVersion else {
+            throw VXWarmStoreError.unsupportedVersion(records.version)
+        }
+        return records
     }
 
     /// Serialize the read-modify-write so a UI poll and a finish callback cannot overwrite one
@@ -243,7 +335,7 @@ public struct VXWarmStore: @unchecked Sendable {
     public func update(_ body: (inout VXWarmRecords) -> Void) throws -> VXWarmRecords {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
-        var records = load()
+        var records = try load()
         body(&records)
         try save(records)
         return records

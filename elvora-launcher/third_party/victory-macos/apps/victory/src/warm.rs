@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
+use victory_hle::warm_ledger;
 
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
@@ -39,49 +40,80 @@ pub fn run(
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    // Warming needs both books. A missing shader book used to make every
+    // selected key a silent no-op; refuse before a worker is started instead.
+    if !dir.join("known-shaders.bin").is_file() {
+        anyhow::bail!(
+            "known-shaders.bin is missing from {}; cannot warm",
+            dir.display()
+        );
+    }
+    if !dir.join("known-pipelines.bin").is_file() {
+        anyhow::bail!(
+            "known-pipelines.bin is missing from {}; cannot warm",
+            dir.display()
+        );
+    }
+    // The launcher requires this capability line before it trusts a warm. An older
+    // external runtime writes unscoped bad entries and can no-op on missing data, so
+    // it must fail closed instead of looking prepared.
+    println!("warm-ledger v2");
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
-    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let mut done: HashSet<&str> = HashSet::new();
-    for line in listed.lines() {
-        if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
-        {
-            done.insert(key);
-        }
+    if keys.is_empty() {
+        anyhow::bail!(
+            "no known pipelines are available in {}; cannot warm",
+            dir.display()
+        );
     }
-    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().collect();
+    // A ledger that exists but cannot be read or is oversized is not the same as an empty one:
+    // treating it as empty would remake keys the cache already holds and could hide a filesystem
+    // fault. Only a missing ledger means this fingerprint has not recorded anything yet.
+    let done_text = warm_ledger::read_text(&done_file)
+        .with_context(|| format!("reading warm ledger {}", done_file.display()))?;
+    let bad_text = warm_ledger::read_text(&bad_file)
+        .with_context(|| format!("reading warm ledger {}", bad_file.display()))?;
+    let done_ledger = warm_ledger::parse_done(&done_text, &fingerprint);
+    let bad_ledger = warm_ledger::parse_bad(&bad_text, &fingerprint);
+    let done = &done_ledger.current_done;
+    let bad = bad_ledger.current_bad_keys();
+    let early_path = dir.join("early-pipelines.txt");
+    let early = warm_ledger::read_text(&early_path)
+        .with_context(|| format!("reading early pipeline list {}", early_path.display()))?;
     let all: Vec<usize> = if let Some(path) = selection {
-        let text = std::fs::read_to_string(&path)
+        let text = warm_ledger::read_selection(Path::new(&path))
             .with_context(|| format!("reading pipeline selection {path}"))?;
         let (mut selected, requested, known, skipped) = crate::selected_indices(&keys, &text);
         println!("selection {requested} requested, {known} known, {skipped} skipped");
+        if requested > 0 && known == 0 {
+            anyhow::bail!(
+                "selection {requested} requested, 0 known; refusing a successful no-op warm"
+            );
+        }
         // Keep the manifest's order, but never make a pipeline this fingerprint already made
         // (or one a worker has already failed) unless --again asks for it.
         selected.retain(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key)
+            (again || !done.contains(key)) && (again || !bad.contains(key))
         });
         selected.truncate(limit.unwrap_or(usize::MAX));
         selected
     } else {
-        // Those earlier runs drew with first, the others in no order (by key).
-        let mut all: Vec<usize> = (0..keys.len())
-            .filter(|&n| {
-                let key = keys[n].as_str();
-                (again || !done.contains(key))
-                    && !bad.contains(key)
-                    && (!used || early.contains(key))
-            })
-            .collect();
-        all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+        // `--used` keeps the order the title drew them in, not a lexical
+        // re-sort. The map is first-occurrence order, deduplicated.
+        let mut all: Vec<usize> = if used {
+            warm_ledger::ordered_keys(&keys, &early)
+        } else {
+            (0..keys.len()).collect()
+        };
+        all.retain(|&n| {
+            let key = keys[n].as_str();
+            (again || !done.contains(key)) && (again || !bad.contains(key))
+        });
         all.truncate(limit.unwrap_or(usize::MAX));
         all
     };
@@ -94,7 +126,15 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    println!(
+        "ledger: {} current done, {} current bad, {} foreign/legacy, {} malformed",
+        done_ledger.current_done.len(),
+        bad_ledger.current_bad.len(),
+        bad_ledger.foreign + done_ledger.foreign,
+        bad_ledger.malformed + done_ledger.malformed
+    );
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let made = Mutex::new(HashSet::<String>::new());
     let done_out = Mutex::new(
         std::fs::OpenOptions::new()
             .create(true)
@@ -119,12 +159,24 @@ pub fn run(
         jobs,
         start_worker,
         |n, ms, there| {
+            if !there {
+                lock(&state).1 += 1;
+                let _ = write!(
+                    lock(&bad_out),
+                    "{}",
+                    warm_ledger::bad_line(
+                        &fingerprint,
+                        &keys[n],
+                        "worker reported no host pipeline"
+                    )
+                );
+                return;
+            }
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
             }
             let mut state = lock(&state);
             state.0.push(ms);
-            state.1 += usize::from(!there);
             let count = state.0.len();
             if count.is_multiple_of(1000) {
                 println!(
@@ -134,14 +186,25 @@ pub fn run(
                 );
             }
             drop(state);
+            lock(&made).insert(keys[n].clone());
             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            let _ = write!(
+                lock(&bad_out),
+                "{}",
+                warm_ledger::bad_line(&fingerprint, &keys[n], &why)
+            );
             lock(&state).2 += 1;
         },
     )?;
+    drop(done_out);
+    drop(bad_out);
+    drop(slow_out);
+    let made = made.into_inner().unwrap_or_else(|e| e.into_inner());
+    warm_ledger::compact_file(&done_file, &fingerprint, &made, false)?;
+    warm_ledger::compact_file(&bad_file, &fingerprint, &made, true)?;
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| {
@@ -187,15 +250,31 @@ fn run_batches(
                             .context("could not start warm worker")
                             .and_then(|process| child(process, &each));
                         match outcome {
-                            Ok(Some((made, why))) => {
+                            Ok(ChildOutcome::Complete(made)) => {
+                                // A worker that exits successfully without a report for every key
+                                // did not silently succeed: every unreported key becomes bad for
+                                // this fingerprint so the next run does not trust it.
+                                let reported = made.min(rest.len());
+                                if reported < rest.len() {
+                                    for &n in &rest[reported..] {
+                                        bad(n, "worker exited without a result".to_owned());
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(ChildOutcome::Failed(made, why)) => {
                                 let remaining = &rest[made.min(rest.len())..];
                                 let Some((&n, after)) = remaining.split_first() else {
-                                    break;
+                                    // Every key was reported but the worker still failed. Do not
+                                    // turn a broken worker into a successful warm.
+                                    let _ = failure.set(anyhow::anyhow!(
+                                        "warm worker failed after reporting all pipelines: {why}"
+                                    ));
+                                    return;
                                 };
                                 bad(n, why);
                                 rest = after;
                             }
-                            Ok(None) => break,
                             Err(error) => {
                                 let _ = failure.set(error);
                                 return;
@@ -228,11 +307,15 @@ fn start_worker(these: &[usize]) -> Result<Child> {
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
 
+enum ChildOutcome {
+    /// The worker exited successfully and reported this many pipelines.
+    Complete(usize),
+    /// The worker failed after this many reports; the next key is the one to mark.
+    Failed(usize, String),
+}
+
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(
-    mut process: Child,
-    mut each: impl FnMut(usize, f64, bool),
-) -> Result<Option<(usize, String)>> {
+fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<ChildOutcome> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process
@@ -271,14 +354,14 @@ fn child(
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
-        return Ok(None);
+        return Ok(ChildOutcome::Complete(made));
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    Ok(Some((made, why)))
+    Ok(ChildOutcome::Failed(made, why))
 }
 
 /// What such a process does.

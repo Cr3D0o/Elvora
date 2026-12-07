@@ -14,36 +14,6 @@ public enum VXPrepareRunner {
             + (plan.performance.tuning.lowDetail ? "-lowdetail" : "")
     }
 
-    /// The actual cache the warm writes. Rank 1 leaves a first fault-tracked run on the prefix
-    /// until wide-store lists exist; the caller must not silently archive an identity manifest
-    /// from a different cache.
-    public static func activeCacheURL(_ plan: VXPlay.Plan) -> URL? {
-        if plan.cacheApplied, let cache = plan.cache {
-            return cache.layout.cacheURL
-        }
-        guard let prefixPath = plan.environment["WINEPREFIX"] else { return nil }
-        let prefix = URL(fileURLWithPath: prefixPath)
-        return prefixCacheURL(prefix: prefix)
-    }
-
-    /// The cache folder under a Wine prefix. It is used only for a plan whose identity cache is
-    /// deliberately inactive (the Rank 1 wide-list seeding fallback).
-    public static func prefixCacheURL(prefix: URL) -> URL? {
-        let users = prefix.appendingPathComponent("drive_c/users", isDirectory: true)
-        guard let accounts = try? FileManager.default.contentsOfDirectory(at: users,
-                                                                          includingPropertiesForKeys: nil,
-                                                                          options: [.skipsHiddenFiles]) else {
-            return nil
-        }
-        return accounts.map { $0.appendingPathComponent("AppData/Local/victory/cache", isDirectory: true) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-            .max { lhs, rhs in
-                let left = VXCache.report(cache: lhs).bytes
-                let right = VXCache.report(cache: rhs).bytes
-                return left < right
-            }
-    }
-
     /// The exact argv for a plan. Keeping this pure makes the command and the Windows path
     /// testable without launching Wine.
     public static func arguments(manifestURL: URL, jobs: Int, limit: Int, again: Bool = false) -> [String] {
@@ -77,20 +47,28 @@ public enum VXPrepareRunner {
                            timeout: TimeInterval = VXPrepareRunner.defaultTimeout,
                            shouldCancel: @escaping () -> Bool = { false }) throws -> VXWarmResult {
         try VXWarmPolicy.validate(manifest)
-        guard let cacheURL = activeCacheURL(plan) else { throw VXManifestError.cacheNotActive }
+        guard plan.cacheApplied, let cache = plan.cache else {
+            throw VXManifestError.cacheNotActive
+        }
+        let mode = Self.mode(plan)
+        try VXWarmPolicy.validate(manifest, cache: cache, manifestURL: manifestURL, mode: mode)
+        let cacheURL = cache.layout.cacheURL
         let jobs = jobs.clamped(to: 1...VXWarmPolicy.maximumWorkers)
         let memoryLimitMB = VXWarmPolicy.memoryLimitMB(requested: memoryLimitMB,
                                                        physicalMemoryBytes: physicalMemoryBytes)
         let limit = min(limit ?? VXWarmPolicy.limit(for: manifest), VXWarmPolicy.firstPassKeyLimit)
-        let driver = driverCacheURL ?? plan.cache?.layout.driverCacheURL
+        let driver = driverCacheURL ?? cache.layout.driverCacheURL
 
         let before = VXCache.report(cache: cacheURL, driver: driver)
         let hostBefore = hostLibraryBytes(cacheURL)
         let started = Date()
         let token = "warm-\(UUID().uuidString)"
-        try VXHeavyLock.acquire(plan.lockFile, token: token)
+        try VXHeavyLock.acquire(plan.lockFile, token: token, kind: "warm")
         var releaseLock = true
-        defer { if releaseLock { VXHeavyLock.release(plan.lockFile, token: token) } }
+        var lockPID = getpid()
+        defer {
+            if releaseLock { VXHeavyLock.release(plan.lockFile, pid: lockPID, token: token) }
+        }
 
         let folder = logFolder ?? plan.log.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -107,15 +85,25 @@ public enum VXPrepareRunner {
         let process = Process()
         process.executableURL = plan.script
         process.arguments = arguments(manifestURL: manifestURL, jobs: jobs, limit: limit, again: again)
-        process.environment = plan.environment
+        var environment = plan.environment
+        // Under Wine the Windows adapter version is zero; the runtime needs the launcher's
+        // D3DMetal/host identity to scope its warm ledger to the actual driver boundary.
+        environment["VICTORY_DRIVER_ID"] = cache.identity.driverIdentity
+        process.environment = environment
         process.currentDirectoryURL = plan.workingDirectory
         process.standardOutput = handle
         process.standardError = handle
         var failure: String?
+        var launched = false
         let initialPressureLevel = VXMemoryTelemetry.pressureLevel()
         var memory = VXMemorySampler(budgetMB: memoryLimitMB)
         do {
             try process.run()
+            launched = true
+            // Name the process that owns the cache, not just the launcher. If the launcher is
+            // killed, the child and its descendants still keep the lock during a warm.
+            lockPID = process.processIdentifier
+            VXRunLock.write(plan.lockFile, pid: lockPID, token: token, kind: "warm")
         } catch {
             failure = "The warm process did not start: \(error.localizedDescription)"
         }
@@ -141,7 +129,8 @@ public enum VXPrepareRunner {
                         let survivor = terminateTree(process)
                         process.waitUntilExit()
                         if let survivor {
-                            VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                            lockPID = survivor
+                            VXRunLock.write(plan.lockFile, pid: survivor, token: token, kind: "warm")
                             releaseLock = false
                             failure = stop + " Process \(survivor) is still alive; the lock was retained."
                         }
@@ -155,7 +144,8 @@ public enum VXPrepareRunner {
                     if let survivor {
                         // Do not release the lock while a descendant can still write the cache.
                         // Name the survivor so the next warm refuses instead of starting beside it.
-                        VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                        lockPID = survivor
+                        VXRunLock.write(plan.lockFile, pid: survivor, token: token, kind: "warm")
                         releaseLock = false
                         failure = "The warm was cancelled but process \(survivor) is still alive; the lock was retained. Stop it before warming again."
                     }
@@ -166,7 +156,8 @@ public enum VXPrepareRunner {
                     let survivor = terminateTree(process)
                     process.waitUntilExit()
                     if let survivor {
-                        VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                        lockPID = survivor
+                        VXRunLock.write(plan.lockFile, pid: survivor, token: token, kind: "warm")
                         releaseLock = false
                         failure = "The warm exceeded \(Int(timeout)) seconds and process \(survivor) is still alive; the lock was retained. Stop it before warming again."
                     }
@@ -176,7 +167,7 @@ public enum VXPrepareRunner {
             }
             if failure == nil { process.waitUntilExit() }
         }
-        if let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
+        if launched, let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
             memory.observe(snapshot)
         }
         // A short or just-finished warm still has to obey the same final budget. Do not report
@@ -197,17 +188,53 @@ public enum VXPrepareRunner {
         let parsed = parseOutput(text)
         let after = VXCache.report(cache: cacheURL, driver: driver)
         let hostAfter = hostLibraryBytes(cacheURL)
-        let status = process.terminationStatus
+        // Foundation raises an Objective-C exception when terminationStatus is read before a
+        // failed launch. A missing or non-executable script must return a failed result instead
+        // of aborting the launcher and leaving its lock behind.
+        let status = Self.exitStatus(process, launched: launched)
+        let ledger = parsed?.runtimeFingerprint.map {
+            VXWarmLedger.read(cache: cacheURL, fingerprint: $0)
+        }
+        if failure == nil, let capability = Self.runtimeCapabilityFailure(parsed) {
+            failure = capability
+        }
+        if failure == nil, let ledger, ledger.unreadable {
+            failure = "The warm ledger exists but could not be read as text."
+        }
+        // A bad entry for a key outside this manifest belongs to another selection. It is
+        // evidence, but it must not poison an otherwise complete warm for the keys we asked for.
+        let selectedKeys = Set(manifest.keys.map { $0.lowercased() })
+        let currentBad = ledger.map { $0.badKeys.intersection(selectedKeys).count }
+        if failure == nil, let currentBad, currentBad > 0 {
+            failure = "\(currentBad) selected pipeline(s) are recorded bad for this runtime fingerprint."
+        }
+        // A successful process that reports work but leaves no current done entry is not a
+        // usable warm: an old runtime's legacy ledger, or a failed ledger write, must fail closed
+        // instead of looking prepared on the next launch. A repeat warm that made nothing is
+        // valid only when this fingerprint already has done entries.
+        if failure == nil, let parsed {
+            let done = ledger?.currentDone ?? 0
+            if parsed.made ?? 0 > 0, done == 0 {
+                failure = "The warm made \(parsed.made ?? 0) pipeline(s) but recorded no scoped done entries."
+            } else if parsed.made == 0, parsed.requested ?? 0 > 0, done == 0 {
+                failure = "The warm made no pipelines and recorded none for this fingerprint; "
+                    + "the runtime may predate warm-ledger v\(Self.runtimeLedgerVersion)."
+            }
+        }
         let succeeded = failure == nil && status == 0 && parsed?.completed == true
             && memory.sampleCount > 0 && !memory.overBudget
+            && parsed?.runtimeFingerprint?.isEmpty == false
+            && (currentBad ?? 0) == 0
         let result = VXWarmResult(
             manifestFingerprint: manifest.fingerprint,
             runtimeFingerprint: parsed?.runtimeFingerprint,
-            requestedKeys: parsed?.requested ?? limit,
+            // A process stopped before it printed its selection did not request a measured set;
+            // do not turn the command-line cap into an invented request count.
+            requestedKeys: parsed?.requested ?? 0,
             knownKeys: parsed?.known ?? 0,
             skippedKeys: parsed?.skipped ?? 0,
             made: parsed?.made ?? 0,
-            bad: parsed?.bad ?? 0,
+            bad: currentBad ?? 0,
             refused: parsed?.refused ?? 0,
             crashed: parsed?.crashed ?? 0,
             durationSeconds: parsed?.durationSeconds ?? finished.timeIntervalSince(started),
@@ -228,7 +255,13 @@ public enum VXPrepareRunner {
             pressureEvents: memory.sampleCount > 0 ? memory.pressureEvents : nil,
             memorySamples: memory.sampleCount > 0 ? memory.sampleCount : nil,
             memoryBudgetMB: memory.budgetMB,
-            workerLimit: jobs
+            workerLimit: jobs,
+            driverIdentity: cache.identity.driverIdentity,
+            manifestVersion: manifest.version,
+            currentFingerprintBad: currentBad,
+            foreignFingerprintEntries: ledger.map { $0.foreign },
+            malformedLedgerLines: ledger.map { $0.malformed },
+            ledgerVerified: ledger.map { !$0.unreadable }
         )
         return result
     }
@@ -238,6 +271,7 @@ public enum VXPrepareRunner {
     /// `selection R requested, K known, S skipped`
     /// `M made in D s (R have no host pipeline, C ended their process); ...`
     public struct Output: Equatable, Sendable {
+        public var ledgerVersion: Int?
         public var runtimeFingerprint: String?
         public var requested: Int?
         public var known: Int?
@@ -253,7 +287,9 @@ public enum VXPrepareRunner {
     public static func parseOutput(_ text: String) -> Output? {
         var output = Output()
         for line in text.split(whereSeparator: \.isNewline).map(String.init) {
-            if let values = captures(#"^(\d+) pipelines known, (\d+) made before \(([^)]+)\), (\d+) bad; (\d+) to make, (\d+) processes$"#, in: line) {
+            if let values = captures(#"^warm-ledger v(\d+)$"#, in: line) {
+                output.ledgerVersion = Int(values[0])
+            } else if let values = captures(#"^(\d+) pipelines known, (\d+) made before \(([^)]+)\), (\d+) bad; (\d+) to make, (\d+) processes$"#, in: line) {
                 // The first number is every pipeline in the book, not the selected count. The
                 // selection line below is the only source for `known`; do not overwrite it here.
                 output.bad = Int(values[3])
@@ -270,6 +306,28 @@ public enum VXPrepareRunner {
             }
         }
         return output.completed ? output : nil
+    }
+
+    /// The only runtime ledger contract Rank 7 accepts. Older external runtimes write
+    /// unscoped bad lines and silently no-op on a missing shader book, so they fail closed.
+    public static let runtimeLedgerVersion = 2
+
+    /// Validate the runtime capability before trusting anything else in its summary. This is
+    /// deliberately separate so an old external runtime has one clear, testable refusal instead
+    /// of silently producing a warm-looking result.
+    static func runtimeCapabilityFailure(_ output: Output?) -> String? {
+        guard let output else { return "The warm exited without a complete runtime summary." }
+        guard output.ledgerVersion == runtimeLedgerVersion else {
+            return "The VIctory runtime did not report warm-ledger v\(runtimeLedgerVersion); "
+                + "update the runtime before warming again."
+        }
+        return nil
+    }
+
+    /// Read a Process's exit status only after a successful launch. Foundation aborts the
+    /// process if `terminationStatus` is read for a task that never launched.
+    public static func exitStatus(_ process: Process, launched: Bool) -> Int32 {
+        launched ? process.terminationStatus : -1
     }
 
     private static func captures(_ pattern: String, in line: String) -> [String]? {
@@ -343,9 +401,9 @@ public enum VXPrepareRunner {
 
 /// The shared lock file, with warm's own error wording.
 struct VXHeavyLock {
-    static func acquire(_ url: URL, token: String) throws {
+    static func acquire(_ url: URL, token: String, kind: String? = nil) throws {
         do {
-            try VXRunLock.acquire(url, token: token)
+            try VXRunLock.acquire(url, token: token, kind: kind)
         } catch {
             throw VXPrepareError.locked(url)
         }
@@ -353,6 +411,10 @@ struct VXHeavyLock {
 
     static func release(_ url: URL, token: String) {
         VXRunLock.releaseIfOwned(url, pid: getpid(), token: token)
+    }
+
+    static func release(_ url: URL, pid: Int32, token: String) {
+        VXRunLock.releaseIfOwned(url, pid: pid, token: token)
     }
 }
 

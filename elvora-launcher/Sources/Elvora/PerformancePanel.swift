@@ -161,10 +161,12 @@ extension AppModel {
                             symbol: "externaldrive", kind: .info("not planned"), wraps: true)
         }
         let log = xboxVX?.gameID == selectedGame?.id ? xboxVX?.log : nil
+        let warm = selectedGame.flatMap { currentVXWarmResult(gameID: $0.id) }
         let report = VXCache.report(cache: cache.layout.cacheURL,
                                     driver: cache.layout.driverCacheURL,
                                     limit: VXCacheRetention.identityBudgetFiles,
-                                    libraryMapped: VXCache.libraryMapped(log: log))
+                                    libraryMapped: VXCache.libraryMapped(log: log),
+                                    runtimeFingerprint: warm?.runtimeFingerprint)
         let pending: String
         switch currentVXCacheApplied {
         case false:

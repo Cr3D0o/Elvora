@@ -4632,7 +4632,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Moves one title identity's app-owned cache aside. It never deletes anything, never touches
-    /// the Wine prefix, saves or the shared D3DMetal cache, and refuses a live title.
+    /// the Wine prefix, saves or the shared D3DMetal cache, and refuses any live run or heavy job.
     func quarantineVXCache() {
         let cache = currentVXCache
         guard let cache else {
@@ -4641,6 +4641,11 @@ final class AppModel: ObservableObject {
         }
         guard xboxVX?.isLive != true else {
             show("Stop the VORTEX title before quarantining its cache.", symbol: "stop.circle")
+            return
+        }
+        guard xboxVXWarmTask == nil, xboxVXPrebuildTask == nil, xboxVXStopTask == nil else {
+            show("Finish the VORTEX warm, prebuild or stop before quarantining its cache.",
+                 symbol: "hourglass")
             return
         }
         do {

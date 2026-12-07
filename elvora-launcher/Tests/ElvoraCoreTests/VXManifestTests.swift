@@ -89,9 +89,12 @@ final class VXManifestTests: XCTestCase {
 
         try store.save(value)
         try Data("not the manifest\n".utf8).write(to: text)
-        XCTAssertThrowsError(try store.load(titleID: value.titleID, identity: value.identity, mode: value.mode)) {
-            XCTAssertEqual($0 as? VXManifestError, .textMismatch)
-        }
+        let recovered = try XCTUnwrap(try store.loadDetailed(titleID: value.titleID,
+                                                              identity: value.identity,
+                                                              mode: value.mode))
+        XCTAssertTrue(recovered.repairedText)
+        XCTAssertEqual(recovered.manifest, value)
+        XCTAssertEqual(try String(contentsOf: text, encoding: .utf8), value.text)
     }
 
     func testArchiveRequiresACleanRunAndArchivesTheSourceOrder() throws {

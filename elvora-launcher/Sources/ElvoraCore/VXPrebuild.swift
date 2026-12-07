@@ -26,6 +26,8 @@ public enum VXPrebuildPolicy {
               !isSymbolicLink(source, fileManager: fileManager) else { return nil }
         let game = folder.appendingPathComponent("Game", isDirectory: true)
         guard !isSymbolicLink(game, fileManager: fileManager) else { return nil }
+        let resolvedSource = folder.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedGame = game.resolvingSymlinksInPath().standardizedFileURL
         for archive in [folder.appendingPathComponent("shaders.rpf"),
                         game.appendingPathComponent("shaders.rpf")] {
             guard let values = try? archive.resourceValues(forKeys: [.isRegularFileKey,
@@ -35,6 +37,11 @@ public enum VXPrebuildPolicy {
                   values.isSymbolicLink != true,
                   (values.fileSize ?? 0) > 0,
                   Int64(values.fileSize ?? 0) <= maximumPackBytes else { continue }
+            // A symlinked ancestor must not make an archive look as if it were inside the dump.
+            // Compare the canonical folders, not only the lexical path components.
+            let resolvedArchive = archive.deletingLastPathComponent()
+                .resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedArchive == resolvedSource || resolvedArchive == resolvedGame else { continue }
             return archive
         }
         return nil
@@ -67,6 +74,11 @@ public enum VXPrebuildPolicy {
         if !manifest.build.isEmpty, manifest.build != cache.identity.build {
             throw VXPrebuildError.manifestBuildMismatch(manifest.build, cache.identity.build)
         }
+        guard let manifestValues = try? manifestURL.resourceValues(forKeys: [.fileSizeKey]),
+              let size = manifestValues.fileSize,
+              size <= VXManifestStore.maximumTextBytes else {
+            throw VXManifestError.textMismatch
+        }
         guard let text = try? String(contentsOf: manifestURL, encoding: .utf8),
               text == manifest.text else {
             throw VXManifestError.textMismatch
@@ -94,7 +106,10 @@ public enum VXPrebuildPolicy {
               !isSymbolicLink(gameFolder, fileManager: fileManager) else {
             throw VXPrebuildError.packSymlinkDirectory(packRoot.path)
         }
-        guard archiveFolder.path == sourceFolder.path || archiveFolder.path == gameFolder.path else {
+        let resolvedSource = sourceFolder.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedArchive = archiveFolder.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedGame = gameFolder.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedArchive == resolvedSource || resolvedArchive == resolvedGame else {
             throw VXPrebuildError.packOutsideSource(packRoot.path)
         }
         return bytes
@@ -319,6 +334,7 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
 /// `selection    N requested keys, M matched keys, U unmatched keys`
 /// `pipelines    R records, D s: ...; A already prebuilt, L loaded, N newly built, F refused`
 public struct VXPrebuildOutput: Equatable, Sendable {
+    public var ledgerVersion: Int?
     public var requested: Int?
     public var matched: Int?
     public var unmatched: Int?
@@ -338,7 +354,9 @@ public enum VXPrebuildParser {
     public static func parse(_ text: String) -> VXPrebuildOutput? {
         var output = VXPrebuildOutput()
         for line in text.split(whereSeparator: \.isNewline).map(String.init) {
-            if let values = captures(#"^selection\s+(\d+) requested keys, (\d+) matched keys, (\d+) unmatched keys$"#, in: line) {
+            if let values = captures(#"^prebuild-ledger v(\d+)$"#, in: line) {
+                output.ledgerVersion = Int(values[0])
+            } else if let values = captures(#"^selection\s+(\d+) requested keys, (\d+) matched keys, (\d+) unmatched keys$"#, in: line) {
                 output.requested = Int(values[0])
                 output.matched = Int(values[1])
                 output.unmatched = Int(values[2])
@@ -424,7 +442,14 @@ public enum VXPrebuildLibrary {
 /// following non-empty line is one successfully stored key. It does not infer a key from a
 /// count; a missing or malformed file is unverified rather than guessed.
 public enum VXPrebuildIndex {
+    /// The index is a tag plus one key per prebuilt pipeline; a larger app-owned file is refused
+    /// before it is read into memory.
+    public static let maximumBytes = 16 << 20
+
     public static func keys(at url: URL) -> [String] {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size <= maximumBytes else { return [] }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         return text.split(whereSeparator: \.isNewline).dropFirst().compactMap { line in
             let key = line.trimmingCharacters(in: .whitespaces)
@@ -502,6 +527,18 @@ public enum VXPrebuildBackupStore {
             for name in names {
                 let source = cache.appendingPathComponent("pipelines").appendingPathComponent(name)
                 guard fileManager.fileExists(atPath: source.path) else { continue }
+                // Refuse an oversized or non-regular app-owned file before copying it. The live
+                // host library is capped at 4 GiB by its seal reader; the small indexes get the
+                // same 16 MiB evidence bound as the launcher's JSON stores.
+                let cap: Int64 = name == "host-pipelines.bin" ? VXPrebuildLibrary.maximumBytes : 16 << 20
+                guard let sourceValues = try? source.resourceValues(forKeys: [.isRegularFileKey,
+                                                                            .fileSizeKey]),
+                      sourceValues.isRegularFile == true,
+                      let sourceSize = sourceValues.fileSize,
+                      Int64(sourceSize) <= cap,
+                      name != "host-pipelines.bin" || sourceSize > 0 else {
+                    throw VXPrebuildError.backupFailed("\(name) is not a regular file within \(cap) bytes")
+                }
                 let destination = folder.appendingPathComponent(name)
                 try fileManager.copyItem(at: source, to: destination)
                 let bytes = try fileSize(destination, fileManager: fileManager)
@@ -578,9 +615,28 @@ public struct VXPrebuildRecords: Codable, Equatable, Sendable {
     }
 }
 
+public enum VXPrebuildStoreError: LocalizedError, Equatable, Sendable {
+    case unreadable(String)
+    case corrupt(String)
+    case unsupportedVersion(Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadable(let path):
+            return "The VORTEX prebuild record at \(path) could not be read."
+        case .corrupt(let path):
+            return "The VORTEX prebuild record at \(path) is corrupt; it was not treated as empty."
+        case .unsupportedVersion(let version):
+            return "The VORTEX prebuild record schema \(version) is newer than this launcher supports."
+        }
+    }
+}
+
 public struct VXPrebuildStore: @unchecked Sendable {
     public let folder: URL
     public let fileManager: FileManager
+
+    private static let maximumBytes = 16 << 20
 
     public init(folder: URL = PerformanceStore.defaultFolder, fileManager: FileManager = .default) {
         self.folder = folder
@@ -591,11 +647,34 @@ public struct VXPrebuildStore: @unchecked Sendable {
 
     private static let mutationLock = NSLock()
 
-    public func load() -> VXPrebuildRecords {
-        guard let data = try? Data(contentsOf: file) else { return VXPrebuildRecords() }
+    /// A corrupt or future record is an error, not an empty history. Display callers may use the
+    /// non-throwing `result`; a new prebuild never overwrites an invalid store silently.
+    public func loadThrowing() throws -> VXPrebuildRecords {
+        guard fileManager.fileExists(atPath: file.path) else { return VXPrebuildRecords() }
+        guard let values = try? file.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize, size <= Self.maximumBytes else {
+            throw VXPrebuildStoreError.corrupt(file.path)
+        }
+        guard let data = try? Data(contentsOf: file) else {
+            throw VXPrebuildStoreError.unreadable(file.path)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        return (try? decoder.decode(VXPrebuildRecords.self, from: data)) ?? VXPrebuildRecords()
+        let records: VXPrebuildRecords
+        do {
+            records = try decoder.decode(VXPrebuildRecords.self, from: data)
+        } catch {
+            throw VXPrebuildStoreError.corrupt(file.path)
+        }
+        guard records.version <= VXPrebuildRecords.schemaVersion else {
+            throw VXPrebuildStoreError.unsupportedVersion(records.version)
+        }
+        return records
+    }
+
+    /// A non-throwing view for the evidence panel. It never turns invalid JSON into a new write.
+    public func load() -> VXPrebuildRecords {
+        (try? loadThrowing()) ?? VXPrebuildRecords()
     }
 
     public func result(for manifest: VXManifest) -> VXPrebuildResult? {
@@ -606,7 +685,7 @@ public struct VXPrebuildStore: @unchecked Sendable {
     public func record(_ result: VXPrebuildResult) throws -> VXPrebuildRecords {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
-        var records = load()
+        var records = try loadThrowing()
         records.results[result.manifestFingerprint] = result
         if records.results.count > 32 {
             let ordered = records.results.values.sorted { $0.startedAt > $1.startedAt }

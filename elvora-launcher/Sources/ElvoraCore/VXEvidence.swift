@@ -98,9 +98,6 @@ public enum VXEvidenceCollector {
         // first fault-tracked run uses the Wine prefix; attaching the inactive cache would let a
         // later comparison label it warm.
         guard plan.cacheApplied, let cache = plan.cache else { return VXEvidenceBaseline() }
-        let cacheReport = VXCache.report(cache: cache.layout.cacheURL,
-                                        driver: cache.layout.driverCacheURL,
-                                        libraryMapped: VXCache.libraryMapped(log: plan.log))
         let manifestStore = VXManifestStore()
         let mode = VXPrepareRunner.mode(plan)
         let manifest = try? manifestStore.load(titleID: cache.identity.titleID,
@@ -112,7 +109,15 @@ public enum VXEvidenceCollector {
                                                            identity: cache.identity.digest,
                                                            mode: mode).path)
         }
-        let warm = manifest.flatMap { VXWarmStore().load().result(for: $0) }
+        let warm = manifest.flatMap { current in
+            (try? VXWarmStore().load())?.result(for: current)
+        }
+        // Scope the cache report to the warm result's runtime fingerprint before the run starts.
+        // Otherwise a foreign or legacy ledger could make the pre-launch cache state look warm.
+        let cacheReport = VXCache.report(cache: cache.layout.cacheURL,
+                                        driver: cache.layout.driverCacheURL,
+                                        libraryMapped: VXCache.libraryMapped(log: plan.log),
+                                        runtimeFingerprint: warm?.runtimeFingerprint)
         let prebuild = manifest.flatMap { VXPrebuildStore().result(for: $0) }
         return VXEvidenceBaseline(cache: VXCacheEvidence(report: cacheReport, capturedAt: date),
                                   manifest: manifestEvidence, warm: warm, prebuild: prebuild)

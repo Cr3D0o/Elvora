@@ -5,6 +5,10 @@ import Foundation
 /// `translate --cache --pipeline-selection` path with one verified pack archive, under the same
 /// heavy-job lock, memory budget and cancellation used by the driver warm.
 public enum VXPrebuildRunner {
+    /// The runtime that verifies and records the host pipeline ledger. An older external
+    /// runtime can write a pending library without the Rank 7 seal check, so it is refused.
+    public static let runtimeLedgerVersion = 2
+
     /// The runtime already accepts the one pack as a positional translate path. Passing the
     /// Swift-validated archive that way keeps the recorded cache identity valid for runtimes
     /// that predate the explicit `--pack-root` spelling; the runner never passes a folder or a
@@ -49,27 +53,20 @@ public enum VXPrebuildRunner {
         let cacheURL = cache.layout.cacheURL
         let started = Date()
         let token = "prebuild-\(UUID().uuidString)"
-        try VXHeavyLock.acquire(plan.lockFile, token: token)
+        try VXHeavyLock.acquire(plan.lockFile, token: token, kind: "prebuild")
         var releaseLock = true
-        defer { if releaseLock { VXHeavyLock.release(plan.lockFile, token: token) } }
-
-        let backup: VXPrebuildBackup
-        do {
-            backup = try VXPrebuildBackupStore.make(cache: cacheURL, manifest: manifest, now: started)
-        } catch {
-            throw error
+        var lockPID = getpid()
+        defer {
+            if releaseLock { VXHeavyLock.release(plan.lockFile, pid: lockPID, token: token) }
         }
+
+        let backup = try VXPrebuildBackupStore.make(cache: cacheURL, manifest: manifest, now: started)
 
         // Settle a pending library before measuring or launching. The runtime promotes
         // host-pipelines.next during startup; doing it here makes that state explicit, verified
         // and included in the backup instead of silently changing libraryBefore mid-run.
-        var pendingLibraryPromoted: Bool
-        do {
-            pendingLibraryPromoted = try VXPrebuildPendingLibrary.settle(
-                cache: cacheURL, backupFolder: URL(fileURLWithPath: backup.folder))
-        } catch {
-            throw error
-        }
+        var pendingLibraryPromoted = try VXPrebuildPendingLibrary.settle(
+            cache: cacheURL, backupFolder: URL(fileURLWithPath: backup.folder))
         let libraryBefore = hostLibraryBytes(cacheURL)
 
         let folder = logFolder ?? plan.log.deletingLastPathComponent()
@@ -95,9 +92,15 @@ public enum VXPrebuildRunner {
         process.standardError = handle
 
         var failure: String?
+        var launched = false
         var memory = VXMemorySampler(budgetMB: memoryLimitMB)
         do {
             try process.run()
+            launched = true
+            // The child, not the launcher, is the process whose lifetime owns the cache. A
+            // launcher crash must not turn this into a stealable stale lock while Wine lives.
+            lockPID = process.processIdentifier
+            VXRunLock.write(plan.lockFile, pid: lockPID, token: token, kind: "prebuild")
         } catch {
             failure = "The prebuild process did not start: \(error.localizedDescription)"
         }
@@ -120,7 +123,8 @@ public enum VXPrebuildRunner {
                         let survivor = VXPrepareRunner.terminateTree(process)
                         process.waitUntilExit()
                         if let survivor {
-                            VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                            lockPID = survivor
+                            VXRunLock.write(plan.lockFile, pid: survivor, token: token, kind: "prebuild")
                             releaseLock = false
                             failure = stop + " Process \(survivor) is still alive; the lock was retained."
                         }
@@ -132,7 +136,8 @@ public enum VXPrebuildRunner {
                     let survivor = VXPrepareRunner.terminateTree(process)
                     process.waitUntilExit()
                     if let survivor {
-                        VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                        lockPID = survivor
+                        VXRunLock.write(plan.lockFile, pid: survivor, token: token, kind: "prebuild")
                         releaseLock = false
                         failure = "The host prebuild was cancelled but process \(survivor) is still alive; the lock was retained."
                     }
@@ -143,7 +148,8 @@ public enum VXPrebuildRunner {
                     let survivor = VXPrepareRunner.terminateTree(process)
                     process.waitUntilExit()
                     if let survivor {
-                        VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                        lockPID = survivor
+                        VXRunLock.write(plan.lockFile, pid: survivor, token: token, kind: "prebuild")
                         releaseLock = false
                         failure = "The host prebuild exceeded \(Int(timeout)) seconds and process \(survivor) is still alive; the lock was retained."
                     }
@@ -153,7 +159,7 @@ public enum VXPrebuildRunner {
             }
             if failure == nil { process.waitUntilExit() }
         }
-        if let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
+        if launched, let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
             memory.observe(snapshot)
         }
         if failure == nil,
@@ -177,12 +183,18 @@ public enum VXPrebuildRunner {
         let successfulKeyList = VXPrebuildIndex.keys(at: prebuiltIndex)
             .filter(selectedKeys.contains)
         let successfulKeys = successfulKeyList.count
-        let status = process.terminationStatus
+        // Never read terminationStatus after a failed launch: Foundation raises an uncatchable
+        // exception for a task that never started.
+        let status = VXPrepareRunner.exitStatus(process, launched: launched)
         if failure == nil, status != 0 {
             failure = "The host prebuild exited with status \(status)."
         }
         if failure == nil, parsed == nil {
             failure = VXPrebuildError.noOutput(log.path).localizedDescription
+        }
+        if failure == nil, parsed?.ledgerVersion != VXPrebuildRunner.runtimeLedgerVersion {
+            failure = "The VIctory runtime did not report prebuild-ledger v\(VXPrebuildRunner.runtimeLedgerVersion); "
+                + "update the runtime before prebuilding again."
         }
         if failure == nil, let parsed, parsed.matched == 0 {
             failure = VXPrebuildError.noMatchedPipelines.localizedDescription

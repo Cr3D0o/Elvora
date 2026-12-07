@@ -201,13 +201,15 @@ enum Command {
         /// At most this many pipelines.
         #[arg(long)]
         limit: Option<usize>,
-        /// Those made before too.
+        /// Those made before too, and those this fingerprint recorded as bad.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only the pipelines earlier runs drew with, in first-drawn order.
         #[arg(long)]
         used: bool,
-        /// Only these keys, one per line (a saved manifest), in its order.
+        /// Only these keys, one per line (a saved manifest), in its order. The file is
+        /// bounded and must contain 32-hex keys; a non-empty selection with no known key is
+        /// refused rather than reported as a successful no-op.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["used", "these"])]
         selection: Option<String>,
         /// (What the processes it starts are given.)

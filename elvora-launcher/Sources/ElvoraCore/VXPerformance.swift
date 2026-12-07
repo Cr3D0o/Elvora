@@ -1524,6 +1524,14 @@ public struct VXCacheReport: Equatable, Sendable {
     public var earlyCount: Int
     public var warmDoneCount: Int
     public var warmBadCount: Int
+    /// The runtime fingerprint used to scope the two newer counts. Nil means no completed warm
+    /// has supplied one, so the raw counts above remain display-only legacy evidence.
+    public var warmFingerprint: String?
+    public var warmCurrentDoneCount: Int
+    public var warmCurrentBadCount: Int
+    public var warmForeignCount: Int
+    public var warmMalformedCount: Int
+    public var warmLedgerUnreadable: Bool
     public var prebuilt: Bool
     /// The shared D3DMetal cache is reported, never owned or quarantined by this identity.
     public var driverBytes: Int64?
@@ -1540,6 +1548,12 @@ public struct VXCacheReport: Equatable, Sendable {
                 earlyCount: Int = 0,
                 warmDoneCount: Int = 0,
                 warmBadCount: Int = 0,
+                warmFingerprint: String? = nil,
+                warmCurrentDoneCount: Int = 0,
+                warmCurrentBadCount: Int = 0,
+                warmForeignCount: Int = 0,
+                warmMalformedCount: Int = 0,
+                warmLedgerUnreadable: Bool = false,
                 prebuilt: Bool = false,
                 driverBytes: Int64? = nil,
                 driverModified: Date? = nil,
@@ -1553,6 +1567,12 @@ public struct VXCacheReport: Equatable, Sendable {
         self.earlyCount = earlyCount
         self.warmDoneCount = warmDoneCount
         self.warmBadCount = warmBadCount
+        self.warmFingerprint = warmFingerprint
+        self.warmCurrentDoneCount = warmCurrentDoneCount
+        self.warmCurrentBadCount = warmCurrentBadCount
+        self.warmForeignCount = warmForeignCount
+        self.warmMalformedCount = warmMalformedCount
+        self.warmLedgerUnreadable = warmLedgerUnreadable
         self.prebuilt = prebuilt
         self.driverBytes = driverBytes
         self.driverModified = driverModified
@@ -1567,8 +1587,17 @@ public struct VXCacheReport: Equatable, Sendable {
 
     public var cacheState: VXCacheCondition {
         if isCold { return .cold }
-        if warmBadCount > 0 { return .partial }
-        if warmDoneCount > 0 || prebuilt { return .warm }
+        // An unreadable ledger is unknown state. Never turn it into "never warmed" or "warm".
+        if warmLedgerUnreadable { return .stale }
+        if warmFingerprint != nil {
+            if warmCurrentBadCount > 0 { return .partial }
+            if warmCurrentDoneCount > 0 || prebuilt { return .warm }
+        } else {
+            // A legacy cache has no recorded runtime fingerprint. Keep its raw counts visible,
+            // but the warm result remains the only owner of the prepared decision.
+            if warmBadCount > 0 { return .partial }
+            if warmDoneCount > 0 || prebuilt { return .warm }
+        }
         if pipelinesBytes == 0 { return .stale }
         return .recorded
     }
@@ -1586,7 +1615,11 @@ public struct VXCacheReport: Equatable, Sendable {
         if !isCold {
             let shaders = max(0, shadersBytes) / (1 << 20)
             let pipelines = max(0, pipelinesBytes) / (1 << 20)
-            parts.append("shaders \(shaders) MB · pipelines \(pipelines) MB · records \(earlyCount) early · \(warmDoneCount) warm-done · \(warmBadCount) warm-bad")
+            if let fingerprint = warmFingerprint {
+                parts.append("records \(earlyCount) early · \(warmCurrentDoneCount) warm-done · \(warmCurrentBadCount) warm-bad for \(fingerprint) · \(warmForeignCount) foreign · \(warmMalformedCount) malformed")
+            } else {
+                parts.append("records \(earlyCount) early · \(warmDoneCount) warm-done · \(warmBadCount) warm-bad (legacy, unscoped)")
+            }
             if prebuilt { parts.append("prebuilt pipeline set present") }
         }
         if let driverBytes {
@@ -1620,6 +1653,7 @@ public enum VXCache {
     /// cache is only measured when a driver URL is supplied.
     public static func report(cache: URL, driver: URL? = nil, limit: Int = maximumFiles,
                               libraryMapped: Bool? = nil,
+                              runtimeFingerprint: String? = nil,
                               fileManager: FileManager = .default) -> VXCacheReport {
         var report = VXCacheReport(bytes: 0, files: 0, libraryMapped: libraryMapped)
         let root = cache.standardizedFileURL
@@ -1662,6 +1696,16 @@ public enum VXCache {
         report.earlyCount = lineCount(records["pipelines/early-pipelines.txt"], fileManager: fileManager)
         report.warmDoneCount = lineCount(records["pipelines/warm-done.txt"], fileManager: fileManager)
         report.warmBadCount = lineCount(records["pipelines/warm-bad.txt"], fileManager: fileManager)
+        if let runtimeFingerprint, !runtimeFingerprint.isEmpty {
+            let ledger = VXWarmLedger.read(cache: root, fingerprint: runtimeFingerprint,
+                                           fileManager: fileManager)
+            report.warmFingerprint = runtimeFingerprint
+            report.warmCurrentDoneCount = ledger.currentDone
+            report.warmCurrentBadCount = ledger.currentBad
+            report.warmForeignCount = ledger.foreign
+            report.warmMalformedCount = ledger.malformed
+            report.warmLedgerUnreadable = ledger.unreadable
+        }
         if report.prebuilt == false {
             report.prebuilt = fileManager.fileExists(atPath: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt").path)
         }

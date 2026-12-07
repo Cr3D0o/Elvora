@@ -142,6 +142,9 @@ pub fn run(
     scope: Option<&PackScope>,
 ) -> Result<()> {
     crate::far_layers::reject_offline("pipeline prebuild")?;
+    // Rank 7 capability marker: the launcher refuses an older runtime whose pending library
+    // was not written and verified under this contract.
+    println!("prebuild-ledger v2");
     let started = Instant::now();
     // A selection is deliberately limited to one verified archive. Full-catalogue prebuild keeps
     // the older multi-path scan for maintainers who explicitly ask for it.

@@ -41,6 +41,7 @@ pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+pub use victory_gpu::pipeline::warm_ledger;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

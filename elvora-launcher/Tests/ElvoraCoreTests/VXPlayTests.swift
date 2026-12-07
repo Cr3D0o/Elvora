@@ -127,6 +127,78 @@ final class VXPlayTests: XCTestCase {
         return (manifestStore, warmStore, manifest)
     }
 
+    func testWarmReturnsAFailedResultWhenTheScriptCannotLaunch() throws {
+        let base = try plan(profile: "16gb")
+        let cache = try XCTUnwrap(base.cache)
+        let manifest = VXManifest(titleID: cache.identity.titleID,
+                                  build: cache.identity.build,
+                                  identity: cache.identity.digest,
+                                  mode: VXPrepareRunner.mode(base),
+                                  sourceRunToken: "run",
+                                  keys: (0..<200).map { String(format: "%032x", $0) })
+        let store = VXManifestStore(root: root.appendingPathComponent("manifests-launch",
+                                                                     isDirectory: true))
+        try store.save(manifest)
+        let manifestURL = store.textURL(titleID: manifest.titleID, identity: manifest.identity,
+                                        mode: manifest.mode)
+        try manager.removeItem(at: script)
+
+        let result = try VXPrepareRunner.run(plan: base, manifest: manifest,
+                                             manifestURL: manifestURL,
+                                             logFolder: root.appendingPathComponent("warm-logs",
+                                                                                    isDirectory: true))
+        XCTAssertFalse(result.succeeded)
+        XCTAssertFalse(result.completed)
+        XCTAssertTrue(result.failure?.contains("did not start") == true)
+        XCTAssertFalse(manager.fileExists(atPath: lock.path), "a failed launch must release its lock")
+    }
+
+    func testWarmCapabilityGateAcceptsV2AndRejectsLegacyOutput() throws {
+        let base = try plan(profile: "16gb")
+        let cache = try XCTUnwrap(base.cache)
+        let manifest = VXManifest(titleID: cache.identity.titleID,
+                                  build: cache.identity.build,
+                                  identity: cache.identity.digest,
+                                  mode: VXPrepareRunner.mode(base),
+                                  sourceRunToken: "run",
+                                  keys: (0..<200).map { String(format: "%032x", $0) })
+        let store = VXManifestStore(root: root.appendingPathComponent("manifests-capability",
+                                                                     isDirectory: true))
+        try store.save(manifest)
+        let manifestURL = store.textURL(titleID: manifest.titleID, identity: manifest.identity,
+                                        mode: manifest.mode)
+        let pipelines = cache.layout.cacheURL.appendingPathComponent("pipelines", isDirectory: true)
+        try manager.createDirectory(at: pipelines, withIntermediateDirectories: true)
+        let done = pipelines.appendingPathComponent("warm-done.txt")
+        let key = manifest.keys[0]
+        let body = """
+        #!/bin/sh
+        printf 'warm-ledger v2\n200 pipelines known, 0 made before (driver-abc), 0 bad; 200 to make, 1 processes\nselection 200 requested, 200 known, 0 skipped\n1 made in 0.1 s (0 have no host pipeline, 0 ended their process)\n'
+        printf 'driver-abc \(key)\n' > '\(done.path)'
+        /bin/sleep 1
+        """
+        try body.write(to: script, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let current = try VXPrepareRunner.run(plan: base, manifest: manifest,
+                                              manifestURL: manifestURL,
+                                              logFolder: root.appendingPathComponent("warm-capability",
+                                                                                     isDirectory: true))
+        XCTAssertTrue(current.succeeded, current.failure ?? "no failure")
+        XCTAssertEqual(current.made, 1)
+        XCTAssertTrue(current.ledgerVerified == true)
+
+        try body.replacingOccurrences(of: "warm-ledger v2\n", with: "")
+            .write(to: script, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let legacy = try VXPrepareRunner.run(plan: base, manifest: manifest,
+                                             manifestURL: manifestURL,
+                                             logFolder: root.appendingPathComponent("warm-capability-legacy",
+                                                                                    isDirectory: true))
+        XCTAssertFalse(legacy.succeeded)
+        XCTAssertTrue(legacy.failure?.contains("warm-ledger v2") == true)
+    }
+
     func testPreparedPipelineAheadIsEnabledOnlyWithWarmHostEvidence() throws {
         let environment = ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_PIPELINE_AHEAD": "1"]
         let base = try plan(environment: environment)

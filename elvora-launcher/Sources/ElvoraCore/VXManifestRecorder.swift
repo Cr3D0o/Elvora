@@ -40,7 +40,7 @@ public enum VXManifestRecorder {
         guard let manifest = try manifestStore.load(titleID: cache.identity.titleID,
                                                     identity: cache.identity.digest,
                                                     mode: VXPrepareRunner.mode(plan)) else { return nil }
-        guard let result = warmStore.load().result(for: manifest),
+        guard let result = try warmStore.load().result(for: manifest),
               result.state(for: manifest).isPrepared else { return nil }
         guard result.preparedRunToken == nil else { return result }
         guard let evidence = VXStartupEvidence.read(log: log) else { return result }
@@ -48,6 +48,6 @@ public enum VXManifestRecorder {
                                     timeToFirstFrameSeconds: evidence.timeToFirstFrameSeconds,
                                     firstFrameTimesMS: evidence.firstFrameTimesMS,
                                     preparedRunToken: runToken)
-        return warmStore.load().result(for: manifest)
+        return try warmStore.load().result(for: manifest)
     }
 }

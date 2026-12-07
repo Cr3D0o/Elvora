@@ -150,3 +150,26 @@ prefix's wide-store lists into the new identity, so fault tracking keeps its Ros
 
 The 8 GB M3 used for the earlier VORTEX check is below the memory range VIctory's testers document.
 That makes it a setup/readiness machine, not a source of credible FPS claims.
+
+## Rank 7: maintenance and guardrails
+
+Rank 7 changed no renderer, frame generator or title asset. It made the existing warm and
+prebuild paths fail closed and repeatable: scoped warm-ledger fingerprints, atomic manifest
+recovery, child-owned heavy-job locks, a validated single-pack prebuild, pending-library seal
+checks, a real wall-clock timeout, and evidence stores that reject corrupt/future JSON instead of
+silently starting empty. The commands and failure cases are in
+[`vx-warmup-2026-12-07.md`](vx-warmup-2026-12-07.md).
+
+A post-change 60 s menu recording (identity `4718f482…`, cache state `recorded`, 4 measured report
+windows after five warm-up windows) reported p50 33.3 ms, p95/p99/max 33.3 ms, 8.1 ms median GPU
+time, 11 draws, no dropped draws, 8.79 s time-to-first-frame, 843 MB peak RSS, 5,303 MB peak
+footprint, 2,533 MB peak system swap and one pressure event. The Rank 6 menu example on the same
+M3 was p50 33.80 ms, p95/p99/max 34.00 ms, 7.5 ms GPU, 971 MB RSS, 5,243 MB footprint, 2,315 MB
+swap and one pressure event. These are separate bounded menu runs, not an interleaved A/B: the
+differences are within run-to-run noise and do not establish a frame-time or memory improvement.
+There is still no five-run gameplay comparison.
+
+A repeated warm on the vendored identity returned `made 0`, 0 current bad keys, no driver-cache
+growth and 164 MB peak RSS; the first full warm of 769 keys used 432–539 MB and no pressure events.
+A two-second timeout stopped a warm with exit 7, and a two-second timeout stopped a prebuild while
+leaving its 424-byte host library and verified backup intact.

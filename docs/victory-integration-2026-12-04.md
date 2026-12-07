@@ -528,3 +528,25 @@ arcane victory pe <file> --bridge /path/to/victory-bridge
 | `elvora-launcher/Tests/ElvoraCoreTests/VXPlayTests.swift` | new: plan, failures and child-process tests |
 | `elvora-launcher/THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES/GPL-3.0-or-later.txt` | notices |
 | `.gitignore` | bridge `target/` |
+
+## Rank 7 runtime maintenance (2026-12-07)
+
+The vendored `third_party/victory-macos` runtime now scopes warm state to the translator and
+launcher driver identity (`VICTORY_DRIVER_ID`), records `warm-bad.txt` as
+`<runtime-fingerprint> <key> <why>`, retries current bad keys with `--again`, compacts done/bad
+ledgers atomically, rejects unreadable ledgers, refuses an all-unknown `--selection`, and treats a
+missing shader book or a worker with no host pipeline as a terminal outcome rather than a silent
+no-op. The launcher passes the driver identity, validates the exact manifest before warm/prebuild,
+and owns a child-PID heavy-job lock with a real wall-clock timeout.
+
+The launcher normally prefers the user's external `~/Documents/VIctory-macOS` checkout. That
+external tree was not modified during this work. It does not report `warm-ledger v2` /
+`prebuild-ledger v2`, so the launcher now refuses warm and prebuild from it instead of accepting
+legacy bad records or a missing-shader no-op as warm. Integration runs that must exercise these
+changes set `VICTORY_ROOT` to the vendored checkout; the external checkout must be updated through
+the normal runtime update path before those commands work again. Play is unchanged. The cache
+identity changes when the runtime executable changes, so a warm or manifest from the other
+checkout is not reused.
+
+The full operational detail and the reproduced failure cases are in
+[`vx-warmup-2026-12-07.md`](vx-warmup-2026-12-07.md).

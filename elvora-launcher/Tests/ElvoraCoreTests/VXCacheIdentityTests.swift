@@ -132,6 +132,15 @@ final class VXCacheIdentityTests: XCTestCase {
         XCTAssertFalse(manager.fileExists(atPath: context.layout.quarantineRoot.path))
     }
 
+    func testDriverBoundaryIsStableAndChangesWithItsHostTranslatorInputs() throws {
+        let base = try context()
+        XCTAssertEqual(base.identity.driverIdentity, try context().identity.driverIdentity)
+        XCTAssertEqual(base.identity.driverIdentity.count, 64)
+        XCTAssertNotEqual(base.identity.driverIdentity, try context(host: "metal").identity.driverIdentity)
+        XCTAssertNotEqual(base.identity.driverIdentity,
+                          try context(d3dMetalVersion: "4.0b4").identity.driverIdentity)
+    }
+
     func testQuarantineWorksWhenTheHomePathIsSymlinked() throws {
         let realHome = root.appendingPathComponent("real-home")
         let linkedHome = root.appendingPathComponent("linked-home")

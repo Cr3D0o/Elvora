@@ -667,11 +667,14 @@ public enum VXPlay {
             let manifest = try? manifestStore.load(titleID: cache.identity.titleID,
                                                    identity: cache.identity.digest,
                                                    mode: modeString)
-            let warm = manifest.flatMap { warmStore.load().result(for: $0) }
+            let warm = manifest.flatMap { current in
+                (try? warmStore.load())?.result(for: current)
+            }
             let mapped = VXCache.libraryMapped(log: log)
             let report = VXCache.report(cache: cache.layout.cacheURL,
                                         driver: cache.layout.driverCacheURL,
-                                        libraryMapped: mapped)
+                                        libraryMapped: mapped,
+                                        runtimeFingerprint: warm?.runtimeFingerprint)
             pipelineAhead = VXPipelineAheadPolicy.decide(requested: true,
                                                          cacheApplied: cacheApplied,
                                                          manifest: manifest,

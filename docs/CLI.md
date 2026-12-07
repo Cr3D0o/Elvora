@@ -200,3 +200,30 @@ The old single-purpose commands remain: `unwrap`, `scan`, `install <game-folder>
 `COMPATIBILITY_FAILURE` on `game test` means a critical preflight check failed; read `data.checks` for the exact item. A missing toolkit blocks installs, not launching an already-installed game.
 
 `OPERATION_STILL_RUNNING` is exit 11: call `operations status <id>` or wait again with a longer `--timeout`. An operation owned by another CLI process is not cancelled by a second process; this is deliberate rather than pretending cancellation succeeded.
+## VX warm, prebuild and repeated-launch guardrails
+
+```bash
+elvora performance record <title-id> --seconds 60 --yes --json
+elvora performance warm <title-id> --limit 2000 --yes --json
+elvora performance warm <title-id> --again --limit 2000 --yes --json
+elvora performance prebuild <title-id> --timeout 600 --yes --json
+```
+
+`performance record` is the only command that creates a pipeline manifest; it requires a clean run
+that exits 0. `performance warm` only consumes the exact manifest for the current cache identity and
+performance mode. It never calls `translate`, and `performance prebuild` never warms the driver
+cache. Both are bounded to two workers, one after a pressure event, and a 4,096 MB budget on 8 GB.
+Both also require a Rank 7 VIctory runtime (`warm-ledger v2` / `prebuild-ledger v2`); a runtime
+without those markers is refused instead of being allowed to report a legacy warm as successful.
+
+The JSON result includes `succeeded`, `completed`, the runtime fingerprint, the selected/known/
+skipped counts, made/bad/refused/crashed counts, current-fingerprint bad and foreign/malformed
+ledger counts, driver identity, memory samples, and driver/host-library growth. A second identical
+warm is successful with `made: 0`; an existing bad key is retried only when `--again` is passed.
+
+`--timeout <seconds>` is enforced on the whole child process tree. A timed-out warm or prebuild
+returns exit code **7** with error code `TIMEOUT`, `success:false`, and the partial result in
+`data`; it does not silently promote a pending host library. A second heavy job while warm,
+prebuild or Play is already running is refused with the shared lock path. Full details, cache
+identity fields and the reproduced failure cases are in
+[`vx-warmup-2026-12-07.md`](vx-warmup-2026-12-07.md).

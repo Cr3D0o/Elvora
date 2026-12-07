@@ -352,6 +352,9 @@ impl Mapped {
     fn open(path: &std::path::Path) -> Option<Mapped> {
         let file = std::fs::File::open(path).ok()?;
         let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len > 4 << 30 {
+            return None;
+        }
         Mapped::map(file, len, false)
     }
 
@@ -424,7 +427,7 @@ impl Blob {
                 None => return Blob::default(),
             }
         }
-        let read = crate::read_file(&path).ok().and_then(unseal);
+        let read = read_library(&path).ok().and_then(unseal);
         Blob::Held(read.unwrap_or_default())
     }
 
@@ -437,11 +440,65 @@ impl Blob {
 }
 
 /// A library a save left beside the library file takes the file's place
-/// (before it is mapped, when nothing holds it).
+/// (before it is mapped, when nothing holds it), but only after its seal and
+/// checksum verify. An interrupted save must never displace a good library: it
+/// is moved aside with a warning and the existing library stays.
 fn take_next(dir: &std::path::Path) {
     let next = dir.join(NEXT_FILE);
-    if next.exists() && std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
+    if !next.exists() {
+        return;
+    }
+    let valid = if mapped() {
+        Mapped::open(&next).is_some_and(|file| sealed(file.bytes()).is_some())
+    } else {
+        read_library(&next).ok().and_then(unseal).is_some()
+    };
+    if !valid {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let rejected = dir.join(format!("{NEXT_FILE}.rejected-{stamp}"));
+        match std::fs::rename(&next, &rejected) {
+            Ok(()) => tracing::warn!(
+                rejected = %rejected.display(),
+                "the saved host pipeline library failed its seal; the existing library was kept"
+            ),
+            Err(error) => tracing::warn!(
+                error = %error,
+                "the saved host pipeline library failed its seal and could not be moved aside"
+            ),
+        }
+        return;
+    }
+    if std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
         tracing::warn!("the host pipeline library saved last could not take the old one's place");
+    }
+}
+
+/// The host library is a few hundred MB, with a 4 GiB ceiling for a damaged or unrelated file.
+/// Read in chunks rather than with `std::fs::read`, which asks Wine for metadata and was the
+/// source of the Rosetta mount-manager deadlock documented on `crate::read_file`.
+fn read_library(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    const MAX_LIBRARY_BYTES: usize = 4 << 30;
+    let mut file = std::fs::File::open(path)?;
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > MAX_LIBRARY_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{} is above the {MAX_LIBRARY_BYTES} byte host-library cap", path.display()),
+                    ));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 

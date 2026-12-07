@@ -140,6 +140,9 @@ public struct VXManifest: Codable, Equatable, Sendable {
         let keys = try values.decode([String].self, forKey: .keys)
         let truncated = try values.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
         let storedFingerprint = try values.decode(String.self, forKey: .fingerprint)
+        guard version == VXManifest.schemaVersion else {
+            throw VXManifestError.unsupportedVersion(version)
+        }
         let normalized = VXManifest.normalize(keys)
         // A sidecar with a duplicate/invalid key is not a manifest this build wrote.
         guard normalized.keys == keys, !normalized.hadDuplicatesOrInvalid else {
@@ -169,6 +172,7 @@ public enum VXManifestError: LocalizedError, Equatable, Sendable {
     case textMismatch
     case tooFewKeys(Int)
     case empty
+    case unsupportedVersion(Int)
     case cacheNotActive
     case cleanRunRequired
 
@@ -180,6 +184,8 @@ public enum VXManifestError: LocalizedError, Equatable, Sendable {
         case .tooFewKeys(let count):
             return "The pipeline manifest has only \(count) keys; at least \(VXManifest.minimumWarmKeys) are needed to warm."
         case .empty: return "The pipeline manifest is empty; record a clean run before warming."
+        case .unsupportedVersion(let version):
+            return "The pipeline manifest schema \(version) is newer than this launcher supports."
         case .cacheNotActive: return "The VORTEX identity cache is not active yet; seed its wide-store lists first."
         case .cleanRunRequired: return "Only a clean recording run can create a pipeline manifest."
         }
@@ -190,6 +196,8 @@ public enum VXManifestError: LocalizedError, Equatable, Sendable {
 /// it never writes into the game dump, the Wine prefix, or an existing cache.
 public struct VXManifestStore: @unchecked Sendable {
     public static let firstPassLimit = VXManifest.firstPassLimit
+    public static let maximumSidecarBytes = 8 << 20
+    public static let maximumTextBytes = 8 << 20
     public let root: URL
     public let fileManager: FileManager
 
@@ -243,33 +251,74 @@ public struct VXManifestStore: @unchecked Sendable {
     }
 
     public func save(_ manifest: VXManifest) throws {
+        guard manifest.version == VXManifest.schemaVersion else {
+            throw VXManifestError.unsupportedVersion(manifest.version)
+        }
         let folder = identityFolder(titleID: manifest.titleID, identity: manifest.identity)
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .secondsSince1970
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         let data = try encoder.encode(manifest)
-        try data.write(to: jsonURL(titleID: manifest.titleID, identity: manifest.identity,
-                                   mode: manifest.mode), options: .atomic)
+        guard data.count <= Self.maximumSidecarBytes,
+              manifest.text.utf8.count <= Self.maximumTextBytes else {
+            throw VXManifestError.invalidKeys
+        }
+        // Write the selection first, then the fingerprinted JSON as the commit record. A crash
+        // between the two leaves the old JSON in place and a newer text; load repairs the text
+        // from the valid old JSON rather than accepting a mismatched selection.
         try Data(manifest.text.utf8).write(to: textURL(titleID: manifest.titleID,
                                                        identity: manifest.identity,
                                                        mode: manifest.mode), options: .atomic)
+        try data.write(to: jsonURL(titleID: manifest.titleID, identity: manifest.identity,
+                                   mode: manifest.mode), options: .atomic)
+    }
+
+    /// The validated manifest and whether its text sidecar had to be regenerated from the
+    /// authoritative JSON after an interrupted save. `load` returns only the manifest.
+    public struct Loaded: Equatable, Sendable {
+        public let manifest: VXManifest
+        public let repairedText: Bool
     }
 
     public func load(titleID: String, identity: String, mode: String) throws -> VXManifest? {
+        try loadDetailed(titleID: titleID, identity: identity, mode: mode)?.manifest
+    }
+
+    public func loadDetailed(titleID: String, identity: String, mode: String) throws -> Loaded? {
         let url = jsonURL(titleID: titleID, identity: identity, mode: mode)
         guard fileManager.fileExists(atPath: url.path) else { return nil }
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize, size <= Self.maximumSidecarBytes else {
+            throw VXManifestError.invalidKeys
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            throw VXManifestError.invalidKeys
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        let manifest = try decoder.decode(VXManifest.self, from: Data(contentsOf: url))
-        // The warm reads the text file, not the JSON. They must describe the same selection;
-        // otherwise a valid sidecar could authorize a different set of keys.
+        let manifest = try decoder.decode(VXManifest.self, from: data)
+        guard manifest.version == VXManifest.schemaVersion else {
+            throw VXManifestError.unsupportedVersion(manifest.version)
+        }
+        // The JSON is authoritative: its fingerprint covers the metadata and ordered keys. A
+        // missing or mismatched text sidecar is repaired atomically, never used as a different
+        // selection. The caller can see that recovery happened through `repairedText`.
         let text = textURL(titleID: titleID, identity: identity, mode: mode)
-        guard let data = try? Data(contentsOf: text),
-              String(decoding: data, as: UTF8.self) == manifest.text else {
+        let textBytes = (try? text.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+        var repaired = false
+        if let textBytes, textBytes <= Self.maximumTextBytes,
+           let sidecar = try? Data(contentsOf: text),
+           String(decoding: sidecar, as: UTF8.self) == manifest.text {
+            return Loaded(manifest: manifest, repairedText: false)
+        }
+        do {
+            try Data(manifest.text.utf8).write(to: text, options: .atomic)
+            repaired = true
+        } catch {
             throw VXManifestError.textMismatch
         }
-        return manifest
+        return Loaded(manifest: manifest, repairedText: repaired)
     }
 
     /// The newest valid manifest for an identity across modes. The panel uses this only for

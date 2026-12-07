@@ -40,6 +40,16 @@ public struct VXCacheIdentity: Equatable, Sendable {
     /// digest; this remains useful in a row or a quarantine folder name.
     public var short: String { String(digest.prefix(16)) }
 
+    /// The driver boundary passed to the runtime as `VICTORY_DRIVER_ID`. It is separate from the
+    /// cache directory digest so a report can name the driver even when the identity path is old.
+    /// Under Wine, `Host::driver()` is zero; this is the actual D3DMetal/host identity.
+    public var driverIdentity: String {
+        let canonical = [host, d3dMetalVersion, executableName].joined(separator: "\u{0}")
+        return SHA256.hash(data: Data(canonical.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
     public static func make(titleID: String,
                             build: String? = nil,
                             game: URL,

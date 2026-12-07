@@ -213,3 +213,14 @@ elvora performance frames <log> --warmup 5
 # ARCANE bounded start with its measured throughput line
 elvora-launcher/rust/target/release/arcane xbox-start "/Volumes/T7 Shield/PS5/GTA6" --execute 20000000
 ```
+
+## Rank 7 recheck
+
+Rank 7 added cache and process guardrails, not a renderer change. A post-change bounded 60 s menu
+run (four measured five-second report windows after five warm-up windows) reported p50 33.3 ms,
+p95/p99/max 33.3 ms, 8.1 ms median GPU time, 11 draws, 8.79 s time-to-first-frame, 843 MB peak
+RSS, 5,303 MB footprint and one pressure event. The earlier Rank 6 menu example was p50 33.80 ms,
+p95/p99/max 34.00 ms, 7.5 ms GPU, 10.99 s TTFF, 971 MB RSS and 5,243 MB footprint. This is a
+separate menu run, not an interleaved A/B; it is not evidence of a frame-time improvement or
+regression. The title's own 33.333 ms interval remains the cap, and the untested world scene
+remains the limit of this machine.

@@ -37,10 +37,12 @@ final class VXPrebuildTests: XCTestCase {
 
     func testParserReadsOnlyRuntimeCountsAndRejectsAnIncompleteSummary() {
         let text = """
+        prebuild-ledger v2
         selection    962 requested keys, 849 matched keys, 113 unmatched keys
         pipelines    28164 records, 6.8 s: 27140 excluded, 0 duplicates, 1019 without a key; 0 already prebuilt, 0 loaded, 849 newly built, 0 refused
         """
         let parsed = try? XCTUnwrap(VXPrebuildParser.parse(text))
+        XCTAssertEqual(parsed?.ledgerVersion, 2)
         XCTAssertEqual(parsed?.requested, 962)
         XCTAssertEqual(parsed?.matched, 849)
         XCTAssertEqual(parsed?.unmatched, 113)
@@ -48,6 +50,10 @@ final class VXPrebuildTests: XCTestCase {
         XCTAssertEqual(parsed?.newlyBuilt, 849)
         XCTAssertEqual(parsed?.refused, 0)
         XCTAssertEqual(parsed?.durationSeconds ?? 0, 6.8, accuracy: 0.001)
+        XCTAssertNil(VXPrebuildParser.parse("""
+        selection 1 requested keys, 1 matched keys, 0 unmatched keys
+        pipelines 1 records, 1.0 s: 0 excluded, 0 duplicates, 0 without a key; 0 already prebuilt, 0 loaded, 1 newly built, 0 refused
+        """)?.ledgerVersion)
         XCTAssertNil(VXPrebuildParser.parse("selection 1 requested keys, 1 matched keys, 0 unmatched keys"))
         XCTAssertNil(VXPrebuildParser.parse("pipelines 1 records, 1.0 s: 0 excluded"))
     }

@@ -48,8 +48,9 @@ private enum VXPreparationOutcome: Sendable {
 extension AppModel {
     /// Starts the one deliberate recording run. The runtime book is only enabled for this plan.
     func recordVXManifest(_ game: Game) {
-        guard xboxVX?.isLive != true, xboxVXStopTask == nil, xboxVXWarmTask == nil else {
-            show("Finish the current VORTEX run or warm before recording another manifest.",
+        guard xboxVX?.isLive != true, xboxVXStopTask == nil,
+              xboxVXWarmTask == nil, xboxVXPrebuildTask == nil else {
+            show("Finish the current VORTEX run, warm or prebuild before recording another manifest.",
                  symbol: "exclamationmark.triangle.fill")
             return
         }
@@ -64,14 +65,22 @@ extension AppModel {
     /// Reads the manifest and exact warm result for the title's current cache. This is display
     /// only; the warm action builds a fresh plan and reloads its own mode.
     func currentVXManifest(gameID: String) -> VXManifest? {
-        guard let cache = currentVXCache else { return nil }
+        let cache: VXCacheState?
+        if let state = xboxVX, state.gameID == gameID {
+            cache = state.cache
+        } else if xboxVXReadinessGameID == gameID {
+            cache = xboxVXReadiness?.cache
+        } else {
+            cache = currentVXCache
+        }
+        guard let cache else { return nil }
         return VXManifestStore().loadLatest(titleID: cache.identity.titleID,
                                             identity: cache.identity.digest)
     }
 
     func currentVXWarmResult(gameID: String) -> VXWarmResult? {
         guard let manifest = currentVXManifest(gameID: gameID) else { return nil }
-        return VXWarmStore().load().result(for: manifest)
+        return (try? VXWarmStore().load())?.result(for: manifest)
     }
 
     func currentVXPrebuildResult(gameID: String) -> VXPrebuildResult? {
@@ -92,6 +101,10 @@ extension AppModel {
         }
         guard xboxVXWarmTask == nil else {
             show("A VORTEX pipeline warm is already running.", symbol: "hourglass")
+            return
+        }
+        guard xboxVXPrebuildTask == nil else {
+            show("A VORTEX host prebuild is already running; wait for it before warming.", symbol: "hourglass")
             return
         }
         let cancellation = VXWarmCancellation()

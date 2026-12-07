@@ -91,10 +91,10 @@ final class VXWarmTests: XCTestCase {
         let current = manifest()
         let store = VXWarmStore(folder: root, fileManager: manager)
         try store.record(result(current))
-        XCTAssertEqual(store.load().result(for: current)?.made, 12)
+        XCTAssertEqual(try store.load().result(for: current)?.made, 12)
         try store.attachStartup(manifest: current, timeToFirstFrameSeconds: 4.5,
                                 firstFrameTimesMS: [40, 42, 44], preparedRunToken: "prepared")
-        let loaded = try XCTUnwrap(store.load().result(for: current))
+        let loaded = try XCTUnwrap(try store.load().result(for: current))
         XCTAssertEqual(loaded.timeToFirstFrameSeconds, 4.5)
         XCTAssertEqual(loaded.firstFrameTimesMS, [40, 42, 44])
         XCTAssertEqual(loaded.preparedRunToken, "prepared")
@@ -135,11 +135,13 @@ final class VXWarmTests: XCTestCase {
     func testParserReadsTheSelectionHeaderAndSummary() throws {
         let text = """
         17:00:00 INFO victory: starting
+        warm-ledger v2
         961 pipelines known, 20 made before (driver-abc), 3 bad; 941 to make, 2 processes
         selection 961 requested, 940 known, 21 skipped
         940 made in 123.5 s (4 have no host pipeline, 2 ended their process); ms each: median 1.0
         """
         let output = try XCTUnwrap(VXPrepareRunner.parseOutput(text))
+        XCTAssertEqual(output.ledgerVersion, 2)
         XCTAssertEqual(output.runtimeFingerprint, "driver-abc")
         XCTAssertEqual(output.requested, 961)
         XCTAssertEqual(output.known, 940)
@@ -180,5 +182,20 @@ final class VXWarmTests: XCTestCase {
     func testParserDoesNotClaimACompletedWarmWithoutTheSummary() {
         XCTAssertNil(VXPrepareRunner.parseOutput(
             "961 pipelines known, 20 made before (driver-abc), 3 bad; 941 to make, 2 processes"))
+    }
+
+    func testRuntimeCapabilityGateRejectsAnOlderLedger() throws {
+        let text = """
+        warm-ledger v2
+        1 pipelines known, 0 made before (driver-abc), 0 bad; 1 to make, 1 processes
+        selection 1 requested, 1 known, 0 skipped
+        1 made in 1 s (0 have no host pipeline, 0 ended their process)
+        """
+        let current = try XCTUnwrap(VXPrepareRunner.parseOutput(text))
+        XCTAssertNil(VXPrepareRunner.runtimeCapabilityFailure(current))
+        var old = current
+        old.ledgerVersion = nil
+        XCTAssertNotNil(VXPrepareRunner.runtimeCapabilityFailure(old))
+        XCTAssertNotNil(VXPrepareRunner.runtimeCapabilityFailure(nil))
     }
 }

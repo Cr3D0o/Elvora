@@ -330,14 +330,22 @@ pub fn keys(dir: &Path) -> Vec<String> {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, and the driver. Elvora supplies the driver
+/// identity as `VICTORY_DRIVER_ID`: under Wine the host driver number is always
+/// zero, so using it alone would let a D3DMetal change keep old warm records.
+/// A direct runtime warm without that value gets an explicit `driver-unknown`
+/// boundary and a warning rather than a silent zero.
 pub fn fingerprint() -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
-        h.update(&host.driver().to_le_bytes());
+    let driver = std::env::var("VICTORY_DRIVER_ID").ok();
+    if driver
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+    {
+        tracing::warn!(
+            "VICTORY_DRIVER_ID is not set; warm records use the driver-unknown boundary"
+        );
     }
-    h.finalize().to_hex()[..16].to_owned()
+    super::warm_ledger::fingerprint(&crate::shader_cache::translation(), driver.as_deref())
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -351,13 +359,19 @@ pub fn use_translations(dir: PathBuf) {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    // A missing shader book means no selected pipeline can be made. Report a
+    // terminal failure for every key instead of exiting successfully with no
+    // work: the caller treats each report as a fingerprint-scoped bad entry.
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+        for n in which {
+            each(*n, Some((0.0, false)));
+        }
+        return;
+    };
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
-        return;
-    };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     if walk_pipelines(dir, |n, bytes| {
@@ -367,6 +381,9 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     })
     .is_err()
     {
+        for n in which {
+            each(*n, Some((0.0, false)));
+        }
         return;
     }
     let mut read = |hash: &[u8; 32]| {
@@ -378,6 +395,9 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     };
     for n in which {
         let Some(entry) = entries.get(n) else {
+            // The selection named a key this book cannot resolve. It is not a
+            // silent skip: the caller records it as bad for this fingerprint.
+            each(*n, Some((0.0, false)));
             continue;
         };
         each(*n, None);

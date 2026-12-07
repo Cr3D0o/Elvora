@@ -157,7 +157,8 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
                                          jobs: jobs,
                                          limit: limit,
                                          again: context.options.has("again"),
-                                         memoryLimitMB: memoryLimit)
+                                         memoryLimitMB: memoryLimit,
+                                         timeout: context.options.timeout ?? VXPrepareRunner.defaultTimeout)
     try VXWarmStore().record(result)
     var json = manifestJSON(manifest, path: store.jsonURL(titleID: cache.identity.titleID,
                                                            identity: cache.identity.digest,
@@ -182,13 +183,36 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
                 "memory_samples": result.memorySamples ?? NSNull(),
                 "memory_budget_mb": result.memoryBudgetMB ?? NSNull(),
                 "worker_limit": result.workerLimit ?? NSNull(),
+                "driver_identity": result.driverIdentity ?? NSNull(),
+                "manifest_version": result.manifestVersion ?? NSNull(),
+                "current_fingerprint_bad": result.currentFingerprintBad ?? NSNull(),
+                "foreign_fingerprint_entries": result.foreignFingerprintEntries ?? NSNull(),
+                "malformed_ledger_lines": result.malformedLedgerLines ?? NSNull(),
+                "ledger_verified": result.ledgerVerified ?? NSNull(),
                 "log": result.logPath ?? NSNull()]) { _, new in new }
     let memory = result.peakResidentMB.map { String(format: "; peak RSS %.0f MB", $0) } ?? ""
     let human = "VORTEX selection warm: \(result.made) made, \(result.bad) bad in \(String(format: "%.1f", result.durationSeconds)) s"
         + (result.driverCacheGrowthBytes.map { "; driver cache \(byteText($0))" } ?? "")
         + (result.hostPipelineBuilt ? "; HOST LIBRARY CHANGED" : "; host library unchanged")
         + memory
-    return CLIOutcome(data: json, human: human, exit: result.succeeded ? 0 : 1)
+    return boundedJobOutcome(data: json, human: human,
+                             succeeded: result.succeeded, failure: result.failure)
+}
+
+/// A bounded runtime job that was stopped by its wall-clock limit gets the documented timeout
+/// code and an error envelope, not a successful response with a misleading zero exit. The result
+/// data is still carried so the partial run can be inspected.
+private func boundedJobOutcome(data: Any, human: String, succeeded: Bool,
+                               failure: String?) -> CLIOutcome {
+    if !succeeded, let failure, isTimeoutFailure(failure) {
+        return CLIOutcome(data: data, human: human, error: CLIError.timeout(failure), exit: 7)
+    }
+    return CLIOutcome(data: data, human: human, exit: succeeded ? 0 : 1)
+}
+
+private func isTimeoutFailure(_ failure: String) -> Bool {
+    let text = failure.lowercased()
+    return text.contains("exceeded") && text.contains("second")
 }
 
 /// Prebuilds only the recorded host pipeline selection from one verified shader archive. This is
@@ -229,7 +253,8 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
                                                                      mode: mode),
                                           packRoot: packRoot,
                                           jobs: jobs,
-                                          memoryLimitMB: memoryLimit)
+                                          memoryLimitMB: memoryLimit,
+                                          timeout: context.options.timeout ?? VXPrebuildPolicy.defaultTimeout)
     try VXPrebuildStore().record(result)
     var json = manifestJSON(manifest, path: store.jsonURL(titleID: cache.identity.titleID,
                                                            identity: cache.identity.digest,
@@ -269,7 +294,8 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
         + "in \(String(format: "%.1f", result.durationSeconds)) s"
         + "; library \(byteText(result.libraryBytesBefore ?? 0)) → \(byteText(result.libraryBytesAfter ?? 0))"
         + memory + (result.partial ? "; PARTIAL" : "") + (result.succeeded ? "" : "; NOT SUCCESSFUL")
-    return CLIOutcome(data: json, human: human, exit: result.succeeded ? 0 : 1)
+    return boundedJobOutcome(data: json, human: human,
+                             succeeded: result.succeeded, failure: result.failure)
 }
 
 /// A prepared launch: no pipeline booking, the same identity cache, and the runtime's own first
@@ -374,7 +400,9 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     VXPipelineAheadPolicy.clearPause(cacheURL: cache.cacheURL)
     _ = try VXManifestRecorder.attachStartup(plan: plan, log: log,
                                              runToken: plan.runToken, clean: clean)
-    let report = VXCache.report(cache: cache.layout.cacheURL, driver: cache.layout.driverCacheURL)
+    let warmForReport = manifest.flatMap { (try? warmStore.load())?.result(for: $0) }
+    let report = VXCache.report(cache: cache.layout.cacheURL, driver: cache.layout.driverCacheURL,
+                                runtimeFingerprint: warmForReport?.runtimeFingerprint)
     var evidencePath: String?
     if recordEvidence, let frameSummary {
         let installedVersion = appVersion()
@@ -464,7 +492,9 @@ func performancePlay(context: Context) throws -> CLIOutcome {
                                "title_exit": status.titleExit ?? NSNull(),
                                "forced_stop": stop.forced,
                                "manifest_fingerprint": manifest?.fingerprint ?? NSNull(),
-                               "warm_ready": manifest.map { warmStore.load().result(for: $0)?.state(for: $0) == .warm } ?? false,
+                               "warm_ready": manifest.map { current in
+                                   (try? warmStore.load())?.result(for: current)?.state(for: current) == .warm
+                               } ?? false,
                                "pipeline_ahead": pipelineAheadJSON,
                                "driver_cache_bytes": report.driverBytes ?? NSNull(),
                                "lever": plan.performance.tuning.lever?.rawValue ?? NSNull(),
