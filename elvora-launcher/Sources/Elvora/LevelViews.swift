@@ -245,9 +245,11 @@ struct LevelUpToast: View {
     let badge: TogetherLevelBadge
     var still = false
     let done: () -> Void
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         let tier = badge.tier
+        let radius = tokens.bannerRadius
         DroppingCard(still: still, done: done) { popped in
             HStack(spacing: 16) {
                 ZStack {
@@ -262,17 +264,17 @@ struct LevelUpToast: View {
                         .foregroundStyle(tier.bright)
                     Text(TL.format(.levelUpTitle, badge.level))
                         .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(tokens.text)
                         .lineLimit(1)
                     Text(TL.text(.levelUpDetail) + " · " + tier.name)
                         .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(tokens.muted)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
             }
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(LinearGradient(colors: [tier.metal.opacity(0.7), .white.opacity(0.08)], startPoint: .top, endPoint: .bottom), lineWidth: 1)
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(LinearGradient(colors: [tier.metal.opacity(0.7), tokens.border], startPoint: .top, endPoint: .bottom), lineWidth: max(1, tokens.borderWidth))
                 .padding(-14))
         }
     }

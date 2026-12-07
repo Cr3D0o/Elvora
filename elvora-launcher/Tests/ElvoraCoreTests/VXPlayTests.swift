@@ -93,11 +93,24 @@ final class VXPlayTests: XCTestCase {
                              warmStore: warmStore)
     }
 
+    /// A minimal library with the runtime's VPL2 seal, so the gate's integrity check can pass.
+    private func sealedLibrary(_ payload: Data) -> Data {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in payload { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        var data = Data("VPL2".utf8)
+        data.append(contentsOf: [0, 0, 0, 0])
+        for shift in stride(from: 0, through: 56, by: 8) {
+            data.append(UInt8((hash >> UInt64(shift)) & 0xff))
+        }
+        data.append(payload)
+        return data
+    }
+
     private func seedWarmHostCache(for plan: VXPlay.Plan) throws -> (VXManifestStore, VXWarmStore, VXManifest) {
         let cache = try XCTUnwrap(plan.cache)
         let pipelines = cache.layout.cacheURL.appendingPathComponent("pipelines", isDirectory: true)
         try manager.createDirectory(at: pipelines, withIntermediateDirectories: true)
-        try Data([1]).write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
+        try sealedLibrary(Data("library".utf8)).write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
         try "tag\n\(String(repeating: "a", count: 32))\n".write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"),
                                                           atomically: true, encoding: .utf8)
         let manifest = VXManifest(titleID: cache.identity.titleID, build: "",
@@ -162,8 +175,23 @@ final class VXPlayTests: XCTestCase {
         let environment = ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_PIPELINE_AHEAD": "0"]
         let gated = try plan(environment: environment, requirePreparedPipelineAhead: true)
         XCTAssertEqual(gated.environment["VICTORY_PIPELINE_AHEAD"], "0")
+        XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD_MAX"])
+        XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD_PAUSE_FILE"])
         XCTAssertEqual(gated.pipelineAhead.status, .disabled)
         XCTAssertFalse(gated.performance.tuning.pipelineAhead)
+    }
+
+    func testAnUngatedPlanCannotCarryThePipelineAheadSwitch() throws {
+        let environment = ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_PIPELINE_AHEAD": "1"]
+        // The helper passes requirePreparedPipelineAhead: false, the old bypass. A direct plan
+        // caller must not be able to hand the runtime an ungated switch either.
+        let ungated = try plan(environment: environment)
+        XCTAssertEqual(ungated.pipelineAhead.status, .notApplicable)
+        XCTAssertFalse(ungated.pipelineAhead.enabled)
+        XCTAssertNil(ungated.environment["VICTORY_PIPELINE_AHEAD"])
+        XCTAssertNil(ungated.environment["VICTORY_PIPELINE_AHEAD_MAX"])
+        XCTAssertNil(ungated.environment["VICTORY_PIPELINE_AHEAD_PAUSE_FILE"])
+        XCTAssertFalse(ungated.performance.tuning.pipelineAhead)
     }
 
     func testCheckoutSideDoesNotApplyThePipelineAheadGate() throws {
@@ -171,7 +199,9 @@ final class VXPlayTests: XCTestCase {
         let gated = try plan(environment: environment, requirePreparedPipelineAhead: true)
         XCTAssertEqual(gated.pipelineAhead.status, .notApplicable)
         XCTAssertFalse(gated.performance.tuning.pipelineAhead)
+        XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD"])
         XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD_MAX"])
+        XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD_PAUSE_FILE"])
     }
 
     func testASingleLeverPlanForcesTheCandidateSideAndAppliesOnlyThatSwitch() throws {

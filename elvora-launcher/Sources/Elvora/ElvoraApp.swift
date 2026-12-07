@@ -210,6 +210,10 @@ struct RootView: View {
         .ignoresSafeArea()
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: look, initial: true) { _, now in Look.current = now }
+            .onChange(of: tokens, initial: true) { _, now in
+                TrophyBanner.shared.apply(now)
+                RingBanner.shared.apply(now)
+            }
             .onChange(of: tokens.reduceMotion, initial: true) { _, still in Motion.reduced = still }
         .onAppear {
             Input.shared.handler = { [weak model] command in model?.handle(command) ?? false }
@@ -430,6 +434,7 @@ struct LaunchSplash: View {
 struct ToastView: View {
     let toast: Toast
     @Environment(\.scale) private var scale
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         HStack(spacing: 12 * scale) {
@@ -439,14 +444,17 @@ struct ToastView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 7 * scale, style: .continuous))
             } else {
                 Image(systemName: toast.symbol).font(.system(size: 17 * scale, weight: .semibold))
+                    .foregroundStyle(tokens.accent)
             }
-            Text(toast.text).font(.display(16 * scale, .medium)).lineLimit(2)
+            Text(toast.text).font(.display(16 * scale, .medium)).foregroundStyle(tokens.text).lineLimit(2)
         }
-        .foregroundStyle(.white)
         .padding(.horizontal, 22 * scale)
         .padding(.vertical, 14 * scale)
         .glass(28 * scale, opacity: 0.6)
-        .shadow(color: .black.opacity(0.4), radius: 20 * scale, y: 8 * scale)
+        .overlay(RoundedRectangle(cornerRadius: 28 * scale, style: .continuous)
+            .strokeBorder(LinearGradient(colors: [tokens.accent.opacity(0.42), tokens.border], startPoint: .topLeading, endPoint: .bottomTrailing),
+                          lineWidth: max(1, tokens.borderWidth)))
+        .shadow(color: .black.opacity(tokens.shadow), radius: 20 * scale, y: 8 * scale)
     }
 }
 

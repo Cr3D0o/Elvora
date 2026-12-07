@@ -23,7 +23,7 @@ final class SlickFeedbackTests: XCTestCase {
         let (model, others) = try withProfiles()
         XCTAssertEqual(model.switcherProfiles.map(\.id), others.map(\.id), "everyone but the profile playing")
         XCTAssertFalse(model.profileSwitcherShown)
-                model.focus = .top(1) 
+        model.focus = .top(TopBar.lastIndex)
         XCTAssertTrue(model.handle(.right))
         XCTAssertEqual(model.focus, .switcher(0), "past the last button: the picture")
         XCTAssertTrue(model.profileSwitcherShown, "its list opens with the focus")
@@ -39,7 +39,7 @@ final class SlickFeedbackTests: XCTestCase {
         _ = model.handle(.up)
         XCTAssertEqual(model.focus, .switcher(0))
         _ = model.handle(.left)
-        XCTAssertEqual(model.focus, .top(1))
+        XCTAssertEqual(model.focus, .top(TopBar.lastIndex))
         XCTAssertFalse(model.profileSwitcherShown)
     }
 

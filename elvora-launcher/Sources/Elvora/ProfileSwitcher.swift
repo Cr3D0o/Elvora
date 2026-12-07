@@ -100,7 +100,7 @@ extension AppModel {
         case .up:
             if index > 0 { move(.switcher(index - 1)) }
         case .left:
-            if index == 0 { move(.top(1)) }
+            if index == 0 { move(.top(TopBar.lastIndex)) }
         case .select:
             if index == 0 { move(.switcher(1)) } else { chooseSwitcher(index) }
         case .back:

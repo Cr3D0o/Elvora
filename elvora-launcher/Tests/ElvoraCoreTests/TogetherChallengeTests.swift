@@ -236,8 +236,9 @@ final class TogetherChallengeTests: TogetherSignedInCase {
         XCTAssertFalse(notes[3].data.wonChallenge)
         XCTAssertNil(notes[3].data.winner)
         XCTAssertEqual(notes[0].challengeId, "c1")
-        // No event of their own announces them: each gets its toast.
-        XCTAssertTrue(notes.allSatisfy { $0.kind.toastsOnItsOwn })
+        // Challenge invites stay in their own panel; started and ended get their toast.
+        XCTAssertTrue(notes.filter { $0.kind != .challengeInvite }.allSatisfy { $0.kind.toastsOnItsOwn })
+        XCTAssertFalse(notes.first { $0.kind == .challengeInvite }?.kind.toastsOnItsOwn ?? true)
         XCTAssertTrue(TogetherNotification.Kind.allKnown.contains(.challengeEnded))
     }
 }

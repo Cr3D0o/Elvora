@@ -707,11 +707,8 @@ extension AppModel {
         case "lfg.changed", "discover.changed":
             reloadDiscoverSoon()
         case "lfg.request":
-            let name = event.decode(AskData.self)?.from.displayName ?? ""
-            let game = event.decode(AskData.self).map { gameName($0.titleId) } ?? ""
-            let text = FP.format(.wantsIn, name, game)
-            show(text, symbol: "hand.raised.fill")
-            if !NSApp.isActive { TrophyBanner.shared.notice(text, detail: FP.text(.findPlayers), symbol: "hand.raised.fill", sounds: preferences.sounds) }
+            // The request waits in Find Players; it is not announced over the launcher or a game.
+            noteJoinRequest(event)
             refreshMine()
         case "lfg.request_cancelled":
             refreshMine()
@@ -727,10 +724,8 @@ extension AppModel {
             }
             refreshMine()
         case "party.request":
+            // The request waits in Find Players; it is not announced over the launcher or a game.
             noteJoinRequest(event)
-            let name = event.decode(AskData.self)?.from.displayName ?? ""
-            show(FP.format(.asksParty, name), symbol: "hand.raised.fill")
-            if !NSApp.isActive { TrophyBanner.shared.notice(FP.format(.asksParty, name), detail: T.text(.partyTitle), symbol: "hand.raised.fill", sounds: preferences.sounds) }
             loadParty()
         case "party.request_cancelled":
             loadParty()
@@ -739,10 +734,8 @@ extension AppModel {
             loadParty()
             reloadDiscoverSoon()
         case "share_play.request":
+            // The request waits in Find Players; it is not announced over the launcher or a game.
             noteJoinRequest(event)
-            let name = event.decode(AskData.self)?.from.displayName ?? ""
-            show(FP.format(.asksWatch, name), symbol: "hand.raised.fill")
-            if !NSApp.isActive { TrophyBanner.shared.notice(FP.format(.asksWatch, name), detail: T.text(.friendsTitle), symbol: "hand.raised.fill", sounds: preferences.sounds) }
         case "share_play.request_answered":
             if event.data["answer"] != "accepted" { show(FP.text(.notThisTime), symbol: "xmark.circle") }
             reloadDiscoverSoon()
@@ -751,7 +744,6 @@ extension AppModel {
         }
     }
 
-    private struct AskData: Decodable { let from: TogetherPerson; let titleId: String? }
     private struct AnswerData: Decodable { let invite: TogetherLfgInvite? }
 
     private func refreshMine() {

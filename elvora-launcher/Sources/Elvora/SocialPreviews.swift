@@ -67,25 +67,20 @@ enum SocialPreviews {
         var details = TogetherNotification.Details()
         details.count = 3
         details.text = "on tonight? raid at nine"
-        var invite = TogetherNotification.Details()
-        invite.titleId = found.first?.titleID
         var warning = TogetherNotification.Details()
         warning.reason = "Keep the group chats friendly"
         let notes = [
             TogetherNotification(id: "0007", kind: .message, actor: mira, data: details, createdAt: ago(0.1)),
-            TogetherNotification(id: "0006", kind: .gameInvite, actor: kenji, data: invite, createdAt: ago(0.5)),
             TogetherNotification(id: "0005", kind: .friendRequest, actor: TogetherPerson(userId: "f9", handle: "ines", displayName: "Ines", avatar: nil), createdAt: ago(2)),
             TogetherNotification(id: "0004", kind: .missedCall, actor: sol, read: true, createdAt: ago(5)),
-            TogetherNotification(id: "0003", kind: .partyInvite, actor: mira, read: true, createdAt: ago(26)),
             TogetherNotification(id: "0002", kind: .warning, actor: nil, data: warning, read: true, createdAt: ago(50)),
         ]
-        render("notifications") { model in model.previewNotifications(notes, unread: 3, more: true) }
+        render("notifications") { model in model.previewNotifications(notes, unread: 2, more: true) }
         render("notifications-empty") { model in model.previewNotifications([], unread: 0, more: false) }
         render("notifications-read") { model in model.previewNotifications(notes.filter(\.read), unread: 0, more: false) }
         render("notifications-bell") { model in
-            model.social.notifications.load(TogetherNotificationPage(notifications: notes, unread: 3, more: false))
-            model.focus = .top(5)
-            model.show(model.notificationText(notes[0]) + " · " + (model.notificationDetail(notes[0]) ?? ""), symbol: "bubble.left.fill")
+            model.social.notifications.load(TogetherNotificationPage(notifications: notes, unread: 2, more: false))
+            model.focus = .top(2)
         }
         // The still "Share on the Hub" sends with a theme that has no picture of its own.
         if ProcessInfo.processInfo.environment["CONCORDIA_PREVIEW_ONLY"].map({ $0.split(separator: ",").contains { "hub-still".hasPrefix($0) } }) ?? true {
@@ -179,11 +174,10 @@ enum SocialPreviews {
         lost.entrants = 212
         lost.winner = .init(displayName: "Mira", handle: "mira", value: 14)
         let notes = [
-            TogetherNotification(id: "0013", kind: .challengeInvite, actor: mira, subjectId: "c1", data: data, createdAt: ago(0.1)),
             TogetherNotification(id: "0012", kind: .challengeStarted, actor: kenji, subjectId: "c1", data: data, createdAt: ago(0.6)),
             TogetherNotification(id: "0011", kind: .challengeEnded, actor: nil, subjectId: "c4", data: won, createdAt: ago(3)),
             TogetherNotification(id: "0010", kind: .challengeEnded, actor: nil, subjectId: "c3", data: lost, read: true, createdAt: ago(26)),
         ]
-        render("notifications-challenges") { model in model.previewNotifications(notes, unread: 3) }
+        render("notifications-challenges") { model in model.previewNotifications(notes, unread: 2) }
     }
 }

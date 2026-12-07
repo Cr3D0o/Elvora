@@ -173,6 +173,7 @@ enum LevelPreviews {
                 }
                 LevelUpToast(badge: badge, still: true) {}
             }
+            .environment(\.themeTokens, ThemeTokens(design: nil, style: PreviewRenderer.theme, reduceMotion: true))
             .frame(width: PreviewRenderer.size.width, height: PreviewRenderer.size.height)
             .clipped()
         }

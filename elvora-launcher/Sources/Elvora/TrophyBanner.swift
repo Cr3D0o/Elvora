@@ -21,6 +21,17 @@ final class TrophyBanner {
     private var showing = false
     private var sounds = true
     private var cues: [Sounds.Cue] = []
+    /// The selected theme's component recipe, set by the root view. The banner is its own
+    /// borderless panel, so it cannot inherit the launcher's environment; carrying the tokens
+    /// makes trophies and notices wear the same surface, border, accent and type as the launcher.
+    private var tokens = ThemeTokens()
+
+    func apply(_ tokens: ThemeTokens) {
+        guard self.tokens != tokens else { return }
+        self.tokens = tokens
+        // A card already on screen keeps its old recipe until the next one; the panel belongs to
+        // the game, and rebuilding it under the user would restart its animation.
+    }
 
     func show(_ trophy: TrophySet.Trophy, sounds: Bool) {
         self.sounds = sounds
@@ -66,9 +77,9 @@ final class TrophyBanner {
         panel.setFrame(NSRect(x: screen.frame.midX - size.width / 2, y: top - size.height, width: size.width, height: size.height), display: false)
         let done: () -> Void = { [weak self] in self?.finish() }
         switch item {
-        case .trophy(let trophy): panel.contentView = NSHostingView(rootView: TrophyToast(trophy: trophy, done: done))
-        case .notice(let title, let detail, let symbol, let icon): panel.contentView = NSHostingView(rootView: NoticeToast(title: title, detail: detail, symbol: symbol, icon: icon, done: done))
-        case .level(let badge): panel.contentView = NSHostingView(rootView: LevelUpToast(badge: badge, done: done))
+        case .trophy(let trophy): panel.contentView = NSHostingView(rootView: TrophyToast(trophy: trophy, done: done).environment(\.themeTokens, tokens))
+        case .notice(let title, let detail, let symbol, let icon): panel.contentView = NSHostingView(rootView: NoticeToast(title: title, detail: detail, symbol: symbol, icon: icon, done: done).environment(\.themeTokens, tokens))
+        case .level(let badge): panel.contentView = NSHostingView(rootView: LevelUpToast(badge: badge, done: done).environment(\.themeTokens, tokens))
         }
         panel.orderFrontRegardless()
         if sounds { Sounds.shared.play(cue) }
@@ -103,15 +114,17 @@ struct DroppingCard<Content: View>: View {
     @ViewBuilder let content: (_ popped: Bool) -> Content
     @State private var shown = false
     @State private var popped = false
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         let visible = shown || still
+        let radius = tokens.bannerRadius
         VStack {
             content(popped || still)
                 .padding(14)
                 .frame(width: 480)
-                .modifier(BannerGlass(still: still))
-                .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
+                .modifier(BannerGlass(radius: radius, still: still))
+                .shadow(color: .black.opacity(tokens.shadow), radius: 18, y: 8)
                 .offset(y: visible ? 14 : -TrophyBanner.size.height)
                 .opacity(visible ? 1 : 0)
             Spacer(minLength: 0)
@@ -137,7 +150,10 @@ struct TrophyToast: View {
     var still = false
     let done: () -> Void
 
+    @Environment(\.themeTokens) private var tokens
+
     var body: some View {
+        let radius = tokens.bannerRadius
         DroppingCard(still: still, done: done) { popped in
             HStack(spacing: 16) {
                 ZStack {
@@ -152,11 +168,11 @@ struct TrophyToast: View {
                         .foregroundStyle(trophy.grade.color)
                     Text(trophy.name.isEmpty ? T.text(.trophyHidden) : trophy.name)
                         .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(tokens.text)
                         .lineLimit(1)
                     Text(trophy.detail)
                         .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(tokens.muted)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
@@ -165,8 +181,8 @@ struct TrophyToast: View {
                     .foregroundStyle(LinearGradient(colors: [trophy.grade.color, trophy.grade.color.opacity(0.6)], startPoint: .top, endPoint: .bottom))
                     .padding(.trailing, 6)
             }
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(LinearGradient(colors: [trophy.grade.color.opacity(0.55), .white.opacity(0.08)], startPoint: .top, endPoint: .bottom), lineWidth: 1)
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(LinearGradient(colors: [trophy.grade.color.opacity(0.55), tokens.border], startPoint: .top, endPoint: .bottom), lineWidth: tokens.borderWidth)
                 .padding(-14))
         }
     }
@@ -181,32 +197,39 @@ struct NoticeToast: View {
     var icon: URL? = nil
     var still = false
     let done: () -> Void
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
+        let radius = tokens.bannerRadius
+        let glyphRadius = tokens.bannerGlyphRadius
         DroppingCard(still: still, done: done) { popped in
             HStack(spacing: 16) {
                 Group {
                     if let image = icon.flatMap({ NSImage(contentsOf: $0) }) {
                         Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
                             .frame(width: 60, height: 60)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: glyphRadius, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: glyphRadius, style: .continuous).strokeBorder(tokens.border, lineWidth: 1))
                     } else {
                         Image(systemName: symbol)
                             .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(tokens.accent)
                             .frame(width: 60, height: 60)
-                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.1)))
+                            .background(RoundedRectangle(cornerRadius: glyphRadius, style: .continuous).fill(tokens.accent.opacity(0.14)))
+                            .overlay(RoundedRectangle(cornerRadius: glyphRadius, style: .continuous).strokeBorder(tokens.border, lineWidth: 1))
                     }
                 }
                 .scaleEffect(popped ? 1 : 0.6)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                    Text(detail).font(.system(size: 13)).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
+                    Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(tokens.text).lineLimit(1)
+                    Text(detail).font(.system(size: 13)).foregroundStyle(tokens.muted).lineLimit(2)
                 }
                 Spacer(minLength: 0)
             }
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 1).padding(-14))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(LinearGradient(colors: [tokens.accent.opacity(0.45), tokens.border], startPoint: .topLeading, endPoint: .bottomTrailing),
+                              lineWidth: max(1, tokens.borderWidth))
+                .padding(-14))
         }
     }
 }

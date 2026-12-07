@@ -319,8 +319,12 @@ func performancePlay(context: Context) throws -> CLIOutcome {
                 // pauses ahead work for the rest of this run. It is never resumed in-run, because
                 // a pressure episode is evidence to back off, not a signal to restart compiling.
                 if plan.pipelineAhead.enabled, !aheadPaused, memory.pressureEvents > 0 {
-                    try? VXPipelineAheadPolicy.setPaused(true, cacheURL: cache.cacheURL)
-                    aheadPaused = true
+                    do {
+                        try VXPipelineAheadPolicy.setPaused(true, cacheURL: cache.cacheURL)
+                        aheadPaused = true
+                    } catch {
+                        aheadPaused = false
+                    }
                 }
             }
             nextMemorySample = Date().addingTimeInterval(1)

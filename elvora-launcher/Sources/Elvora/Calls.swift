@@ -236,6 +236,9 @@ final class RingBanner {
     static let shared = RingBanner()
     private var panel: NSPanel?
     private var activation: NSObjectProtocol?
+    private var tokens = ThemeTokens()
+
+    func apply(_ tokens: ThemeTokens) { self.tokens = tokens }
 
     func show(_ call: TogetherRinging) {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
@@ -244,7 +247,7 @@ final class RingBanner {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.setFrame(NSRect(x: screen.frame.midX - size.width / 2, y: top - size.height, width: size.width, height: size.height), display: false)
-        panel.contentView = NSHostingView(rootView: RingToast(call: call))
+        panel.contentView = NSHostingView(rootView: RingToast(call: call).environment(\.themeTokens, tokens))
         panel.orderFrontRegardless()
         // The launcher in front shows its own card instead.
         activation = activation ?? NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
@@ -279,9 +282,11 @@ struct RingToast: View {
     var still = false
     @State private var shown = false
     @State private var swing = false
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         let visible = shown || still
+        let radius = tokens.bannerRadius
         VStack {
             HStack(spacing: 16) {
                 ZStack {
@@ -292,9 +297,9 @@ struct RingToast: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Label(T.text(.callRinging), systemImage: "phone.arrow.down.left.fill")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.4, green: 0.9, blue: 0.55))
-                    Text(call.from.displayName).font(.system(size: 19, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                    Text(T.text(.callKeys)).font(.system(size: 13)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                        .foregroundStyle(tokens.accent)
+                    Text(call.from.displayName).font(.system(size: 19, weight: .semibold)).foregroundStyle(tokens.text).lineLimit(1)
+                    Text(T.text(.callKeys)).font(.system(size: 13)).foregroundStyle(tokens.muted).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "phone.fill")
@@ -307,9 +312,11 @@ struct RingToast: View {
             }
             .padding(14)
             .frame(width: 480)
-            .modifier(BannerGlass(still: still))
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-            .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
+            .modifier(BannerGlass(radius: radius, still: still))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(LinearGradient(colors: [tokens.accent.opacity(0.4), tokens.border], startPoint: .topLeading, endPoint: .bottomTrailing),
+                              lineWidth: max(1, tokens.borderWidth)))
+            .shadow(color: .black.opacity(tokens.shadow), radius: 18, y: 8)
             .offset(y: visible ? 14 : -TrophyBanner.size.height)
             .opacity(visible ? 1 : 0)
             Spacer(minLength: 0)

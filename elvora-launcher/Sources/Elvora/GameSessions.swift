@@ -174,10 +174,9 @@ extension AppModel {
             guard let invite = event.decode(TogetherGameInvite.self) else { return }
             gameInvites.removeAll { $0.sessionId == invite.sessionId }
             withAnimation(Motion.overlay) { gameInvites.append(invite) }
-            let text = T.format(.gameInvitedYou, invite.from?.displayName ?? "", gameName(invite.titleId))
-            show(text, symbol: "gamecontroller.fill")
-            inviteRing()
-            if !NSApp.isActive, !doNotDisturb { TrophyBanner.shared.notice(text, detail: T.text(.friendsTitle), symbol: "gamecontroller.fill", sounds: preferences.sounds) }
+            // The invite stays in the Friends panel; it is not announced over the game, as a
+            // toast, or on the controller.
+
         case "game_session.updated":
             guard let session = event.decode(TogetherGameSession.self), session.id == gameSession?.id, let me = togetherUser?.id else { return }
             keepSession(session, me: me)
@@ -206,7 +205,7 @@ extension AppModel {
         var rows: [PanelRow] = togetherOfferRows()
         for invite in gameInvites {
             let host = invite.from?.displayName ?? ""
-            rows.append(PanelRow(id: "game-accept-\(invite.sessionId)", title: T.format(.gameJoin, host, gameName(invite.titleId)), detail: T.text(.gameInvitedDetail),
+            rows.append(PanelRow(id: "game-accept-\(invite.sessionId)", title: T.format(.gameJoin, host, gameName(invite.titleId)),
                                  symbol: "gamecontroller.fill", kind: .action(destructive: false) { [weak self] in
                                      self?.joinFriendGame(invite.sessionId, titleId: invite.titleId, host: host)
                                  }, person: invite.from.map { PanelPerson(name: $0.displayName, avatar: $0.avatar, status: .playing) }))

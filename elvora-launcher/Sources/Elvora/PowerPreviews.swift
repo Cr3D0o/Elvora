@@ -33,6 +33,7 @@ enum PowerPreviews {
             model.overlay = .quickMenu
             model.menuIndex = 2
         }
+        let bannerTokens = ThemeTokens(design: nil, style: preferences.theme, reduceMotion: true)
         let cards: [(String, NoticeToast)] = [
             ("power-hot-banner.png", NoticeToast(title: TPow.text(.hotTitle), detail: AppModel.hotDetail(lowered: true), symbol: "thermometer.sun.fill", still: true) {}),
         ]
@@ -43,6 +44,7 @@ enum PowerPreviews {
                 Color(white: 0.15)
                 card
             }
+            .environment(\.themeTokens, bannerTokens)
             .frame(width: TrophyBanner.size.width, height: TrophyBanner.size.height)
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2

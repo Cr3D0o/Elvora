@@ -111,6 +111,14 @@ final class SocialState: ObservableObject {
         forward = objectWillChange.sink { [weak owner] _ in owner?.objectWillChange.send() }
     }
 
+    /// Drops the badge and the list, and stops a page that is still on its way.
+    func forgetNotifications() {
+        notificationsTask?.cancel()
+        notificationsTask = nil
+        notifications = TogetherNotifications()
+        notificationsFailed = false
+    }
+
     /// Forgets what another account read.
     func follow(_ user: String?) {
         guard user != viewer else { return }
@@ -129,14 +137,12 @@ final class SocialState: ObservableObject {
         challengeId = nil
         challengeShown = nil
         challengeDetail = nil
-        notificationsTask?.cancel()
+        forgetNotifications()
         compareTask?.cancel()
         compareGameTask?.cancel()
         compareWith = nil
         compareGames = []
         compareView = nil
-        notifications = TogetherNotifications()
-        notificationsFailed = false
     }
 }
 

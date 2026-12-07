@@ -108,6 +108,54 @@ final class PlayerFeedbackTests: XCTestCase {
         XCTAssertLessThan(fonts, try XCTUnwrap(index(of: "about", in: model)))
     }
 
+    func testInvitesAreNotListedInTheNotificationCentre() throws {
+        let model = try LauncherFixture.model()
+        PreviewRenderer.signedIn(model)
+        let mira = TogetherPerson(userId: "f1", handle: "mira", displayName: "Mira", avatar: nil)
+        var game = TogetherNotification.Details()
+        game.titleId = "PPSA01234"
+        let notes = [
+            TogetherNotification(id: "i1", kind: .gameInvite, actor: mira, data: game, createdAt: Date()),
+            TogetherNotification(id: "i2", kind: .partyInvite, actor: mira, createdAt: Date()),
+            TogetherNotification(id: "i3", kind: .challengeInvite, actor: mira, createdAt: Date()),
+            TogetherNotification(id: "i4", kind: .lfgRequest, actor: mira, data: game, createdAt: Date()),
+            TogetherNotification(id: "m1", kind: .message, actor: mira, data: .init(), createdAt: Date()),
+        ]
+        model.social.notifications.load(TogetherNotificationPage(notifications: notes, unread: 5, more: true))
+        let rows = model.notificationRows().filter { $0.id.hasPrefix("note-") }
+        XCTAssertEqual(rows.count, 1, "the invites stay in their panels, not the notification centre")
+        XCTAssertEqual(rows.first?.id, "note-m1")
+        XCTAssertEqual(model.notificationsSubtitle, TS.format(.notifUnread, 1), "the hidden invites do not inflate the badge")
+
+        // Only hidden invites: the centre says it once, not "caught up" while also saying nothing new.
+        model.social.notifications.load(TogetherNotificationPage(notifications: Array(notes.prefix(4)), unread: 4, more: false))
+        XCTAssertNil(model.notificationsSubtitle)
+        XCTAssertEqual(model.notificationRows().map(\.title), [TS.text(.notifNothingNew)])
+
+        // Hidden invites on this page, with older pages still to read: do not claim there is nothing.
+        model.social.notifications.load(TogetherNotificationPage(notifications: Array(notes.prefix(4)), unread: 4, more: true))
+        XCTAssertEqual(model.notificationRows().map(\.id), ["notes-more"])
+
+        // A read page with older unread rows is not "all caught up" either.
+        let read = TogetherNotification(id: "m2", kind: .message, actor: mira, data: .init(), read: true, createdAt: Date())
+        model.social.notifications.load(TogetherNotificationPage(notifications: [read], unread: 1, more: true))
+        XCTAssertNil(model.notificationsSubtitle)
+    }
+
+    func testSigningOutClearsTheOldAccountsNotifications() throws {
+        let model = try LauncherFixture.model()
+        PreviewRenderer.signedIn(model)
+        let mira = TogetherPerson(userId: "f1", handle: "mira", displayName: "Mira", avatar: nil)
+        model.social.notifications.load(TogetherNotificationPage(
+            notifications: [TogetherNotification(id: "m1", kind: .message, actor: mira, data: .init(), createdAt: Date())],
+            unread: 1, more: false))
+        XCTAssertEqual(model.social.notifications.shownUnread, 1)
+        model.disconnectTogether()
+        XCTAssertNil(model.togetherUser)
+        XCTAssertEqual(model.social.notifications.shownUnread, 0, "the bell does not keep the old account's count")
+        XCTAssertFalse(model.social.notifications.loaded)
+    }
+
     func testNoNotificationsSayItOnce() throws {
         let model = try LauncherFixture.model()
         PreviewRenderer.signedIn(model)
@@ -116,7 +164,8 @@ final class PlayerFeedbackTests: XCTestCase {
         let rows = model.notificationRows()
         XCTAssertEqual(rows.map(\.title), [TS.text(.notifNothingNew)])
         XCTAssertNotEqual(TS.text(.notifNothingNew), TS.text(.notifEmpty))
+        // A server count with no visible row is not a badge: the list would open empty.
         model.social.notifications.load(TogetherNotificationPage(notifications: [], unread: 2, more: false))
-        XCTAssertEqual(model.notificationsSubtitle, TS.format(.notifUnread, 2))
+        XCTAssertNil(model.notificationsSubtitle)
     }
 }

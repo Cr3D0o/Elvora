@@ -25,12 +25,23 @@ public struct TogetherNotification: Decodable, Equatable, Sendable, Identifiable
 
         public static let allKnown: [Kind] = [.friendRequest, .friendAccepted, .message, .partyInvite, .gameInvite, .missedCall, .lfgRequest, .lfgAccepted, .levelUp, .challengeInvite, .challengeStarted, .challengeEnded, .warning, .other]
 
-        /// Whether a new one deserves a toast of its own: requests, invites and missed calls are
-        /// announced by their own events already.
+        /// Whether the notification centre lists it. Incoming play, party and challenge invites,
+        /// and looking-for-group requests, are answered in their own panels; they are not repeated
+        /// as social notifications. Keeping the kind decodable still lets the client count the
+        /// server's unread state.
+        public var showsInCenter: Bool {
+            switch self {
+            case .gameInvite, .partyInvite, .challengeInvite, .lfgRequest: return false
+            default: return true
+            }
+        }
+
+        /// Whether a new one deserves a toast of its own: requests and invitations are handled
+        /// in their own panels, so only messages, warnings and challenge progress stand alone.
         public var toastsOnItsOwn: Bool {
             switch self {
-            case .friendRequest, .friendAccepted, .partyInvite, .gameInvite, .missedCall, .lfgRequest, .lfgAccepted, .levelUp: return false
-            case .message, .warning, .challengeInvite, .challengeStarted, .challengeEnded, .other: return true
+            case .friendRequest, .friendAccepted, .partyInvite, .gameInvite, .missedCall, .lfgRequest, .lfgAccepted, .levelUp, .challengeInvite: return false
+            case .message, .warning, .challengeStarted, .challengeEnded, .other: return true
             }
         }
     }
@@ -200,6 +211,18 @@ public struct TogetherNotifications: Equatable, Sendable {
     public private(set) var unread = 0
     public private(set) var more = false
     public private(set) var loaded = false
+
+    /// The rows the notification centre shows, and the unread count for those rows. The server's
+    /// `unread` includes invitations the centre deliberately does not list, so the badge counts
+    /// only visible loaded rows; before the first page arrives it stays empty rather than adver-
+    /// tising hidden invitations.
+    public var shown: [TogetherNotification] { items.filter(\.kind.showsInCenter) }
+    public var shownUnread: Int {
+        guard loaded else { return 0 }
+        // Count the visible rows that are loaded. Older pages are not known until "Older
+        // notifications" is chosen, so the badge never claims a count the list cannot show.
+        return shown.reduce(0) { $0 + ($1.read ? 0 : 1) }
+    }
 
     public init() {}
 

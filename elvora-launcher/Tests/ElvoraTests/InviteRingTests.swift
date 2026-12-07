@@ -2,8 +2,8 @@
 import ElvoraCore
 import XCTest
 
-/// A game invite, a party invite and a Play Together offer ring on the controller, as on Windows
-/// and Linux; none of them on Do Not Disturb, and nothing with Controller Vibration off.
+/// Incoming game, party and Play Together invitations are answered in their own panels: no toast,
+/// no banner and no controller ring. The same goes for requests to join someone.
 @MainActor
 final class InviteRingTests: XCTestCase {
     /// The controller's motors: the patterns the launcher played.
@@ -16,8 +16,7 @@ final class InviteRingTests: XCTestCase {
     let mira: [String: Any] = ["userId": "f1", "handle": "mira", "displayName": "Mira", "avatar": NSNull()]
     var pad = FakePad()
 
-    /// A fresh fake pad, in front and in hand (each event's ring is then its own, never the same
-    /// cue twice within 30 ms).
+    /// A fresh fake pad, in front and in hand.
     func usePad() {
         pad = FakePad()
         let haptics = HapticFeedback(output: pad, enabled: Feel.shared.vibration)
@@ -43,52 +42,45 @@ final class InviteRingTests: XCTestCase {
         }
     }
 
+    var requests: [(String, TogetherSocket.Event)] {
+        get throws {
+            [
+                ("looking-for-group request", try event("lfg.request", ["from": mira, "titleId": "PPSA00001", "via": "code"])),
+                ("party request", try event("party.request", ["partyId": "p1", "from": mira, "via": "code"])),
+                ("share play request", try event("share_play.request", ["sharePlayId": "sp1", "from": mira, "via": "code"])),
+            ]
+        }
+    }
+
     func model() throws -> AppModel {
         let model = try LauncherFixture.model()
         model.previewOwnProfile(TogetherOwnProfile(handle: "robin", displayName: "Robin", bio: nil, avatar: nil, country: nil, handleChangeAt: nil, privacy: .standard))
         return model
     }
 
-    func testEveryInviteRingsOnTheController() throws {
+    func testInvitesDoNotAnnounceThemselves() throws {
         let kept = Feel.shared.haptics
         defer { Feel.shared.haptics = kept }
         let model = try model()
-        let ring = HapticPatterns.pulses(for: .ring)
+        usePad()
         for (name, invite) in try invites {
-            usePad()
             model.togetherEvent(invite)
-            XCTAssertEqual(pad.played, [ring], "\(name): the ring, as on Windows and Linux")
+            XCTAssertNil(model.toast, "\(name): the invite is answered in its panel, not announced")
+            XCTAssertEqual(pad.played, [], "\(name): no controller ring")
         }
         XCTAssertEqual(model.gameInvites.count, 1)
         XCTAssertEqual(model.playTogetherOffers.count, 1)
     }
 
-    func testDoNotDisturbKeepsThePadStill() throws {
+    func testJoinRequestsDoNotAnnounceThemselves() throws {
         let kept = Feel.shared.haptics
         defer { Feel.shared.haptics = kept }
         let model = try model()
-        model.togetherProfile?.presence = .dnd
-        XCTAssertTrue(model.doNotDisturb)
-        for (name, invite) in try invites {
-            usePad()
-            model.togetherEvent(invite)
-            XCTAssertEqual(pad.played, [], "\(name) on Do Not Disturb")
+        usePad()
+        for (name, request) in try requests {
+            model.togetherEvent(request)
+            XCTAssertNil(model.toast, "\(name): the request waits in Find Players, not over the launcher")
+            XCTAssertEqual(pad.played, [], "\(name): no controller ring")
         }
-        XCTAssertEqual(model.gameInvites.count, 1, "the invite still comes in")
-    }
-
-    func testControllerVibrationOffKeepsThePadStill() throws {
-        let kept = Feel.shared.haptics
-        defer { Feel.shared.haptics = kept }
-        let model = try model()
-        model.preferences.controllerVibration = false
-        XCTAssertFalse(Feel.shared.vibration)
-        for (name, invite) in try invites {
-            usePad()
-            model.togetherEvent(invite)
-            XCTAssertEqual(pad.played, [], "\(name) with Controller Vibration off")
-        }
-        model.preferences.controllerVibration = nil
-        XCTAssertTrue(Feel.shared.vibration)
     }
 }

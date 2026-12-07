@@ -294,10 +294,7 @@ extension AppModel {
     func partyEvent(_ event: TogetherSocket.Event) {
         switch event.type {
         case "party.invite":
-            let name = event.decode(InviteData.self)?.from.displayName ?? ""
-            show(T.format(.partyInvitedYou, name), symbol: "person.3.fill")
-            inviteRing()
-            if !NSApp.isActive, !doNotDisturb { TrophyBanner.shared.notice(T.format(.partyInvitedYou, name), detail: T.text(.partyTitle), symbol: "person.3.fill", sounds: preferences.sounds) }
+            // The party invite is answered in the Party panel; it makes no toast, banner or ring.
             loadParty()
         case "party.updated":
             guard let next = event.decode(TogetherParty.self), next.id == party?.id || party == nil else { return }
@@ -327,7 +324,6 @@ extension AppModel {
         }
     }
 
-    private struct InviteData: Decodable { let from: TogetherPerson }
     private struct JoinedData: Decodable { let member: TogetherPerson }
 
     func previewVoice(call: String, speaking: Set<String>) {

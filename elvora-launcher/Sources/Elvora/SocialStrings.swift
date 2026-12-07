@@ -23,7 +23,7 @@ enum TS {
         case hintBoard = "socialHintBoard", hintScope = "socialHintScope", boardYou = "socialBoardYou", boardPlayers = "socialBoardPlayers", boardPlayersOne = "socialBoardPlayersOne"
         // Notifications
         case notifTitle = "socialNotifTitle", notifEmpty = "socialNotifEmpty", notifNothingNew = "socialNotifNothingNew", notifMarkAll = "socialNotifMarkAll", notifMore = "socialNotifMore", notifFailed = "socialNotifFailed", notifLoading = "socialNotifLoading", notifUnread = "socialNotifUnread", notifSignIn = "socialNotifSignIn"
-        case notifFriendRequest = "socialNotifFriendRequest", notifFriendAccepted = "socialNotifFriendAccepted", notifMessage = "socialNotifMessage", notifMessages = "socialNotifMessages", notifPartyInvite = "socialNotifPartyInvite", notifGameInvite = "socialNotifGameInvite", notifMissedCall = "socialNotifMissedCall", notifWarning = "socialNotifWarning", notifOther = "socialNotifOther"
+        case notifFriendRequest = "socialNotifFriendRequest", notifFriendAccepted = "socialNotifFriendAccepted", notifMessage = "socialNotifMessage", notifMessages = "socialNotifMessages", notifMissedCall = "socialNotifMissedCall", notifWarning = "socialNotifWarning", notifOther = "socialNotifOther"
         // Theme Hub
         case hubSharing = "socialHubSharing", hubShared = "socialHubShared", hubSharedVersion = "socialHubSharedVersion", hubShareDetail = "socialHubShareDetail", hubTooLarge = "socialHubTooLarge", hubBadTheme = "socialHubBadTheme", hubNoPreview = "socialHubNoPreview", hubNoTheme = "socialHubNoTheme"
         // Compatibility

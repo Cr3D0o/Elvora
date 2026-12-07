@@ -69,7 +69,7 @@ extension AppModel {
                                  self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.allCases[index - 1])
                              }, wraps: true))
         rows.append(PanelRow(id: "performance-vx-pipeline-ahead", title: "VX pipeline ahead (experimental)",
-                             detail: "Off by default. When the title sets a pipeline, the runtime may start it before the first draw, bounded to 2,048 queued jobs and paused by the memory-pressure watchdog. It requires a recorded manifest, a completed warm and a host prebuild for this exact cache identity. The measured menu/loading pair admitted 0 pipelines and held p50 33.10 ms both sides, so it is not part of the automatic bundle until gameplay evidence shows fewer first-use stalls.",
+                             detail: "Off by default. When the title sets a pipeline, the runtime may start it before the first draw, bounded to 2,048 admitted-but-not-started jobs and paused by the memory-pressure watchdog. It requires a recorded manifest, a completed warm and a host prebuild for this exact cache identity. The measured menu/loading pair admitted 0 pipelines and held p50 33.10 ms both sides, so it is not part of the automatic bundle until gameplay evidence shows fewer first-use stalls.",
                              symbol: "clock.arrow.circlepath",
                              kind: .toggle(tuning.pipelineAheadEnabled) { [weak self] value in
                                  self?.setVXPipelineAhead(value)

@@ -342,9 +342,7 @@ extension AppModel {
             guard let invite = event.decode(TogetherShareInvite.self) else { return }
             share.invites.removeAll { $0.sharePlayId == invite.sharePlayId }
             withAnimation(Motion.overlay) { share.invites.append(invite) }
-            let text = SP.format(.invitedYou, invite.from?.displayName ?? "", invite.title ?? gameName(invite.titleId))
-            show(text, symbol: "shareplay")
-            if !NSApp.isActive, !doNotDisturb { TrophyBanner.shared.notice(text, detail: T.text(.friendsTitle), symbol: "shareplay", sounds: preferences.sounds) }
+            // The offer waits in the Friends panel; no toast, banner or ring announces it.
         case "share_play.ended":
             let id = event.data["sharePlayId"]
             withAnimation(Motion.overlay) { share.invites.removeAll { $0.sharePlayId == id } }
@@ -510,7 +508,7 @@ extension AppModel {
 enum SP {
     enum Key: String, CaseIterable {
         case start = "sharePlayStart", startDetail = "sharePlayStartDetail", starting = "sharePlayStarting", started = "sharePlayStarted", couldNotStart = "sharePlayCouldNotStart", sharing = "sharePlaySharing", watching = "sharePlayWatching", letPlay = "sharePlayLetPlay", stopPlaying = "sharePlayStopPlaying", remove = "sharePlayRemove", invite = "sharePlayInvite", invitedAlready = "sharePlayInvitedAlready", invited = "sharePlayInvited"
-        case openToFriends = "sharePlayOpenToFriends", openToFriendsDetail = "sharePlayOpenToFriendsDetail", maxViewers = "sharePlayMaxViewers", maxViewersDetail = "sharePlayMaxViewersDetail", stop = "sharePlayStop", stopped = "sharePlayStopped", noPadFree = "sharePlayNoPadFree", nowPlays = "sharePlayNowPlays", invitedYou = "sharePlayInvitedYou", watchFriend = "sharePlayWatchFriend", watchDetail = "sharePlayWatchDetail", decline = "sharePlayDecline"
+        case openToFriends = "sharePlayOpenToFriends", openToFriendsDetail = "sharePlayOpenToFriendsDetail", maxViewers = "sharePlayMaxViewers", maxViewersDetail = "sharePlayMaxViewersDetail", stop = "sharePlayStop", stopped = "sharePlayStopped", noPadFree = "sharePlayNoPadFree", nowPlays = "sharePlayNowPlays", watchFriend = "sharePlayWatchFriend", watchDetail = "sharePlayWatchDetail", decline = "sharePlayDecline"
         case player = "sharePlayPlayer", onlyWatches = "sharePlayOnlyWatches", connecting = "sharePlayConnecting", direct = "sharePlayDirect", relayed = "sharePlayRelayed", roundTrip = "sharePlayRoundTrip"
         case full = "sharePlayFull", couldNotWatch = "sharePlayCouldNotWatch", youPlay = "sharePlayYouPlay", youWatch = "sharePlayYouWatch", tookYouOut = "sharePlayTookYouOut", hostStopped = "sharePlayHostStopped", leave = "sharePlayLeave"
         case viaServer = "sharePlayViaServer", maxViewersServerDetail = "sharePlayMaxViewersServerDetail", mediaServerOff = "sharePlayMediaServerOff", mediaServerFailed = "sharePlayMediaServerFailed"

@@ -21,6 +21,6 @@ enum TChal {
         case loading = "challengeLoading", failed = "challengeFailed", gone = "challengeGone", noScores = "challengeNoScores", notStarted = "challengeNotStarted", finalStandings = "challengeFinalStandings", standings = "challengeStandings"
         case full = "challengeFull", over = "challengeOver", youMadeIt = "challengeYouMadeIt", family = "challengeFamily", joined = "challengeJoined", left = "challengeLeft", actionFailed = "challengeActionFailed"
         case hintChallenges = "challengeHintChallenges", hintJoin = "challengeHintJoin"
-        case notifInvite = "socialNotifChallengeInvite", notifStarted = "socialNotifChallengeStarted", notifEnded = "socialNotifChallengeEnded", notifWon = "socialNotifChallengeWon", notifPlace = "socialNotifChallengePlace", notifWinner = "socialNotifChallengeWinner"
+        case notifStarted = "socialNotifChallengeStarted", notifEnded = "socialNotifChallengeEnded", notifWon = "socialNotifChallengeWon", notifPlace = "socialNotifChallengePlace", notifWinner = "socialNotifChallengeWinner"
     }
 }

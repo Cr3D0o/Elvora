@@ -360,7 +360,7 @@ enum PreviewRenderer {
         render(preferences, found, root, still, output.appendingPathComponent("party-none.png")) { model in
             model.togetherUser = TogetherUser(id: "u1", handle: "robin", displayName: "Robin", avatar: nil)
             model.togetherFriends = partyFriends
-            model.previewParty(nil, invites: [TogetherPartyInvite(partyId: "p9", from: people[0], size: 2)])
+            model.previewParty(nil)
             model.overlay = .party; model.panelInRows = true; model.panelRow = 0
         }
         render(preferences, found, root, still, output.appendingPathComponent("friends-games.png")) { model in
@@ -371,8 +371,6 @@ enum PreviewRenderer {
                                presence: .init(state: "in_game", titleId: title, since: nil, game: .init(sessionId: "s1", titleId: title, joinable: true, players: 1, capacity: 4))),
                 TogetherFriend(userId: "f2", handle: "sol", displayName: "Sol", avatar: nil, presence: .init(state: "online", titleId: nil, since: nil, party: .init(id: "p7", size: 3, max: 8, open: true))),
             ]
-            model.previewGameSession(nil, invites: [TogetherGameInvite(sessionId: "s2", from: TogetherPerson(userId: "f2", handle: "sol", displayName: "Sol", avatar: nil),
-                                                                       titleId: found.last?.titleID ?? title, gameVersion: "01.000.000", engineBuild: "0.2.13-abc")])
             model.overlay = .friends; model.panelInRows = true; model.panelRow = 3
         }
         render(preferences, found, root, still, output.appendingPathComponent("friends-share.png")) { model in
@@ -384,12 +382,6 @@ enum PreviewRenderer {
                                links: ["f1": .init(state: .connected, roundTrip: 38, sendRate: 9_000_000, relayed: false, framesPerSecond: 60, frameHeight: 720),
                                        "f2": .init(state: .connected, roundTrip: 71, sendRate: 4_000_000, relayed: true, framesPerSecond: 60, frameHeight: 720)])
             model.overlay = .friends; model.panelInRows = true; model.panelRow = 5
-        }
-        render(preferences, found, root, still, output.appendingPathComponent("friends-share-invite.png")) { model in
-            model.togetherUser = TogetherUser(id: "u1", handle: "robin", displayName: "Robin", avatar: nil)
-            model.togetherFriends = partyFriends
-            model.previewShare(nil, invites: [TogetherShareInvite(sharePlayId: "sp9", from: people[0], titleId: found.first?.titleID ?? "PPSA01234", title: "Cat Quest III")])
-            model.overlay = .friends; model.panelInRows = true; model.panelRow = 2
         }
         render(preferences, found, root, still, output.appendingPathComponent("share-watch.png")) { model in
             model.togetherUser = TogetherUser(id: "u1", handle: "robin", displayName: "Robin", avatar: nil)
@@ -617,6 +609,7 @@ enum PreviewRenderer {
             }
             TrophyToast(trophy: trophy, still: true) {}
         }
+        .environment(\.themeTokens, ThemeTokens(design: nil, style: preferences.theme, reduceMotion: true))
         .frame(width: size.width, height: size.height)
         .clipped()
         let renderer = ImageRenderer(content: view)
@@ -634,6 +627,7 @@ enum PreviewRenderer {
             model.selected = model.games.firstIndex(of: game) ?? 0
             model.show(T.format(.newGame, game.name), symbol: "gamecontroller.fill", icon: game.icon)
         }
+        let bannerTokens = ThemeTokens(design: nil, style: preferences.theme, reduceMotion: true)
         let cards: [(String, NoticeToast)] = [
             ("new-game-banner.png", NoticeToast(title: T.format(.newGame, game.name), detail: T.text(.newGameDetail), symbol: "gamecontroller.fill", icon: game.icon, still: true) {}),
             ("new-games-banner.png", NoticeToast(title: T.format(.newGames, 3), detail: ListFormatter.localizedString(byJoining: games.prefix(3).map(\.name)), symbol: "gamecontroller.fill", still: true) {}),
@@ -645,6 +639,7 @@ enum PreviewRenderer {
                 Color(white: 0.15)
                 card
             }
+            .environment(\.themeTokens, bannerTokens)
             .frame(width: TrophyBanner.size.width, height: TrophyBanner.size.height)
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2
@@ -729,6 +724,7 @@ enum PreviewRenderer {
             }
             RingToast(call: call, still: true)
         }
+        .environment(\.themeTokens, ThemeTokens(design: nil, style: theme, reduceMotion: true))
         .frame(width: size.width, height: size.height)
         .clipped()
         let renderer = ImageRenderer(content: view)
@@ -813,7 +809,7 @@ enum PreviewRenderer {
             TogetherConversation(id: "c2", kind: "direct", title: nil, members: [robin, sol], lastSeq: 3, readSeq: 1, unread: 2,
                                  lastMessage: TogetherMessage(id: "k3", conversationId: "c2", seq: 3, authorId: "f2", text: "Party tonight?", createdAt: Date()), updatedAt: Date()),
         ])
-        model.social.notifications.load(TogetherNotificationPage(notifications: [], unread: 3, more: false))
+        model.social.notifications.load(TogetherNotificationPage(notifications: [], unread: 0, more: false))
     }
 
     static func bench(_ count: Int, _ preferences: Preferences, _ games: [Game], _ root: URL) {

@@ -14,7 +14,7 @@ enum FS {
         case refusedVoice = "familyRefusedVoice", refusedShare = "familyRefusedShare", refusedPublic = "familyRefusedPublic", refusedMessages = "familyRefusedMessages", refusedFriends = "familyRefusedFriends", refusedDiscovery = "familyRefusedDiscovery", refusedMedia = "familyRefusedMedia", refusedProfile = "familyRefusedProfile", refusedCommunities = "familyRefusedCommunities", refusedAge = "familyRefusedAge", refusedFamily = "familyRefusedFamily"
         case refusedOther = "familyOtherSide", otherServer = "familyOtherServer", refresh = "familyRefresh", upToDate = "familyUpToDate"
         case notifAsksTime = "familyNotifAsksTime", notifAsksGame = "familyNotifAsksGame", notifAsksFriend = "familyNotifAsksFriend", notifSaidNo = "familyNotifSaidNo", notifGaveTime = "familyNotifGaveTime", notifGameYes = "familyNotifGameYes", notifFriendYes = "familyNotifFriendYes"
-        case notifReachedLimit = "familyNotifReachedLimit", notifJoinedFamily = "familyNotifJoinedFamily", notifDeclinedFamily = "familyNotifDeclinedFamily", notifFamilyInvite = "familyNotifFamilyInvite", notifSummary = "familyNotifSummary"
+        case notifReachedLimit = "familyNotifReachedLimit", notifJoinedFamily = "familyNotifJoinedFamily", notifDeclinedFamily = "familyNotifDeclinedFamily", notifSummary = "familyNotifSummary"
     }
 
     static func text(_ key: Key) -> String { T.string(key.rawValue) }

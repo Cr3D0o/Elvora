@@ -513,7 +513,7 @@ public enum VXPlay {
                             cacheContext: VXCacheState? = nil,
                             recordPipelines: Bool = false,
                             lever: VXMemoryLever? = nil,
-                            requirePreparedPipelineAhead: Bool = false,
+                            requirePreparedPipelineAhead: Bool = true,
                             manifestStore: VXManifestStore = VXManifestStore(),
                             warmStore: VXWarmStore = VXWarmStore()) throws -> Plan {
         let manager = fileManager
@@ -650,9 +650,9 @@ public enum VXPlay {
         }
         try VXLaunchEnvironment.validate(cache, environment: environment)
 
-        // Pipeline-ahead is only a prepared launch feature. The plan used by unit tests and by
-        // a caller that only needs a summary keeps its old environment; the real Play path opts
-        // into this gate. A stale switch is never left behind when the warm evidence is absent.
+        // Pipeline-ahead is only a prepared launch feature. Every path runs the decision; a
+        // caller may bypass the decision with `requirePreparedPipelineAhead: false`, but the
+        // cleanup below still strips the switch unless the decision is `.enabled`.
         var pipelineAhead = VXPipelineAheadDecision.notRequested()
         let aheadRequested = environment["VICTORY_PIPELINE_AHEAD"] == "1"
         if aheadRequested && mode == .optimised && requirePreparedPipelineAhead {
@@ -673,22 +673,30 @@ public enum VXPlay {
                                                          mode: modeString,
                                                          cacheURL: cacheApplied ? cache.layout.cacheURL : nil,
                                                          libraryMapped: mapped)
-            if pipelineAhead.enabled {
-                for (key, value) in pipelineAhead.environment { environment[key] = value }
-                performance = performance.withPipelineAhead(true)
-            } else {
-                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD")
-                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_MAX")
-                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_PAUSE_FILE")
-                performance = performance.withPipelineAhead(false)
-            }
         } else if aheadRequested && mode == .checkout {
             pipelineAhead = .notApplicable("the checkout side leaves the runtime profile untouched")
         } else if environment["VICTORY_PIPELINE_AHEAD"] == "0" {
             pipelineAhead = .disabled("explicitly disabled by VICTORY_PIPELINE_AHEAD=0")
-            performance = performance.withPipelineAhead(false)
         } else if aheadRequested {
             pipelineAhead = .notApplicable("this plan did not require a prepared cache")
+        }
+        // Only an enabled decision may carry the switch to the runtime. Checkout plans, direct
+        // `plan` callers and a failed gate must not leave an ungated `VICTORY_PIPELINE_AHEAD=1`
+        // behind: the runtime would then compile ahead without the prepared-cache check, the
+        // bounded queue or the pause-file control. An explicit `=0` is kept as the user's
+        // disable signal; every other non-enabled path strips the ahead switches.
+        if pipelineAhead.enabled {
+            for (key, value) in pipelineAhead.environment { environment[key] = value }
+            performance = performance.withPipelineAhead(true)
+        } else {
+            if environment["VICTORY_PIPELINE_AHEAD"] == "0" {
+                environment["VICTORY_PIPELINE_AHEAD"] = "0"
+            } else {
+                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD")
+            }
+            environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_MAX")
+            environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_PAUSE_FILE")
+            performance = performance.withPipelineAhead(false)
         }
         let quit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
         environment["VICTORY_QUIT_FILE"] = quit.path

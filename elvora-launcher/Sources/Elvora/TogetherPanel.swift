@@ -560,6 +560,8 @@ extension AppModel {
         togetherSocket?.stop()
         togetherSocket = nil
         resetE2EE()
+        social.forgetNotifications()
+        social.follow(nil)
         withAnimation(Motion.overlay) {
             togetherUser = nil
             togetherConnected = false
@@ -596,6 +598,8 @@ extension AppModel {
                     self.togetherUser = nil
                     self.togetherConnected = false
                 }
+                self.social.forgetNotifications()
+                self.social.follow(nil)
                 self.show(T.text(.togetherSignedOutElsewhere), symbol: "person.crop.circle.badge.xmark")
             }
         })

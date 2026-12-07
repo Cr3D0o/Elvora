@@ -44,9 +44,10 @@ extension AppModel {
     var notificationsSubtitle: String? {
         guard togetherUser != nil else { return nil }
         let center = social.notifications
-        if center.unread > 0 { return TS.format(.notifUnread, center.unread) }
-        // An empty list says it in its own row: the title says nothing beside it.
-        return center.loaded && !center.items.isEmpty ? TS.text(.notifEmpty) : nil
+        if center.shownUnread > 0 { return TS.format(.notifUnread, center.shownUnread) }
+        // An empty list says it in its own row: the title says nothing beside it. Older pages
+        // may still hold unread rows, so "all caught up" waits until there are none.
+        return center.loaded && !center.shown.isEmpty && !center.more ? TS.text(.notifEmpty) : nil
     }
 
     func notificationRows() -> [PanelRow] {
@@ -60,15 +61,15 @@ extension AppModel {
         }
         let center = social.notifications
         var rows: [PanelRow] = []
-        if center.unread > 0 {
+        if center.shownUnread > 0 {
             rows.append(PanelRow(id: "notes-all", title: TS.text(.notifMarkAll), symbol: "checkmark.circle", kind: .action(destructive: false) { [weak self] in self?.readAllNotifications() }))
         }
         if !center.loaded {
             rows.append(PanelRow(id: "notes-state", title: TS.text(social.notificationsFailed ? .notifFailed : .notifLoading), symbol: social.notificationsFailed ? "wifi.exclamationmark" : "hourglass", kind: .info("")))
-        } else if center.items.isEmpty {
+        } else if center.shown.isEmpty, !center.more {
             rows.append(PanelRow(id: "notes-none", title: TS.text(.notifNothingNew), symbol: "bell", kind: .info("")))
         }
-        for note in center.items {
+        for note in center.shown {
             // An unread one starts with a dot.
             let detail = (note.read ? "" : "● ") + [notificationDetail(note), ProfileView.relative(note.updatedAt)].compactMap { $0 }.joined(separator: " · ")
             rows.append(PanelRow(id: "note-\(note.id)", title: notificationText(note), detail: detail, symbol: Self.notificationSymbol(note.kind),
@@ -90,12 +91,12 @@ extension AppModel {
             }
         }
         switch note.kind {
-        case .friendRequest, .friendAccepted, .gameInvite, .missedCall: open(.friends)
-        case .partyInvite: open(.party)
+        case .friendRequest, .friendAccepted, .missedCall: open(.friends)
+        case .partyInvite, .gameInvite, .challengeInvite: break
         case .lfgRequest: openFindPlayers(category: 1)
         case .lfgAccepted: followInvite(note.data.invite)
         case .levelUp: openMyProfile()
-        case .challengeInvite, .challengeStarted, .challengeEnded:
+        case .challengeStarted, .challengeEnded:
             if let id = note.challengeId { openChallenge(id) }
         case .message: openMessages(conversation: note.data.conversationId)
         case .warning, .other: break
@@ -131,13 +132,15 @@ extension AppModel {
         case .message:
             let count = note.data.count ?? 1
             return count > 1 ? TS.format(.notifMessages, name, count) : TS.format(.notifMessage, name)
-        case .partyInvite: return TS.format(.notifPartyInvite, name)
-        case .gameInvite: return TS.format(.notifGameInvite, name, note.data.titleId.map(gameName) ?? "")
+        case .partyInvite, .gameInvite:
+            // Not listed in the centre (Kind.showsInCenter); this keeps an older notification
+            // readable without naming a person or a game.
+            return TS.text(.notifOther)
         case .missedCall: return TS.format(.notifMissedCall, name)
         case .lfgRequest: return FP.format(.notifLfgRequest, name, notificationGame(note))
         case .lfgAccepted: return FP.format(.notifLfgAccepted, name, notificationGame(note))
         case .levelUp: return TL.format(.notifLevelUp, note.data.level ?? togetherProfile?.trophyLevel?.level ?? 0)
-        case .challengeInvite: return TChal.format(.notifInvite, name, note.data.title ?? "")
+        case .challengeInvite: return TS.text(.notifOther)
         case .challengeStarted: return TChal.format(.notifStarted, note.data.title ?? "")
         case .challengeEnded: return TChal.format(note.data.wonChallenge ? .notifWon : .notifEnded, note.data.title ?? "")
         case .warning: return TS.text(.notifWarning)

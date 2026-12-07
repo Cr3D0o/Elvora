@@ -4441,10 +4441,21 @@ final class AppModel: ObservableObject {
             let state = (try? store.update { $0.recordPressure() }) ?? store.load()
             // Pause the runtime's ahead workers at the first warning or critical notice. The
             // marker is cleared before the next launch, so a run cannot inherit a stale pause.
+            // Only claim a pause when the zero-byte marker was actually written; a read-only
+            // cache must report that the guard could not engage.
+            var aheadPaused = false
             if self.xboxVX?.cacheApplied == true, let cacheURL = self.xboxVX?.cache?.cacheURL {
-                try? VXPipelineAheadPolicy.setPaused(true, cacheURL: cacheURL)
+                do {
+                    try VXPipelineAheadPolicy.setPaused(true, cacheURL: cacheURL)
+                    aheadPaused = true
+                } catch {
+                    aheadPaused = false
+                }
             }
-            self.show("Memory pressure: pipeline-ahead work paused for this run; the next VX launch keeps more memory free.", symbol: "memorychip")
+            self.show(aheadPaused
+                       ? "Memory pressure: pipeline-ahead work paused for this run; the next VX launch keeps more memory free."
+                       : "Memory pressure: the pipeline-ahead pause marker could not be written; the next VX launch keeps more memory free.",
+                       symbol: "memorychip")
             self.xboxVX?.tuning = state.summary(titleID: self.xboxVX?.gameID)
         }
         source.resume()

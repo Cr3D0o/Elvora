@@ -476,12 +476,28 @@ extension View {
 struct BannerGlass: ViewModifier {
     var radius: CGFloat = 20
     var still = false
+    @Environment(\.themeTokens) private var tokens
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let look = Look.current
         if !look.glass {
-            content.background(shape.fill(Color(white: 0.07).opacity(0.94)))
+            // The card is its own panel above the game, so the theme's surface cannot be read
+            // from the launcher behind it. Use its colour at near-solid strength, with a black
+            // floor for a light theme whose surface recipe is deliberately see-through.
+            content
+                .background {
+                    ZStack {
+                        shape.fill(Color.black.opacity(0.58))
+                        shape.fill(tokens.surface.opacity(0.92))
+                        shape.fill(LinearGradient(stops: [
+                            .init(color: tokens.accent.opacity(0.16), location: 0),
+                            .init(color: .clear, location: 0.55),
+                            .init(color: tokens.glow.opacity(0.05), location: 1),
+                        ], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    }
+                }
+                .overlay(shape.strokeBorder(tokens.accent.opacity(0.34), lineWidth: max(1, tokens.borderWidth)))
         } else {
             content
                 .background {

@@ -84,6 +84,11 @@ struct ThemeTokens: Equatable {
         motionIntensity = appearance.motion.intensity
     }
 
+    /// The card that drops over a game uses the theme's corner language, within the two sizes
+    /// that still read as a launcher banner.
+    var bannerRadius: CGFloat { min(24, max(14, cornerRadius + 2)) }
+    var bannerGlyphRadius: CGFloat { max(10, bannerRadius - 6) }
+
     var fontDesign: Font.Design {
         switch face {
         case .system: return .default

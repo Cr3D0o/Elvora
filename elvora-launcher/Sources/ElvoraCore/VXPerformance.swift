@@ -75,7 +75,8 @@ public struct VXTuning: Equatable, Sendable {
             return selected.tuning(state: state, lowDetail: lowDetail)
         }
         if memoryGB > 8 {
-            return VXTuning(renderScale: state.renderScale, lowDetail: lowDetail,
+            return VXTuning(pipelineAhead: state.pipelineAheadEnabled,
+                            renderScale: state.renderScale, lowDetail: lowDetail,
                             ramLow: state.ramLow, ramFree: state.ramFree)
         }
         return VXTuning(textureHeapMB: 16, textureHeapSpare: 0, idleReleaseSeconds: 30,
@@ -221,6 +222,10 @@ public enum VXPipelineAheadPolicy {
         guard requested else { return .notRequested() }
         guard cacheApplied else { return .disabled("the identity cache is not active") }
         guard let manifest else { return .disabled("no recorded manifest exists for this identity") }
+        guard manifest.version == VXManifest.schemaVersion else {
+            return .disabled("the recorded manifest schema is not supported")
+        }
+        guard !manifest.truncated else { return .disabled("the recorded manifest is incomplete") }
         guard manifest.mode == mode else {
             return .disabled("the manifest is for \(manifest.mode), not \(mode)")
         }
@@ -236,8 +241,22 @@ public enum VXPipelineAheadPolicy {
             return .disabled("the host pipeline library is older than the warm result")
         }
         guard let cacheURL else { return .disabled("the identity cache path is unavailable") }
+        // A present-but-empty prebuilt list is not evidence: the runtime would ignore it or, worse,
+        // ahead-compile every key that the prebuild was supposed to cover. Require at least one
+        // runtime-shaped 32-hex key after the tag line, and a host library that still passes the
+        // runtime's own seal, before the gate opens.
+        let pipelines = cacheURL.appendingPathComponent("pipelines", isDirectory: true)
+        let prebuiltIndex = pipelines.appendingPathComponent("prebuilt-pipelines.txt")
+        guard !VXPrebuildIndex.keys(at: prebuiltIndex).isEmpty else {
+            return .disabled("the host pipeline prebuild has no verified keys")
+        }
+        let hostLibrary = pipelines.appendingPathComponent("host-pipelines.bin")
+        guard VXPrebuildLibrary.verify(hostLibrary) else {
+            return .disabled("the host pipeline library failed its seal check")
+        }
         let pause = pauseFile(in: cacheURL)
         let environment = [
+            "VICTORY_PIPELINE_AHEAD": "1",
             "VICTORY_PIPELINE_AHEAD_MAX": String(queueLimit),
             "VICTORY_PIPELINE_AHEAD_PAUSE_FILE": windowsPath(pause),
         ]
@@ -557,6 +576,13 @@ public enum VXABPolicy {
         if let latestCandidateMode = candidate.max(by: { $0.startedAt < $1.startedAt })?.mode {
             candidate = candidate.filter { $0.mode == latestCandidateMode }
         }
+        // Pipeline-ahead is a separate experiment. Unlike low-detail it does not change the mode
+        // string, so a toggle mid-series would otherwise pool ahead-on and ahead-off candidates
+        // and attribute both to one setting. Group by the actual status the launcher recorded,
+        // not by the request: a requested-but-disabled gate did no ahead work and must not be
+        // compared as if it had. Older runs without a status group together as unknown.
+        let latestAhead = candidate.max(by: { $0.startedAt < $1.startedAt })?.pipelineAheadStatus
+        candidate = candidate.filter { $0.pipelineAheadStatus == latestAhead }
         let required = minimumRuns
         guard baseline.count >= required, candidate.count >= required else {
             return VXABEvaluation(verdict: .needMoreRuns, baselineRuns: baseline.count,
@@ -566,6 +592,11 @@ public enum VXABPolicy {
         }
         var reasons: [String] = []
         let all = baseline + candidate
+        // The checkout side is the untouched control. It can never have run with the prepared
+        // pipeline-ahead gate enabled; a run that did is not a valid baseline.
+        if baseline.contains(where: { $0.pipelineAheadStatus == "enabled" }) {
+            reasons.append("a checkout run had pipeline-ahead enabled")
+        }
         if all.contains(where: { $0.frames < minimumFramesPerRun }) {
             reasons.append("a run has fewer than \(minimumFramesPerRun) measured report lines")
         }
@@ -1387,6 +1418,11 @@ public enum VXCache {
         report.warmBadCount = lineCount(records["pipelines/warm-bad.txt"], fileManager: fileManager)
         if report.prebuilt == false {
             report.prebuilt = fileManager.fileExists(atPath: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt").path)
+        }
+        // An empty or malformed list is not a prebuild. The gate checks this separately; the
+        // panel and cache-state line must not call an empty file "present" either.
+        if report.prebuilt {
+            report.prebuilt = !VXPrebuildIndex.keys(at: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt")).isEmpty
         }
         if let driver {
             let measured = measure(driver, limit: limit, fileManager: fileManager)

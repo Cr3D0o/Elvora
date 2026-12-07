@@ -248,6 +248,9 @@ struct HomeView: View {
 }
 
 struct TopBar: View {
+    /// The last top-bar button: the notification bell. Past it is the profile picture.
+    static let lastIndex = 2
+
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
     @Environment(\.look) private var look
@@ -271,6 +274,7 @@ struct TopBar: View {
             }
             iconButton("square.grid.3x3.fill", index: 0) { model.open(.library) }
             iconButton("gearshape.fill", index: 1) { model.open(.settings) }
+            iconButton("bell", index: Self.lastIndex, badge: model.togetherUser == nil ? 0 : model.social.notifications.shownUnread) { model.openNotifications() }
             // A controller running out of battery says so here (and in Settings → Controllers).
             if let pad = PadTroubleshooter.lowBatteryPad(Controllers.shared.pads) { PadStatusPill(pad: pad) }
             // Only while a phone connects or plays: with none, the pill would only take room.
@@ -1267,11 +1271,12 @@ extension AppModel {
             updateLater()
             moveFocus(.top(0))
         // Past the last button: the profile picture, whose list of profiles opens with the focus.
-        case (.top(1), .right): moveFocus(.switcher(0))
+        case (.top(let index), .right) where index == TopBar.lastIndex: moveFocus(.switcher(0))
         case (.switcher(let index), _): switcherCommand(index, command)
-        case (.top(let index), .right): moveFocus(.top(min(1, index + 1)))
+        case (.top(let index), .right): moveFocus(.top(min(TopBar.lastIndex, index + 1)))
         case (.top, .down), (.top, .back): moveFocus(.tiles)
-        case (.top(let index), .select): open(index == 0 ? .library : .settings)
+        case (.top(let index), .select):
+            if index == TopBar.lastIndex { openNotifications() } else { open(index == 0 ? .library : .settings) }
         case (.actions(let index), .left): moveFocus(.actions(max(0, index - 1)))
         case (.actions(let index), .right): moveFocus(.actions(min(actionCount - 1, index + 1)))
         case (.actions, .up), (.actions, .back): moveFocus(.tiles)

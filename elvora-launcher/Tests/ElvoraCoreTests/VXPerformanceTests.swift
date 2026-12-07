@@ -29,6 +29,11 @@ final class VXPerformanceTests: XCTestCase {
                                     state: VXTuningState(mode: "optimised", pipelineAheadEnabled: true))
         XCTAssertEqual(on.environment["VICTORY_PIPELINE_AHEAD"], "1")
         XCTAssertTrue(on.summary.contains("pipelines start when set"))
+
+        // The opt-in is not an 8 GB-only lever: a larger Mac may select the same experiment.
+        let larger = VXTuning.automatic(memoryGB: 16,
+                                        state: VXTuningState(mode: "optimised", pipelineAheadEnabled: true))
+        XCTAssertEqual(larger.environment["VICTORY_PIPELINE_AHEAD"], "1")
     }
 
     func testALargerMacKeepsItsMeasuredSetAndOnlyAddsWhatWasPersisted() {
@@ -60,6 +65,19 @@ final class VXPerformanceTests: XCTestCase {
 
     // MARK: Pipeline ahead
 
+    /// A minimal library with the runtime's VPL2 seal, so the gate's integrity check can pass.
+    private func sealedLibrary(_ payload: Data) -> Data {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in payload { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        var data = Data("VPL2".utf8)
+        data.append(contentsOf: [0, 0, 0, 0])
+        for shift in stride(from: 0, through: 56, by: 8) {
+            data.append(UInt8((hash >> UInt64(shift)) & 0xff))
+        }
+        data.append(payload)
+        return data
+    }
+
     private func aheadInputs() -> (VXManifest, VXWarmResult, VXCacheReport) {
         let key = String(repeating: "a", count: 32)
         let manifest = VXManifest(titleID: "TITLE", build: "1", identity: "identity",
@@ -73,10 +91,15 @@ final class VXPerformanceTests: XCTestCase {
         return (manifest, warm, report)
     }
 
-    func testPipelineAheadNeedsEveryPositivePreparedCacheSignal() {
+    func testPipelineAheadNeedsEveryPositivePreparedCacheSignal() throws {
         let (manifest, warm, report) = aheadInputs()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ahead-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
+        let pipelines = root.appendingPathComponent("pipelines", isDirectory: true)
+        try FileManager.default.createDirectory(at: pipelines, withIntermediateDirectories: true)
+        try "tag\n\(manifest.keys[0])\n".write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"),
+                                                atomically: true, encoding: .utf8)
+        try sealedLibrary(Data("library".utf8)).write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
         let enabled = VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
                                                    manifest: manifest, warm: warm,
                                                    cacheReport: report, mode: "optimised",
@@ -132,6 +155,27 @@ final class VXPerformanceTests: XCTestCase {
                                                     manifest: manifest, warm: warm,
                                                     cacheReport: report, mode: "optimised",
                                                     cacheURL: nil).enabled)
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent("ahead-empty-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: empty) }
+        let emptyPipelines = empty.appendingPathComponent("pipelines", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyPipelines, withIntermediateDirectories: true)
+        try Data().write(to: emptyPipelines.appendingPathComponent("prebuilt-pipelines.txt"))
+        try sealedLibrary(Data("library".utf8)).write(to: emptyPipelines.appendingPathComponent("host-pipelines.bin"))
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: empty).enabled)
+        let unsealed = FileManager.default.temporaryDirectory.appendingPathComponent("ahead-unsealed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: unsealed) }
+        let unsealedPipelines = unsealed.appendingPathComponent("pipelines", isDirectory: true)
+        try FileManager.default.createDirectory(at: unsealedPipelines, withIntermediateDirectories: true)
+        try "tag\n\(manifest.keys[0])\n".write(to: unsealedPipelines.appendingPathComponent("prebuilt-pipelines.txt"),
+                                                atomically: true, encoding: .utf8)
+        try Data([1]).write(to: unsealedPipelines.appendingPathComponent("host-pipelines.bin"))
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: unsealed).enabled)
     }
 
     func testPipelineAheadPauseFileIsAtomicAndStaysInTheCache() throws {
@@ -282,6 +326,31 @@ final class VXPerformanceTests: XCTestCase {
         let evidence = alternating([330, 332, 334, 336, 338], [290, 292, 294, 296, 298])
             + [run("checkout", p50: 300, build: "unknown", titleID: "gta", at: 200)]
         XCTAssertEqual(VXABPolicy.evaluate(runs: evidence).verdict, .candidateFaster)
+    }
+
+    func testPipelineAheadCandidatesAreGroupedByObservedStatusNotIntent() {
+        let baseline = runs("checkout", [330, 332, 334, 336, 338], at: 0)
+        var enabled = runs("optimised", [290, 292, 294], at: 100)
+        for index in enabled.indices { enabled[index].pipelineAheadStatus = "enabled" }
+        var disabled = runs("optimised", [289, 291, 293], at: 200)
+        for index in disabled.indices {
+            disabled[index].pipelineAheadStatus = "disabled"
+            disabled[index].pipelineAheadRequested = true
+        }
+        // The newest status is disabled, so the three requested-but-disabled runs are their own
+        // set; the older enabled runs must not be pooled into the comparison.
+        let evaluation = VXABPolicy.evaluate(runs: baseline + enabled + disabled)
+        XCTAssertEqual(evaluation.verdict, .needMoreRuns)
+        XCTAssertEqual(evaluation.candidateRuns, 3)
+    }
+
+    func testACheckoutRunWithPipelineAheadEnabledIsNotABaseline() {
+        var baseline = runs("checkout", [330, 332, 334, 336, 338], at: 0)
+        baseline[0].pipelineAheadStatus = "enabled"
+        let candidate = runs("optimised", [290, 292, 294, 296, 298], at: 100)
+        let evaluation = VXABPolicy.evaluate(runs: baseline + candidate)
+        XCTAssertEqual(evaluation.verdict, .invalid)
+        XCTAssertTrue(evaluation.reasons.contains { $0.contains("checkout run had pipeline-ahead enabled") })
     }
 
     func testOnlyTheLatestCandidateModeIsCompared() {
@@ -670,7 +739,8 @@ final class VXPerformanceTests: XCTestCase {
         try "a\nb\nc\n".write(to: pipelines.appendingPathComponent("early-pipelines.txt"), atomically: true, encoding: .utf8)
         try "one\ntwo\n".write(to: pipelines.appendingPathComponent("warm-done.txt"), atomically: true, encoding: .utf8)
         try "bad\n".write(to: pipelines.appendingPathComponent("warm-bad.txt"), atomically: true, encoding: .utf8)
-        try Data().write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"))
+        try "tag\n\(String(repeating: "a", count: 32))\n".write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"),
+                                                         atomically: true, encoding: .utf8)
         let shaders = cache.appendingPathComponent("shaders", isDirectory: true)
         try FileManager.default.createDirectory(at: shaders, withIntermediateDirectories: true)
         try Data(repeating: 3, count: 1_024).write(to: shaders.appendingPathComponent("shader.bin"))

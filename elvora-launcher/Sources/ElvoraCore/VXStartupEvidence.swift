@@ -46,7 +46,7 @@ public struct VXPipelineAheadEvidence: Equatable, Sendable {
 
     public var summary: String {
         "\(started) started · \(completed) completed · \(reused) reused · \(skipped) skipped · "
-            + "\(paused) paused · \(pending)/\(queueLimit) queued · "
+            + "\(paused) paused · \(pending)/\(queueLimit) admitted · "
             + "\(firstUseCold) cold first use, \(aheadReadyFirstUse) ahead-ready · "
             + String(format: "%.1f ms ahead wait", aheadWaitMS)
     }
