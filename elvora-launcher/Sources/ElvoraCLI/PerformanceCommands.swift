@@ -319,6 +319,9 @@ func performancePlay(context: Context) throws -> CLIOutcome {
                                           identity: cache.identity.digest,
                                           mode: mode)
     let warmStore = VXWarmStore()
+    let recordEvidence = context.options.has("record")
+    let evidenceBaseline = VXEvidenceCollector.baseline(plan: plan)
+    let startedAt = Date()
     let session = try VXPlay.start(plan)
     var memory = VXMemorySampler(budgetMB: 8_192)
     var nextMemorySample = Date()
@@ -348,18 +351,78 @@ func performancePlay(context: Context) throws -> CLIOutcome {
         memory.observe(snapshot)
     }
     let stop = VXPlay.stop(session, timeout: 20)
+    let elapsed = max(0, Date().timeIntervalSince(startedAt))
     let status = VXPlay.status(for: session)
     let log = session.plan.log
     let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
     let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
     let clean = signals.isClean && !stop.forced && stop.exited && status.titleExit == "0"
     let evidence = VXStartupEvidence.read(log: log)
+    // The report windows and pipeline counters are parsed once, then shared by the optional
+    // evidence archive and the output below. Warm/prebuild attach only when the baseline manifest
+    // is exactly this run's manifest.
+    let parsedFrames = VXFrameLog.parse(in: text)
+    let frameSummary = VXFrameLog.summarize(parsedFrames.samples,
+                                             warmupFrames: plan.warmupFrames,
+                                             unparsedFrameLines: parsedFrames.unparsed)
+    var pipeline = VXPipelineEvidence.read(logText: text) ?? VXPipelineEvidence()
+    let exactManifest = evidenceBaseline.manifest?.fingerprint
+    pipeline.attach(warm: evidenceBaseline.warm.flatMap { $0.manifestFingerprint == exactManifest ? $0 : nil },
+                    prebuild: evidenceBaseline.prebuild.flatMap { $0.manifestFingerprint == exactManifest ? $0 : nil })
     // A pause marker belongs to this run only. Clear it after every stop so a crash or a forced
     // stop cannot make the next prepared launch inherit background work that never resumes.
     VXPipelineAheadPolicy.clearPause(cacheURL: cache.cacheURL)
     _ = try VXManifestRecorder.attachStartup(plan: plan, log: log,
                                              runToken: plan.runToken, clean: clean)
     let report = VXCache.report(cache: cache.layout.cacheURL, driver: cache.layout.driverCacheURL)
+    var evidencePath: String?
+    if recordEvidence, let frameSummary {
+        let installedVersion = appVersion()
+        let versions = VXEvidenceCollector.versions(
+            plan: plan, statusBuild: status.build,
+            appVersion: installedVersion == "not_installed" ? nil : installedVersion,
+            appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+            gameBuild: resolved.game.version)
+        let system = VXSystemEvidence(
+            peakResidentMB: memory.sampleCount > 0 ? memory.peakResidentMB : nil,
+            peakFootprintMB: memory.sampleCount > 0 && memory.footprintSamples > 0 ? memory.peakFootprintMB : nil,
+            peakSystemSwapUsedMB: memory.sampleCount > 0 ? memory.peakSystemSwapUsedMB : nil,
+            pressureEvents: memory.sampleCount > 0 ? memory.pressureEvents : nil,
+            peakPressureLevel: memory.sampleCount > 0 ? memory.highestPressureLevel : nil,
+            memorySamples: memory.sampleCount > 0 ? memory.sampleCount : nil,
+            medianGPUTimeMS: frameSummary.medianGPUMS,
+            medianCopiesMBPerFrame: frameSummary.medianCopiesMBPerFrame,
+            medianTexturesMBPerFrame: frameSummary.medianTexturesMBPerFrame,
+            medianCopyBackMBPerFrame: frameSummary.medianCopiesBackMBPerFrame)
+        var limitations: [String] = []
+        if elapsed < VXABPolicy.minimumRunSeconds {
+            limitations.append(String(format: "Run was %.0f s, below the protocol's 600 s; it is history, not a five-run A/B sample.", elapsed))
+        }
+        if !clean {
+            limitations.append("Run was not clean (out-of-memory, stopped queue, crash, forced stop or a non-zero title exit); it is archived as evidence but excluded from the A/B history.")
+        }
+        if frameSummary.unparsedFrameLines > 0 {
+            limitations.append("\(frameSummary.unparsedFrameLines) frame line(s) could not be parsed; they are counted, not treated as absent.")
+        }
+        let mode = plan.performance.mode.rawValue
+            + (plan.performance.tuning.lowDetail ? "-lowdetail" : "")
+            + (plan.performance.ceilingProbe ? "-ceiling" : "")
+        let run = VXEvidenceCollector.makeRun(
+            plan: plan, mode: mode,
+            profile: plan.performance.mode == .optimised ? plan.profile : "checkout-default",
+            build: status.build ?? "unknown", titleID: resolved.game.titleID,
+            durationSeconds: elapsed, summary: frameSummary,
+            frameSamples: parsedFrames.samples, baseline: evidenceBaseline,
+            pipeline: pipeline.hasRuntimeCounters || pipeline.warmMade != nil || pipeline.prebuildNewlyBuilt != nil ? pipeline : nil,
+            startup: evidence, pipelineAhead: evidence?.pipelineAhead,
+            system: system, versions: versions, logPath: log.path,
+            limitations: limitations)
+        do {
+            evidencePath = try VXEvidenceArchive().record(run).path
+        } catch {
+            limitations.append("The evidence archive could not be written: \(error.localizedDescription)")
+        }
+    }
     let ahead = evidence?.pipelineAhead
     var pipelineAheadJSON: [String: Any] = [
         "requested": plan.pipelineAhead.enabled || plan.performance.tuning.pipelineAhead,
@@ -395,7 +458,9 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     var data: [String: Any] = ["game_id": resolved.game.id, "title_id": resolved.game.titleID,
                                "log": log.path, "clean": clean,
                                "scene": scene.rawValue,
+                               "duration_actual_seconds": elapsed,
                                "warmup_frames": plan.warmupFrames,
+                               "evidence": evidencePath ?? NSNull(),
                                "title_exit": status.titleExit ?? NSNull(),
                                "forced_stop": stop.forced,
                                "manifest_fingerprint": manifest?.fingerprint ?? NSNull(),
@@ -435,10 +500,10 @@ func performancePlay(context: Context) throws -> CLIOutcome {
 /// the old command's default behaviour intact while making the runtime's own runs inspectable.
 func performanceVXList(context: Context) -> CLIOutcome {
     let detailed = context.options.has("detailed")
-    let archived = VXEvidenceArchive().all(limit: 500)
+    let listing = VXEvidenceArchive().listing(limit: 500)
     var seen = Set<UUID>()
     var runs: [VXABRun] = []
-    for document in archived {
+    for document in listing.documents {
         guard seen.insert(document.run.id).inserted else { continue }
         runs.append(document.run)
     }
@@ -454,8 +519,11 @@ func performanceVXList(context: Context) -> CLIOutcome {
             let cache = object["cache_state"] as? String ?? "unknown"
             return "\(object["id"]!) · \(object["mode"]!) · \(scene) · \(cache) · p50 \(object["p50_ms"]!) ms"
         }.joined(separator: "\n")
-    return CLIOutcome(data: ["runs": objects, "count": objects.count, "detailed": detailed, "source": "vx"],
-                      human: human)
+    return CLIOutcome(data: ["runs": objects, "count": objects.count, "detailed": detailed,
+                              "source": "vx", "corrupt_count": listing.corruptFiles.count,
+                              "corrupt_files": listing.corruptFiles.map(\.lastPathComponent)],
+                      human: listing.corruptFiles.isEmpty ? human
+                          : human + "\n\(listing.corruptFiles.count) corrupt evidence file(s) were reported, not silently skipped.")
 }
 
 func performanceInspect(context: Context) throws -> CLIOutcome {
@@ -541,9 +609,11 @@ private func vxRunJSON(_ run: VXABRun, detailed: Bool) -> [String: Any] {
         "p95_ms": run.p95MS,
         "p99_ms": run.p99MS ?? NSNull(),
         "max_ms": run.maxMS,
-        "mean_fps": run.medianFPS,
+        "median_fps": run.medianFPS,
+        "mean_fps": run.context?.frameSummary?.meanFPS ?? NSNull(),
         "one_percent_low_fps": run.onePercentLowFPS ?? NSNull(),
         "scene": run.scene?.rawValue ?? "unknown",
+        "cache_applied": run.cacheApplied ?? NSNull(),
         "cache_state": run.cacheState?.rawValue ?? "unknown",
         "manifest_fingerprint": run.manifestFingerprint ?? NSNull(),
         "time_to_first_frame_seconds": run.timeToFirstFrameSeconds ?? NSNull(),
@@ -576,12 +646,39 @@ func performanceFrames(context: Context) throws -> CLIOutcome {
     try requireArguments(context, 1, "performance frames needs a finished VORTEX log")
     let path = (context.arguments[0] as NSString).expandingTildeInPath
     let warmup = context.options.int("warmup") ?? VXFrameLog.defaultWarmupFrames
+    let scene: VXScene?
+    if let raw = context.options.value("scene") {
+        guard let parsed = VXScene.named(raw) else {
+            throw CLIError.invalidArguments("--scene must be gameplay, menu, loading, benchmark, other or unknown")
+        }
+        scene = parsed
+    } else {
+        scene = nil
+    }
     let summary: VXFrameSummary
+    let text: String
     do {
         summary = try VXFrameLog.read(path: path, warmupFrames: warmup)
+        text = try String(contentsOfFile: path, encoding: .utf8)
     } catch let error as VXFrameLogError {
         throw error.isNotFound ? CLIError.notFound(error.message) : CLIError.compatibility(error.message)
+    } catch {
+        throw CLIError.compatibility("The VORTEX log could not be read: \(error.localizedDescription)")
     }
-    let data = summary.fields.merging(["log": path, "recorded": false]) { _, new in new }
-    return CLIOutcome(data: data, human: (path as NSString).lastPathComponent + ": " + summary.report)
+    let runtimeBuild = VXFrameLog.runtimeBuild(in: text)
+    let sceneValue = scene?.rawValue ?? "unknown"
+    let limitations = [
+        "Frame-only report: no per-identity cache snapshot or pipeline manifest was attached.",
+        scene == nil ? "Scene was not recorded; this report is not gameplay evidence."
+            : "Scene was supplied explicitly as \(sceneValue).",
+    ]
+    let data = summary.fields.merging([
+        "log": path, "recorded": false, "evidence_scope": "frame-only",
+        "scene": sceneValue, "runtime_log_build": runtimeBuild ?? NSNull(),
+        "cache_identity": NSNull(), "manifest_fingerprint": NSNull(),
+        "limitations": limitations,
+    ]) { _, new in new }
+    return CLIOutcome(data: data, human: (path as NSString).lastPathComponent
+        + ": " + summary.report + " · scene \(sceneValue)"
+        + (runtimeBuild.map { " · build \($0)" } ?? " · build not printed"))
 }

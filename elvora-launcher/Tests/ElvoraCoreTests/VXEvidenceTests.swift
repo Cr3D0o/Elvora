@@ -21,8 +21,16 @@ final class VXEvidenceTests: XCTestCase {
                          cache: VXCacheCondition? = .warm,
                          summary: VXFrameSummary? = nil,
                          samples: [VXFrameSample]? = nil) -> VXRunContext {
-        VXRunContext(scene: scene,
+        let effectiveSummary = summary ?? VXFrameLog.summarize(
+            (0..<6).map { _ in VXFrameSample(frameTimeMS: 100, preparingMS: 1, gpuMS: 50,
+                                             drawsPerFrame: 4_800) },
+            warmupFrames: VXFrameLog.defaultWarmupFrames)
+        return VXRunContext(scene: scene, cacheApplied: true,
                      cache: cache.map { VXCacheEvidence(state: $0, bytes: 1_024, files: 2) },
+                     manifest: VXManifestEvidence(fingerprint: "manifest-test", build: "1.0",
+                                                  identity: "cache-test", mode: "test", keys: 1,
+                                                  truncated: false,
+                                                  recordedAt: Date(timeIntervalSince1970: 100)),
                      pipeline: VXPipelineEvidence(),
                      startup: VXStartupEvidence(timeToFirstFrameSeconds: 8.5,
                                                 firstFrameTimesMS: [8_500, 8_700],
@@ -30,9 +38,10 @@ final class VXEvidenceTests: XCTestCase {
                      versions: VXRunVersions(elvoraVersion: "0.9.0-rc.14",
                                              osVersion: "macOS test",
                                              runtimeLogBuild: "Series 1.0",
-                                             gameBuild: "1.0"),
+                                             gameBuild: "1.0",
+                                             cacheIdentity: "cache-test"),
                      logPath: "/tmp/run.log",
-                     frameSummary: summary,
+                     frameSummary: effectiveSummary,
                      frameSamples: samples)
     }
 
@@ -42,7 +51,8 @@ final class VXEvidenceTests: XCTestCase {
         VXABRun(mode: mode, profile: mode == "checkout" ? "checkout-default" : "16gb",
                 build: "1.0", titleID: "gta",
                 startedAt: Date(timeIntervalSince1970: 1_800_000_000 + seconds),
-                durationSeconds: duration, frames: 120, p50MS: p50, p95MS: p50 * 1.1,
+                durationSeconds: duration, frames: 120, rawFrameWindows: 120,
+                p50MS: p50, p95MS: p50 * 1.1,
                 maxMS: p50 * 1.3, medianGPUMS: p50 * 0.6, draws: 4_800,
                 context: context(scene: scene, cache: cache))
     }
@@ -60,7 +70,9 @@ final class VXEvidenceTests: XCTestCase {
         XCTAssertEqual(summary.droppedFrameReports, 8)
         XCTAssertEqual(summary.droppedPerFrameMedian, 6)
         XCTAssertEqual(summary.droppedPerFrameMax, 10)
-        XCTAssertGreaterThan(summary.estimatedDroppedFrames ?? 0, 0)
+        XCTAssertTrue(summary.fields["dropped_frames"] is NSNull)
+        XCTAssertEqual(summary.fields["dropped_frames_basis"] as? String,
+                       "the runtime reports dropped draws, not presented frames")
         XCTAssertEqual(summary.medianCopiesMBPerFrame, 1.5)
         XCTAssertEqual(summary.medianTexturesMBPerFrame, 0.5)
         XCTAssertEqual(summary.medianCopiesBackMBPerFrame, 0.1)
@@ -74,9 +86,8 @@ final class VXEvidenceTests: XCTestCase {
         let summary = frameSummary((1...5).map { frame(Double($0 * 10)) })
         XCTAssertNil(summary.droppedPerFrameMedian)
         XCTAssertEqual(summary.droppedFrameReports, 0)
-        XCTAssertNil(summary.estimatedDroppedFrames)
-        XCTAssertTrue(summary.fields["dropped_per_frame_median"] is NSNull)
-        XCTAssertTrue(summary.report.contains("dropped not reported"))
+        XCTAssertTrue(summary.fields["dropped_draws_per_frame_median"] is NSNull)
+        XCTAssertTrue(summary.report.contains("dropped draws not reported"))
     }
 
     func testAParsedLineKeepsOnlyTheOptionalCountersItActuallyPrinted() throws {
@@ -90,6 +101,23 @@ final class VXEvidenceTests: XCTestCase {
         XCTAssertNil(oldParsed.droppedPerFrame)
         XCTAssertNil(oldParsed.texturesMBPerFrame)
         XCTAssertNil(oldParsed.copiesBackMBPerFrame)
+    }
+
+    func testMalformedFrameLinesAreCountedInsteadOfDisappearing() {
+        let text = """
+        30.0 fps, 33.4 ms/frame (0.8 preparing: copies 0.3 ms 1.6 MB; 7.7 on the GPU), 11 draws/frame
+        30.0 fps, not-a-frame-time ms/frame, 11 draws/frame
+        unrelated log line
+        """
+        let parsed = VXFrameLog.parse(in: text)
+        XCTAssertEqual(parsed.samples.count, 1)
+        XCTAssertEqual(parsed.unparsed, 1)
+        let summary = frameSummary(parsed.samples)
+        XCTAssertEqual(summary.unparsedFrameLines, 0)
+        let withMalformed = VXFrameLog.summarize(parsed.samples, warmupFrames: 0,
+                                                 unparsedFrameLines: parsed.unparsed)
+        XCTAssertEqual(withMalformed?.unparsedFrameLines, 1)
+        XCTAssertTrue(withMalformed?.report.contains("could not be parsed") == true)
     }
 
     func testPipelineEvidenceReadsEachRuntimeCounterAndAttachesExactJobs() throws {
@@ -176,6 +204,31 @@ final class VXEvidenceTests: XCTestCase {
         let missing = VXABPolicy.evaluate(runs: missingContext)
         XCTAssertEqual(missing.verdict, .invalid)
         XCTAssertTrue(missing.reasons.contains { $0.contains("cache state was not recorded") })
+
+        var inactiveCache: [VXABRun] = []
+        for index in 0..<5 {
+            inactiveCache.append(run(mode: "checkout", p50: 100, at: Double(index * 2)))
+            var candidate = run(mode: "optimised", p50: 90, at: Double(index * 2 + 1))
+            candidate.context?.cacheApplied = false
+            inactiveCache.append(candidate)
+        }
+        let inactive = VXABPolicy.evaluate(runs: inactiveCache)
+        XCTAssertEqual(inactive.verdict, .invalid)
+        XCTAssertTrue(inactive.reasons.contains { $0.contains("per-identity cache was not active") })
+
+        var differentWarmup: [VXABRun] = []
+        for index in 0..<5 {
+            differentWarmup.append(run(mode: "checkout", p50: 100, at: Double(index * 2)))
+            var candidate = run(mode: "optimised", p50: 90, at: Double(index * 2 + 1))
+            candidate.context?.frameSummary = VXFrameLog.summarize(
+                (0..<6).map { _ in VXFrameSample(frameTimeMS: 90, preparingMS: 1,
+                                                 gpuMS: 50, drawsPerFrame: 4_800) },
+                warmupFrames: 0)
+            differentWarmup.append(candidate)
+        }
+        let warmup = VXABPolicy.evaluate(runs: differentWarmup)
+        XCTAssertEqual(warmup.verdict, .invalid)
+        XCTAssertTrue(warmup.reasons.contains { $0.contains("warm-up exclusions differ") })
     }
 
     func testRunComparisonShowsChangesButNeverClaimsSignificance() {
@@ -194,6 +247,37 @@ final class VXEvidenceTests: XCTestCase {
         let cold = run(mode: "optimised", p50: 80, cache: .cold, at: 1)
         XCTAssertEqual(VXRunComparisonPolicy.compare(before: before, after: cold).verdict,
                        .inconclusive)
+        XCTAssertTrue(comparison.warnings.contains { $0.contains("configurations differ") })
+
+        var noDraws = after
+        noDraws.draws = 0
+        let unrecorded = VXRunComparisonPolicy.compare(before: before, after: noDraws)
+        XCTAssertEqual(unrecorded.verdict, .inconclusive)
+        XCTAssertTrue(unrecorded.reasons.contains { $0.contains("draw workload was not recorded") })
+    }
+
+    func testPairComparisonRejectsMismatchedDurationsAndUnderSampledRuns() {
+        let before = run(mode: "checkout", p50: 100, at: 0)
+        var after = run(mode: "optimised", p50: 90, at: 1)
+        after.durationSeconds = 60
+        after.frames = 4
+        after.rawFrameWindows = 9
+        let comparison = VXRunComparisonPolicy.compare(before: before, after: after)
+        XCTAssertEqual(comparison.verdict, .inconclusive)
+        XCTAssertTrue(comparison.underSampled)
+        XCTAssertTrue(comparison.reasons.contains { $0.contains("run durations differ") })
+        XCTAssertTrue(comparison.reasons.contains { $0.contains("under-sampled") })
+        XCTAssertEqual(comparison.beforeRawFrameWindows, 120)
+        XCTAssertEqual(comparison.afterMeasuredFrameWindows, 4)
+        XCTAssertTrue(comparison.summary.contains("before 120/120 windows"))
+    }
+
+    func testExportWithoutRawWindowsDeclaresThatItCannotBeRecomputed() {
+        var compact = run(mode: "checkout", p50: 100, at: 0)
+        compact.context?.frameSamples = nil
+        let document = VXEvidenceDocument(run: compact)
+        XCTAssertTrue(document.rawFrameSamples.isEmpty)
+        XCTAssertTrue(document.limitations.contains { $0.contains("Raw frame report windows are unavailable") })
     }
 
     func testEvidenceArchiveRetainsRawSamplesAndSkipsCorruptDocuments() throws {
@@ -221,6 +305,7 @@ final class VXEvidenceTests: XCTestCase {
 
         try Data("not json".utf8).write(to: folder.appendingPathComponent("vx-run-broken.json"))
         XCTAssertEqual(archive.all().count, 1)
+        XCTAssertEqual(archive.listing().corruptFiles.map(\.lastPathComponent), ["vx-run-broken.json"])
         XCTAssertEqual(archive.find(original.id.uuidString.prefix(8).lowercased())?.run.id,
                        original.id)
     }

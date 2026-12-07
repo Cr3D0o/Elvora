@@ -4332,14 +4332,14 @@ final class AppModel: ObservableObject {
         Task.detached(priority: .utility) { [weak self] in
             let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
             // One parse of the runtime's frame report, reused by the summary and the governor.
-            let samples = VXFrameLog.samples(in: text)
-            let summary = VXFrameLog.summarize(samples, warmupFrames: plan.warmupFrames)
+            let parsedFrames = VXFrameLog.parse(in: text)
+            let samples = parsedFrames.samples
+            let summary = VXFrameLog.summarize(samples, warmupFrames: plan.warmupFrames,
+                                                unparsedFrameLines: parsedFrames.unparsed)
             // Rank 5 evidence is parsed from the runtime's own summary line, never inferred from
             // the switch being on: a missing line means the runtime did no ahead work.
             let pipelineAhead = VXPipelineAheadEvidence.read(logText: text)
             let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
-            let aheadRequested = plan.pipelineAhead.enabled
-                || plan.performance.tuning.pipelineAhead
             // Pipeline counters are the runtime's own lines. Warm and prebuild job evidence is
             // attached only when its manifest fingerprint is exactly the manifest this run used.
             var pipeline = VXPipelineEvidence.read(logText: text) ?? VXPipelineEvidence()
@@ -4353,16 +4353,16 @@ final class AppModel: ObservableObject {
             pipeline.attach(warm: warm, prebuild: prebuild)
             let startup = VXStartupEvidence.read(log: log, logCreatedAt: created)
             let system = VXSystemEvidence(
-                peakResidentMB: capturePeakResidentMB,
-                peakFootprintMB: capturePeakFootprintMB,
-                peakSystemSwapUsedMB: capturePeakSwapMB,
-                pressureEvents: capturePressureEvents,
-                peakPressureLevel: capturePeakPressureLevel,
-                memorySamples: captureMemorySamples,
+                peakResidentMB: captureMemorySamples > 0 ? capturePeakResidentMB : nil,
+                peakFootprintMB: captureMemorySamples > 0 ? capturePeakFootprintMB : nil,
+                peakSystemSwapUsedMB: captureMemorySamples > 0 ? capturePeakSwapMB : nil,
+                pressureEvents: captureMemorySamples > 0 ? capturePressureEvents : nil,
+                peakPressureLevel: captureMemorySamples > 0 ? capturePeakPressureLevel : nil,
+                memorySamples: captureMemorySamples > 0 ? captureMemorySamples : nil,
                 meanHostCPUPercent: captureCPUSamples > 0
                     ? captureCPUPercentSum / Double(captureCPUSamples) : nil,
-                peakHostCPUPercent: capturePeakCPUPercent,
-                cpuSamples: captureCPUSamples,
+                peakHostCPUPercent: captureCPUSamples > 0 ? capturePeakCPUPercent : nil,
+                cpuSamples: captureCPUSamples > 0 ? captureCPUSamples : nil,
                 medianGPUTimeMS: summary?.medianGPUMS,
                 medianCopiesMBPerFrame: summary?.medianCopiesMBPerFrame,
                 medianTexturesMBPerFrame: summary?.medianTexturesMBPerFrame,
@@ -4382,33 +4382,14 @@ final class AppModel: ObservableObject {
                 appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
                 appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
                 machine: AppModel.machineModel)
-            let context = VXRunContext(
-                scene: plan.scene, cache: baseline?.cache, manifest: baseline?.manifest,
-                pipeline: pipeline.hasRuntimeCounters || warm != nil || prebuild != nil ? pipeline : nil,
-                startup: startup, system: system, versions: versions,
-                logPath: log.path,
-                optimisations: plan.performance.tuning.environment.merging([
-                    "VX_PERFORMANCE_MODE": plan.performance.mode.rawValue,
-                    "VX_GPU_BUDGET_MB": String(plan.performance.gpuBudgetMB),
-                ]) { current, _ in current },
-                tuningSummary: plan.performance.tuning.summary.isEmpty ? nil : plan.performance.tuning.summary,
-                frameSummary: summary, frameSamples: samples,
-                limitations: limitations)
             var run = summary.map {
-                VXABRun(mode: mode, profile: profile, build: build, titleID: id,
-                        durationSeconds: duration, summary: $0,
-                        lever: plan.performance.tuning.lever?.rawValue,
-                        leverSwitches: plan.performance.tuning.environment
-                            .map { "\($0.key)=\($0.value)" }.sorted(),
-                        cacheIdentity: plan.cache?.identity.digest,
-                        peakResidentMB: capturePeakResidentMB,
-                        peakFootprintMB: capturePeakFootprintMB,
-                        peakSwapUsedMB: capturePeakSwapMB,
-                        pressureEvents: capturePressureEvents,
-                        pipelineAheadRequested: aheadRequested,
-                        pipelineAheadStatus: plan.pipelineAhead.status.rawValue,
-                        pipelineAhead: pipelineAhead,
-                        context: context)
+                VXEvidenceCollector.makeRun(
+                    plan: plan, mode: mode, profile: profile, build: build, titleID: id,
+                    durationSeconds: duration, summary: $0, frameSamples: samples,
+                    baseline: baseline ?? VXEvidenceBaseline(),
+                    pipeline: pipeline.hasRuntimeCounters || warm != nil || prebuild != nil ? pipeline : nil,
+                    startup: startup, pipelineAhead: pipelineAhead, system: system,
+                    versions: versions, logPath: log.path, limitations: limitations)
             }
             // The full document, including raw report windows, is archived before the compact
             // 100-run tuning history is updated. A successful archive lets the tuning file drop
@@ -4503,9 +4484,9 @@ final class AppModel: ObservableObject {
                                       evidenceArchived: Bool = false) -> String {
         var parts: [String] = []
         if let summary {
-            let dropped = summary.droppedPerFrameMedian.map { String(format: "%.2f/frame", $0) }
+            let dropped = summary.droppedPerFrameMedian.map { String(format: "%.2f draws/frame", $0) }
                 ?? "not reported"
-            parts.append(String(format: "This run: %d report windows after %d warm-up, p50 %.1f ms (%.1f fps), p95 %.1f ms, p99 %.1f ms, max %.1f ms, 1%% low %.1f fps, report CV %.1f%%, %d draws, dropped %@.",
+            parts.append(String(format: "This run: %d report windows after %d warm-up, p50 %.1f ms (%.1f fps), p95 %.1f ms, p99 %.1f ms, max %.1f ms, 1%% low %.1f fps, report CV %.1f%%, %d draws, dropped draws %@.",
                                 summary.frames, summary.skippedWarmupFrames,
                                 summary.medianFrameTimeMS, summary.medianFPS,
                                 summary.p95FrameTimeMS, summary.p99FrameTimeMS,

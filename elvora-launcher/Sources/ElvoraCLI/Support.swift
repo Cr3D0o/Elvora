@@ -176,7 +176,7 @@ struct ParsedArguments {
     }
 
     private func boolFlag(_ name: String) -> Bool {
-        ["json", "quiet", "verbose", "no-color", "summary", "detailed", "yes", "dry-run", "follow", "app", "start-app", "background", "installed", "help", "version", "hidden", "allow-all", "run", "download", "again", "vx"].contains(name)
+        ["json", "quiet", "verbose", "no-color", "summary", "detailed", "yes", "dry-run", "follow", "app", "start-app", "background", "installed", "help", "version", "hidden", "allow-all", "run", "download", "again", "vx", "record"].contains(name)
     }
 }
 
@@ -309,7 +309,8 @@ struct CLICommandSpec: Sendable {
               readOnly: false, modifies: true),
         .init(name: "performance frames", summary: "Summarize the host frame lines a finished VORTEX log carries, without recording a run.", usage: "performance frames <log>",
               arguments: [.init(name: "log", type: "path", required: true, description: "finished VIctory runtime log")],
-              options: [.init(name: "warmup", takesValue: true, description: "frames to drop before summarising (default \(VXFrameLog.defaultWarmupFrames))")],
+              options: [.init(name: "warmup", takesValue: true, description: "frames to drop before summarising (default \(VXFrameLog.defaultWarmupFrames))"),
+                        .init(name: "scene", takesValue: true, description: "gameplay, menu, loading, benchmark, other or unknown; unrecorded stays unknown")],
               readOnly: true),
         .init(name: "performance import", summary: "Copy a PerformanceRun JSON file into the local performance store.", usage: "performance import <file> --yes",
               arguments: [.init(name: "file", type: "path", required: true, description: "PerformanceRun JSON document")],
@@ -336,12 +337,13 @@ struct CLICommandSpec: Sendable {
                         .init(name: "memory-limit", takesValue: true, description: "prebuild process-tree budget in MB (512-8,192; capped at half physical RAM)"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
-        .init(name: "performance play", summary: "Launch a VORTEX title without recording, then read its first-frame and warm evidence.",
+        .init(name: "performance play", summary: "Launch a VORTEX title, read its first-frame and warm evidence, and optionally archive the full run evidence.",
               usage: "performance play <game-id> [--seconds <n>] [--lever <name>] [--scene <scene>] --yes",
               arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title")],
               options: [.init(name: "seconds", takesValue: true, description: "seconds to keep the title alive (default 30)"),
                         .init(name: "lever", takesValue: true, description: "one selectable memory lever: written-cache, idle-release, pipeline-ahead"),
                         .init(name: "scene", takesValue: true, description: "gameplay, menu, loading, benchmark, other or unknown"),
+                        .init(name: "record", takesValue: false, description: "archive the full VX evidence document for this run"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
 

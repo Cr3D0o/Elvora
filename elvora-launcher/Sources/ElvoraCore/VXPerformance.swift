@@ -368,8 +368,11 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     /// The wall-clock length of the run (log creation to exit), when it was recorded. A run that
     /// cannot show the protocol's ten minutes is not evidence.
     public var durationSeconds: Double?
-    /// The number of runtime frame-report lines the run carried, not a per-frame count.
+    /// The number of runtime frame-report lines after warm-up, not a per-frame count.
     public var frames: Int
+    /// Every parsed report line the run carried, including warm-up and unmeasurable lines. Optional
+    /// so old evidence decodes; `VXABPolicy.rawReportWindows` falls back to `frames` when absent.
+    public var rawFrameWindows: Int?
     public var p50MS: Double
     public var p95MS: Double
     public var maxMS: Double
@@ -410,7 +413,8 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
 
     public init(id: UUID = UUID(), mode: String, profile: String, build: String,
                 titleID: String? = nil, startedAt: Date = Date(), durationSeconds: Double? = nil,
-                frames: Int, p50MS: Double, p95MS: Double,
+                frames: Int, rawFrameWindows: Int? = nil,
+                p50MS: Double, p95MS: Double,
                 maxMS: Double, medianGPUMS: Double, draws: Int,
                 lever: String? = nil, leverSwitches: [String]? = nil, cacheIdentity: String? = nil,
                 peakResidentMB: Double? = nil, peakFootprintMB: Double? = nil,
@@ -431,6 +435,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
         self.startedAt = startedAt
         self.durationSeconds = durationSeconds
         self.frames = frames
+        self.rawFrameWindows = rawFrameWindows
         self.p50MS = p50MS
         self.p95MS = p95MS
         self.maxMS = maxMS
@@ -472,7 +477,9 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                 context: VXRunContext? = nil) {
         self.init(mode: mode, profile: profile, build: build, titleID: titleID,
                   startedAt: startedAt, durationSeconds: durationSeconds,
-                  frames: summary.frames, p50MS: summary.medianFrameTimeMS,
+                  frames: summary.frames,
+                  rawFrameWindows: summary.frames + summary.skippedWarmupFrames + summary.unmeasurableFrames,
+                  p50MS: summary.medianFrameTimeMS,
                   p95MS: summary.p95FrameTimeMS, maxMS: summary.maxFrameTimeMS,
                   medianGPUMS: summary.medianGPUMS, draws: summary.medianDrawsPerFrame,
                   lever: lever, leverSwitches: leverSwitches, cacheIdentity: cacheIdentity,
@@ -502,6 +509,18 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var isBaseline: Bool { mode == "checkout" }
     public var isLowDetail: Bool { mode.contains("lowdetail") }
 
+    /// The configuration a run actually applied. Full-profile A/B and single-lever A/B must not
+    /// pool different profiles or switch sets; the descriptive pair comparison prints this so a
+    /// single-lever experiment cannot be mistaken for a profile result.
+    public var configurationSummary: String {
+        var parts = [profile]
+        if let lever, !lever.isEmpty { parts.append("lever \(lever)") }
+        if let leverSwitches, !leverSwitches.isEmpty {
+            parts.append("switches " + leverSwitches.sorted().joined(separator: ", "))
+        }
+        return parts.joined(separator: " · ")
+    }
+
     /// Which evidence model this run belongs to. The A/B verdicts remain separate; this is only a
     /// display label.
     public var evidenceKind: VXEvidenceKind {
@@ -510,6 +529,8 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
         return .profileAB
     }
     public var scene: VXScene? { context?.scene }
+    public var cacheApplied: Bool? { context?.cacheApplied }
+    public var effectiveCacheIdentity: String? { cacheIdentity ?? context?.versions?.cacheIdentity }
     public var cacheState: VXCacheCondition? { context?.cache?.state }
     public var manifestFingerprint: String? { context?.manifest?.fingerprint }
     public var p99MS: Double? { context?.frameSummary?.p99FrameTimeMS }
@@ -600,9 +621,14 @@ public enum VXABPolicy {
     /// Five 10-minute runs a side is the protocol: a fanless Mac can drift 20 % between two
     /// runs of the same switches, so three is enough to look and not enough to decide.
     public static let minimumRuns = 5
-    /// The runtime prints one frame report line every five seconds, so 120 lines are the ten
-    /// minutes of measured title time the protocol asks for.
+    /// The runtime prints one frame report line every five seconds, so 120 raw report windows are
+    /// the ten minutes of title time the protocol asks for. The default five-window warm-up is
+    /// excluded from the summary, so this must be checked against raw windows, not measured ones.
     public static let minimumFramesPerRun = 120
+    /// Raw report windows for a run, falling back to the measured count for old evidence.
+    public static func rawReportWindows(_ run: VXABRun) -> Int {
+        run.rawFrameWindows ?? run.context?.frameSamples?.count ?? run.frames
+    }
     /// Ten minutes of wall clock: the protocol's run length. A run recorded before the duration
     /// field existed cannot prove it, so it does not count as evidence.
     public static let minimumRunSeconds: Double = 600
@@ -637,6 +663,15 @@ public enum VXABPolicy {
         // compared as if it had. Older runs without a status group together as unknown.
         let latestAhead = candidate.max(by: { $0.startedAt < $1.startedAt })?.pipelineAheadStatus
         candidate = candidate.filter { $0.pipelineAheadStatus == latestAhead }
+        // A full-profile A/B must not pool a single-lever experiment or two different profiles.
+        // The candidate's latest profile/switch set selects the series; every baseline and
+        // candidate must then match it exactly.
+        if let latestProfile = candidate.max(by: { $0.startedAt < $1.startedAt })?.profile {
+            candidate = candidate.filter { $0.profile == latestProfile }
+        }
+        if let latestConfiguration = candidate.max(by: { $0.startedAt < $1.startedAt })?.configurationSummary {
+            candidate = candidate.filter { $0.configurationSummary == latestConfiguration }
+        }
         let required = minimumRuns
         guard baseline.count >= required, candidate.count >= required else {
             return VXABEvaluation(verdict: .needMoreRuns, baselineRuns: baseline.count,
@@ -652,13 +687,51 @@ public enum VXABPolicy {
         if baseline.contains(where: { $0.pipelineAheadStatus == "enabled" }) {
             reasons.append("a checkout run had pipeline-ahead enabled")
         }
+        if baseline.contains(where: { $0.lever != nil || !($0.leverSwitches ?? []).isEmpty }) {
+            reasons.append("a checkout run enabled a candidate lever or switch")
+        }
+        if baseline.contains(where: { $0.profile != "checkout-default" }) {
+            reasons.append("a checkout run used a non-default profile")
+        }
+        if candidate.contains(where: { $0.lever != nil }) {
+            reasons.append("a candidate is a single-lever run; the profile A/B keeps that experiment separate")
+        }
+        let candidateConfigurations = Set(candidate.map(\.configurationSummary))
+        if candidateConfigurations.count > 1 {
+            reasons.append("candidate configurations differ; the profile A/B cannot attribute a result to one profile")
+        }
         // A cold run compiles and creates pipelines that a warm run reuses. Comparing one to the
         // other measures the cache state, not the profile, so the two are never pooled.
         let cacheStates = Set(all.compactMap(\.cacheState))
+        if all.contains(where: { $0.cacheApplied != true }) {
+            reasons.append("the per-identity cache was not active for every run")
+        }
         if all.contains(where: { $0.cacheState == nil }) {
             reasons.append("cache state was not recorded for every run")
         } else if cacheStates.count > 1 {
             reasons.append("cache states differ (\(cacheStates.map(\.rawValue).sorted().joined(separator: ", "))); compare like for like")
+        }
+        let cacheIdentities = Set(all.compactMap(\.effectiveCacheIdentity))
+        if all.contains(where: { $0.effectiveCacheIdentity == nil }) {
+            reasons.append("cache identity was not recorded for every run")
+        } else if cacheIdentities.count > 1 {
+            reasons.append("cache identities differ; the two sides used different runtime/cache identities")
+        }
+        let manifests = all.compactMap { $0.context?.manifest?.fingerprint }
+        if manifests.count != all.count {
+            reasons.append("a pipeline-manifest fingerprint was not recorded for every run")
+        } else {
+            let baselineManifests = Set(baseline.compactMap { $0.context?.manifest?.fingerprint })
+            let candidateManifests = Set(candidate.compactMap { $0.context?.manifest?.fingerprint })
+            if baselineManifests.count > 1 || candidateManifests.count > 1 {
+                reasons.append("pipeline-manifest fingerprints changed within a side")
+            }
+        }
+        let warmups = Set(all.compactMap { $0.context?.frameSummary?.skippedWarmupFrames })
+        if all.contains(where: { $0.context?.frameSummary == nil }) {
+            reasons.append("warm-up exclusion was not recorded for every run")
+        } else if warmups.count > 1 {
+            reasons.append("warm-up exclusions differ; the percentages cannot be compared")
         }
         // Draw counts remain a workload proxy, but a recorded scene is the direct evidence. An
         // unrecorded scene is not silently treated as gameplay.
@@ -668,8 +741,8 @@ public enum VXABPolicy {
         } else if scenes.count > 1 {
             reasons.append("scenes differ (\(scenes.map(\.rawValue).sorted().joined(separator: ", "))); the runs are not comparable")
         }
-        if all.contains(where: { $0.frames < minimumFramesPerRun }) {
-            reasons.append("a run has fewer than \(minimumFramesPerRun) measured report lines")
+        if all.contains(where: { rawReportWindows($0) < minimumFramesPerRun }) {
+            reasons.append("a run has fewer than \(minimumFramesPerRun) raw report windows (warm-up included)")
         }
         if all.contains(where: { ($0.durationSeconds ?? 0) < minimumRunSeconds }) {
             reasons.append("a run is shorter than \(Int(minimumRunSeconds / 60)) minutes of wall clock")
@@ -698,7 +771,9 @@ public enum VXABPolicy {
         let baselineDraws = median(baseline.map { Double($0.draws) })
         let candidateDraws = median(candidate.map { Double($0.draws) })
         let tolerance = all.contains(where: \.isLowDetail) ? lowDetailDrawsTolerance : drawsTolerance
-        if baselineDraws > 0 {
+        if baselineDraws <= 0 || candidateDraws <= 0 {
+            reasons.append("draw workload was not recorded for both sides; the scenes cannot be proven equivalent")
+        } else {
             let difference = abs(candidateDraws - baselineDraws) / baselineDraws
             if difference > tolerance {
                 reasons.append(String(format: "draw counts differ by %.0f%%; the scenes are not comparable",
@@ -953,10 +1028,35 @@ public enum VXSingleLeverAB {
         var reasons: [String] = []
         let all = baseline + candidate
         let cacheStates = Set(all.compactMap(\.cacheState))
+        if all.contains(where: { $0.cacheApplied != true }) {
+            reasons.append("the per-identity cache was not active for every run")
+        }
         if all.contains(where: { $0.cacheState == nil }) {
             reasons.append("cache state was not recorded for every run")
         } else if cacheStates.count > 1 {
             reasons.append("cache states differ; a cold run cannot be compared with a warm one")
+        }
+        let cacheIdentities = Set(all.compactMap(\.effectiveCacheIdentity))
+        if all.contains(where: { $0.effectiveCacheIdentity == nil }) {
+            reasons.append("cache identity was not recorded for every run")
+        } else if cacheIdentities.count > 1 {
+            reasons.append("cache identities differ")
+        }
+        let manifests = all.compactMap { $0.context?.manifest?.fingerprint }
+        if manifests.count != all.count {
+            reasons.append("a pipeline-manifest fingerprint was not recorded for every run")
+        } else {
+            let baselineManifests = Set(baseline.compactMap { $0.context?.manifest?.fingerprint })
+            let candidateManifests = Set(candidate.compactMap { $0.context?.manifest?.fingerprint })
+            if baselineManifests.count > 1 || candidateManifests.count > 1 {
+                reasons.append("pipeline-manifest fingerprints changed within a side")
+            }
+        }
+        let warmups = Set(all.compactMap { $0.context?.frameSummary?.skippedWarmupFrames })
+        if all.contains(where: { $0.context?.frameSummary == nil }) {
+            reasons.append("warm-up exclusion was not recorded for every run")
+        } else if warmups.count > 1 {
+            reasons.append("warm-up exclusions differ")
         }
         let scenes = Set(all.compactMap(\.scene).filter(\.isKnown))
         if all.contains(where: { $0.scene == nil || $0.scene?.isKnown != true }) {
@@ -971,6 +1071,12 @@ public enum VXSingleLeverAB {
         if baseline.contains(where: { !($0.leverSwitches ?? []).isEmpty }) {
             reasons.append("baseline runs set a candidate switch")
         }
+        if baseline.contains(where: { $0.profile != "checkout-default" }) {
+            reasons.append("baseline runs used a non-default profile")
+        }
+        if Set(candidate.map(\.profile)).count > 1 {
+            reasons.append("candidate profiles differ; the lever cannot be attributed")
+        }
         if candidateLevers.count != 1 { reasons.append("candidate must name exactly one lever") }
         let candidateSwitchSets = candidate.map { Set($0.leverSwitches ?? []) }
         if candidateSwitchSets.contains(where: \.isEmpty) {
@@ -979,6 +1085,9 @@ public enum VXSingleLeverAB {
             reasons.append("every candidate run must set the same single environment switch")
         }
         if let first = baseline.first {
+            if first.draws <= 0 {
+                reasons.append("baseline draw workload was not recorded")
+            }
             let mismatched = (baseline + candidate).contains { run in
                 run.build != first.build || run.titleID != first.titleID
                     || (run.cacheIdentity != nil && first.cacheIdentity != nil && run.cacheIdentity != first.cacheIdentity)
@@ -986,8 +1095,13 @@ public enum VXSingleLeverAB {
                     || abs(run.frames - first.frames) > max(1, first.frames / 10)
             }
             if mismatched { reasons.append("build, title, cache, draws or frame reports differ") }
-            if let short = (baseline + candidate).first(where: { ($0.durationSeconds ?? 60) < 60 }) {
+            if all.contains(where: { $0.durationSeconds == nil }) {
+                reasons.append("a run has no recorded wall-clock duration")
+            } else if let short = (baseline + candidate).first(where: { ($0.durationSeconds ?? 0) < 60 }) {
                 reasons.append("run \(short.id.uuidString) is shorter than 60 seconds")
+            }
+            if all.contains(where: { VXABPolicy.rawReportWindows($0) < VXABPolicy.minimumFramesPerRun }) {
+                reasons.append("a run has fewer than \(VXABPolicy.minimumFramesPerRun) raw report windows")
             }
         }
         let baselineP50 = median(baseline.map(\.p50MS))

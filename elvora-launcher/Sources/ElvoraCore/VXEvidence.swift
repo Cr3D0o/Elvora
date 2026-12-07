@@ -94,7 +94,10 @@ public struct VXEvidenceBaseline: Equatable, Sendable {
 public enum VXEvidenceCollector {
     /// Reads only local evidence. It never creates, warms, prebuilds or launches anything.
     public static func baseline(plan: VXPlay.Plan, at date: Date = Date()) -> VXEvidenceBaseline {
-        guard let cache = plan.cache else { return VXEvidenceBaseline() }
+        // A cache that exists but was not handed to this launch is not this run's cache. The
+        // first fault-tracked run uses the Wine prefix; attaching the inactive cache would let a
+        // later comparison label it warm.
+        guard plan.cacheApplied, let cache = plan.cache else { return VXEvidenceBaseline() }
         let cacheReport = VXCache.report(cache: cache.layout.cacheURL,
                                         driver: cache.layout.driverCacheURL,
                                         libraryMapped: VXCache.libraryMapped(log: plan.log))
@@ -119,19 +122,61 @@ public enum VXEvidenceCollector {
     /// as written because the launch already verified it; this is evidence, not a launch gate.
     public static func versions(plan: VXPlay.Plan, statusBuild: String?,
                                 appVersion: String? = nil, appBuild: String? = nil,
+                                gameBuild: String? = nil,
                                 osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
                                 machine: String = ProcessInfo.processInfo.hostName) -> VXRunVersions {
         let identity = plan.cache?.identity
         let runtime = VXRuntimeManager.recordedManifest(root: plan.root)
+        let trimmedGameBuild = gameBuild?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitGameBuild = (trimmedGameBuild?.isEmpty == false) ? trimmedGameBuild : nil
         return VXRunVersions(elvoraVersion: appVersion, elvoraBuild: appBuild,
                              osVersion: osVersion, machine: machine,
-                             runtimeLogBuild: statusBuild, gameBuild: identity?.build,
+                             runtimeLogBuild: statusBuild, gameBuild: explicitGameBuild ?? identity?.build,
                              cacheIdentity: identity?.digest, runtimeHash: identity?.runtimeHash,
                              runtimeCommit: runtime?.sourceHead,
                              runtimeExecutableSHA256: runtime?.executableSHA256,
                              runtimeBuiltAt: runtime?.builtAt, host: identity?.host,
                              d3dMetalVersion: identity?.d3dMetalVersion,
                              profileHash: identity?.profileHash)
+    }
+
+    /// One constructor for the compact A/B row and its full context, shared by the GUI and the
+    /// CLI. Every system value comes from the same `VXSystemEvidence`, so a compact pressure field
+    /// cannot disagree with the context that explains it.
+    public static func makeRun(plan: VXPlay.Plan, mode: String, profile: String, build: String,
+                               titleID: String?, durationSeconds: Double?,
+                               summary: VXFrameSummary, frameSamples: [VXFrameSample],
+                               baseline: VXEvidenceBaseline, pipeline: VXPipelineEvidence?,
+                               startup: VXStartupEvidence?, pipelineAhead: VXPipelineAheadEvidence?,
+                               system: VXSystemEvidence,
+                               versions: VXRunVersions, logPath: String,
+                               limitations: [String]) -> VXABRun {
+        let context = VXRunContext(
+            scene: plan.scene, cacheApplied: plan.cacheApplied,
+            cache: baseline.cache, manifest: baseline.manifest,
+            pipeline: pipeline, startup: startup, system: system, versions: versions,
+            logPath: logPath,
+            optimisations: plan.performance.tuning.environment.merging([
+                "VX_PERFORMANCE_MODE": plan.performance.mode.rawValue,
+                "VX_GPU_BUDGET_MB": String(plan.performance.gpuBudgetMB),
+            ]) { current, _ in current },
+            tuningSummary: plan.performance.tuning.summary.isEmpty ? nil : plan.performance.tuning.summary,
+            frameSummary: summary, frameSamples: frameSamples,
+            limitations: limitations)
+        return VXABRun(mode: mode, profile: profile, build: build, titleID: titleID,
+                       durationSeconds: durationSeconds, summary: summary,
+                       lever: plan.performance.tuning.lever?.rawValue,
+                       leverSwitches: plan.performance.tuning.environment
+                        .map { "\($0.key)=\($0.value)" }.sorted(),
+                       cacheIdentity: plan.cache?.identity.digest,
+                       peakResidentMB: system.peakResidentMB,
+                       peakFootprintMB: system.peakFootprintMB,
+                       peakSwapUsedMB: system.peakSystemSwapUsedMB,
+                       pressureEvents: system.pressureEvents,
+                       pipelineAheadRequested: plan.pipelineAhead.enabled || plan.performance.tuning.pipelineAhead,
+                       pipelineAheadStatus: plan.pipelineAhead.status.rawValue,
+                       pipelineAhead: pipelineAhead,
+                       context: context)
     }
 }
 
@@ -402,6 +447,12 @@ public struct VXSystemEvidence: Codable, Equatable, Sendable {
     }
 
     public var summary: String {
+        if peakResidentMB == nil && peakFootprintMB == nil && peakSystemSwapUsedMB == nil
+            && pressureEvents == nil && peakPressureLevel == nil && meanHostCPUPercent == nil
+            && peakHostCPUPercent == nil && gpuUtilizationPercent == nil
+            && medianGPUTimeMS == nil {
+            return "no system samples"
+        }
         var parts: [String] = []
         if let peakResidentMB { parts.append(String(format: "peak RSS %.0f MB", peakResidentMB)) }
         if let peakFootprintMB { parts.append(String(format: "footprint %.0f MB", peakFootprintMB)) }
@@ -484,6 +535,10 @@ public struct VXRunVersions: Codable, Equatable, Sendable {
 /// Everything beside the compact A/B row that makes a run reproducible and auditable.
 public struct VXRunContext: Codable, Equatable, Sendable {
     public var scene: VXScene
+    /// Whether the per-identity cache was actually active for this launch. The first run of a
+    /// fault-tracked title deliberately runs from the Wine prefix; a cache snapshot that exists
+    /// beside it must not make that run look warm.
+    public var cacheApplied: Bool?
     public var cache: VXCacheEvidence?
     public var manifest: VXManifestEvidence?
     public var pipeline: VXPipelineEvidence?
@@ -502,7 +557,8 @@ public struct VXRunContext: Codable, Equatable, Sendable {
     public var frameSamples: [VXFrameSample]?
     public var limitations: [String]
 
-    public init(scene: VXScene = .unknown, cache: VXCacheEvidence? = nil,
+    public init(scene: VXScene = .unknown, cacheApplied: Bool? = nil,
+                cache: VXCacheEvidence? = nil,
                 manifest: VXManifestEvidence? = nil, pipeline: VXPipelineEvidence? = nil,
                 startup: VXStartupEvidence? = nil, system: VXSystemEvidence? = nil,
                 versions: VXRunVersions? = nil, logPath: String? = nil,
@@ -511,6 +567,7 @@ public struct VXRunContext: Codable, Equatable, Sendable {
                 frameSamples: [VXFrameSample]? = nil,
                 limitations: [String] = []) {
         self.scene = scene
+        self.cacheApplied = cacheApplied
         self.cache = cache
         self.manifest = manifest
         self.pipeline = pipeline
@@ -528,7 +585,7 @@ public struct VXRunContext: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case scene, cache, manifest, pipeline, startup, system, versions, logPath,
+        case scene, cacheApplied, cache, manifest, pipeline, startup, system, versions, logPath,
              optimisations, tuningSummary, frameSummary, frameSamples, limitations
     }
 
@@ -537,6 +594,7 @@ public struct VXRunContext: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         scene = try values.decodeIfPresent(VXScene.self, forKey: .scene) ?? .unknown
+        cacheApplied = try values.decodeIfPresent(Bool.self, forKey: .cacheApplied)
         cache = try values.decodeIfPresent(VXCacheEvidence.self, forKey: .cache)
         manifest = try values.decodeIfPresent(VXManifestEvidence.self, forKey: .manifest)
         pipeline = try values.decodeIfPresent(VXPipelineEvidence.self, forKey: .pipeline)
@@ -555,11 +613,15 @@ public struct VXRunContext: Codable, Equatable, Sendable {
     public var declaredLimitations: [String] {
         var items = limitations
         items.append("Frame times are \(VXFrameSummary.measurementBasis), not per-frame samples.")
+        items.append("The runtime reports dropped draw calls/dispatches per frame, not dropped presented frames; no dropped-frame count is derived.")
         if scene == .unknown {
             items.append("Scene was not recorded; comparisons that need a scene remain invalid.")
         }
         if let frameSummary, let frameSamples, frameSamples.count > frameSummary.frames {
             items.append("The summary excludes \(frameSummary.skippedWarmupFrames) warm-up report window(s); the raw samples retain all \(frameSamples.count).")
+        }
+        if let frameSummary, frameSummary.unparsedFrameLines > 0 {
+            items.append("\(frameSummary.unparsedFrameLines) frame line(s) looked like a report but could not be parsed; they are counted in the report, not treated as absent.")
         }
         if startup == nil {
             items.append("No timestamped first frame was present, so time-to-first-frame is unavailable.")
@@ -572,6 +634,9 @@ public struct VXRunContext: Codable, Equatable, Sendable {
         }
         if pipeline?.warmJobSeconds != nil || pipeline?.prebuildJobSeconds != nil {
             items.append("Warm and prebuild job durations include each process's own startup; they are not a sum of per-pipeline compile times.")
+        }
+        if cacheApplied != true {
+            items.append("The per-identity cache was not active for this launch; its cache/manifest evidence is not comparable with an active-cache run.")
         }
         if cache == nil {
             items.append("No cache-state snapshot was attached.")
@@ -608,8 +673,12 @@ public struct VXEvidenceDocument: Codable, Equatable, Sendable {
         self.frameTimeBasis = VXFrameSummary.measurementBasis
         self.run = compact
         self.rawFrameSamples = samples
-        self.limitations = run.context?.declaredLimitations
+        var limits = run.context?.declaredLimitations
             ?? ["This run predates the full evidence context; scene, cache and pipeline association are unavailable."]
+        if samples.isEmpty, run.context?.frameSummary != nil {
+            limits.append("Raw frame report windows are unavailable for this run; the summary is preserved but cannot be recomputed from this export.")
+        }
+        self.limitations = limits
     }
 
     public func data() throws -> Data {
@@ -623,6 +692,18 @@ public struct VXEvidenceDocument: Codable, Equatable, Sendable {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try data().write(to: url, options: .atomic)
+    }
+}
+
+/// What an archive listing found, including documents that could not be decoded. A corrupt file
+/// is kept on disk and reported, never silently treated as an absent run.
+public struct VXEvidenceArchiveListing: Equatable, Sendable {
+    public var documents: [VXEvidenceDocument]
+    public var corruptFiles: [URL]
+
+    public init(documents: [VXEvidenceDocument] = [], corruptFiles: [URL] = []) {
+        self.documents = documents
+        self.corruptFiles = corruptFiles
     }
 }
 
@@ -672,23 +753,35 @@ public struct VXEvidenceArchive: @unchecked Sendable {
         document.run.id == id ? document : nil
     }
 
-    /// Newest first. A corrupt document is skipped, never repaired or guessed at.
-    public func all(limit: Int = 250) -> [VXEvidenceDocument] {
+    /// Newest first, plus every file that could not be decoded. A corrupt document is skipped as
+    /// a run, never repaired or guessed at, but it is reported so a listing cannot hide it.
+    public func listing(limit: Int = 250) -> VXEvidenceArchiveListing {
         guard let urls = try? fileManager.contentsOfDirectory(at: folder,
                                                                includingPropertiesForKeys: [.contentModificationDateKey],
                                                                options: [.skipsHiddenFiles]) else {
-            return []
+            return VXEvidenceArchiveListing()
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        let documents = urls
-            .filter { $0.lastPathComponent.hasPrefix("vx-run-") && $0.pathExtension == "json" }
-            .compactMap { url -> VXEvidenceDocument? in
-                guard let data = try? Data(contentsOf: url) else { return nil }
-                return try? decoder.decode(VXEvidenceDocument.self, from: data)
+        var documents: [VXEvidenceDocument] = []
+        var corrupt: [URL] = []
+        for url in urls where url.lastPathComponent.hasPrefix("vx-run-") && url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let document = try? decoder.decode(VXEvidenceDocument.self, from: data) else {
+                corrupt.append(url)
+                continue
             }
-            .sorted { $0.exportedAt > $1.exportedAt }
-        return Array(documents.prefix(max(0, limit)))
+            documents.append(document)
+        }
+        documents.sort { $0.exportedAt > $1.exportedAt }
+        corrupt.sort { $0.lastPathComponent < $1.lastPathComponent }
+        return VXEvidenceArchiveListing(documents: Array(documents.prefix(max(0, limit))),
+                                        corruptFiles: corrupt)
+    }
+
+    /// Newest first. A corrupt document is skipped, never repaired or guessed at.
+    public func all(limit: Int = 250) -> [VXEvidenceDocument] {
+        listing(limit: limit).documents
     }
 
     public func latest(titleID: String? = nil, scene: VXScene? = nil) -> VXEvidenceDocument? {
@@ -720,12 +813,19 @@ public struct VXRunComparison: Codable, Equatable, Sendable {
     public var p95DeltaPercent: Double?
     public var p99DeltaPercent: Double?
     public var maxDeltaPercent: Double?
-    public var meanFPSDeltaPercent: Double?
+    public var medianFPSDeltaPercent: Double?
     public var onePercentLowFPSDeltaPercent: Double?
     public var peakRSSDeltaPercent: Double?
     public var peakFootprintDeltaPercent: Double?
     public var timeToFirstFrameDeltaPercent: Double?
-    public var droppedPerFrameDelta: Double?
+    public var droppedDrawsPerFrameDelta: Double?
+    public var beforeDurationSeconds: Double?
+    public var afterDurationSeconds: Double?
+    public var beforeRawFrameWindows: Int
+    public var afterRawFrameWindows: Int
+    public var beforeMeasuredFrameWindows: Int
+    public var afterMeasuredFrameWindows: Int
+    public var underSampled: Bool
     public var reasons: [String]
     public var warnings: [String]
     /// A single pair is never claimable. Kept explicit so a UI cannot accidentally present this as
@@ -740,8 +840,13 @@ public struct VXRunComparison: Codable, Equatable, Sendable {
                      "1%-low FPS \(percent(onePercentLowFPSDeltaPercent))",
                      "RSS \(percent(peakRSSDeltaPercent))",
                      "TTFF \(percent(timeToFirstFrameDeltaPercent))"]
+        parts.append("samples before \(beforeMeasuredFrameWindows)/\(beforeRawFrameWindows) windows"
+            + (beforeDurationSeconds.map { String(format: " (%.0f s)", $0) } ?? " (duration unknown)"))
+        parts.append("after \(afterMeasuredFrameWindows)/\(afterRawFrameWindows) windows"
+            + (afterDurationSeconds.map { String(format: " (%.0f s)", $0) } ?? " (duration unknown)"))
         if let scene { parts.append("scene \(scene.rawValue)") }
         if let cacheState { parts.append("cache \(cacheState.rawValue)") }
+        if underSampled { parts.append("under-sampled pair") }
         let label: String
         switch verdict {
         case .improvement: label = "descriptive improvement"
@@ -775,12 +880,29 @@ public enum VXRunComparisonPolicy {
         } else if beforeScene != afterScene {
             reasons.append("scenes differ")
         }
+        if before.cacheApplied != true || after.cacheApplied != true {
+            reasons.append("the per-identity cache was not active for both runs")
+        }
         if before.cacheState == nil || after.cacheState == nil {
             reasons.append("cache state was not recorded for both runs")
         } else if before.cacheState != after.cacheState {
             reasons.append("cache states differ")
         }
-        if before.draws > 0 {
+        if before.effectiveCacheIdentity == nil || after.effectiveCacheIdentity == nil {
+            reasons.append("cache identity was not recorded for both runs")
+        } else if before.effectiveCacheIdentity != after.effectiveCacheIdentity {
+            reasons.append("cache identities differ")
+        }
+        let beforeWarmup = before.context?.frameSummary?.skippedWarmupFrames
+        let afterWarmup = after.context?.frameSummary?.skippedWarmupFrames
+        if beforeWarmup == nil || afterWarmup == nil {
+            reasons.append("warm-up exclusion was not recorded for both runs")
+        } else if beforeWarmup != afterWarmup {
+            reasons.append("warm-up exclusions differ")
+        }
+        if before.draws <= 0 || after.draws <= 0 {
+            reasons.append("draw workload was not recorded for both runs")
+        } else {
             let difference = abs(Double(after.draws - before.draws)) / Double(before.draws)
             if difference > VXABPolicy.drawsTolerance {
                 reasons.append(String(format: "draw counts differ by %.0f%%", difference * 100))
@@ -788,6 +910,45 @@ public enum VXRunComparisonPolicy {
         }
         if before.frames == 0 || after.frames == 0 {
             reasons.append("a run has no measured report windows")
+        }
+        let beforeDuration = before.durationSeconds
+        let afterDuration = after.durationSeconds
+        if beforeDuration == nil || afterDuration == nil {
+            reasons.append("run duration was not recorded for both runs")
+        } else {
+            let longer = max(beforeDuration ?? 0, afterDuration ?? 0)
+            if abs((beforeDuration ?? 0) - (afterDuration ?? 0)) > max(30, longer * 0.10) {
+                reasons.append("run durations differ; the pair does not describe the same workload length")
+            }
+        }
+        let beforeRaw = VXABPolicy.rawReportWindows(before)
+        let afterRaw = VXABPolicy.rawReportWindows(after)
+        let longerRaw = max(beforeRaw, afterRaw)
+        if longerRaw > 0, abs(beforeRaw - afterRaw) > max(2, Int(Double(longerRaw) * 0.10)) {
+            reasons.append("raw report-window counts differ; the pair is not repeatable evidence")
+        }
+        let underSampled = (beforeDuration ?? 0) < VXABPolicy.minimumRunSeconds
+            || (afterDuration ?? 0) < VXABPolicy.minimumRunSeconds
+            || beforeRaw < VXABPolicy.minimumFramesPerRun
+            || afterRaw < VXABPolicy.minimumFramesPerRun
+        if underSampled {
+            reasons.append("under-sampled pair: at least one side is below the five-run protocol's 600 s / 120 raw windows")
+        }
+        for limitation in (before.context?.declaredLimitations ?? []).prefix(2) {
+            warnings.append("Before: \(limitation)")
+        }
+        for limitation in (after.context?.declaredLimitations ?? []).prefix(2) {
+            warnings.append("After: \(limitation)")
+        }
+        let beforeManifest = before.context?.manifest?.fingerprint
+        let afterManifest = after.context?.manifest?.fingerprint
+        if beforeManifest == nil || afterManifest == nil {
+            warnings.append("A pipeline-manifest fingerprint is missing; the pair cannot prove the manifest was unchanged.")
+        } else if beforeManifest != afterManifest {
+            warnings.append("The pipeline manifests differ; this pair compares two prepared selections.")
+        }
+        if before.configurationSummary != after.configurationSummary {
+            warnings.append("The configurations differ: \(before.configurationSummary) vs \(after.configurationSummary).")
         }
         if before.context?.system?.gpuUtilizationPercent == nil
             || after.context?.system?.gpuUtilizationPercent == nil {
@@ -826,10 +987,16 @@ public enum VXRunComparisonPolicy {
                                cacheState: before.cacheState == after.cacheState ? before.cacheState : nil,
                                verdict: verdict, p50DeltaPercent: p50, p95DeltaPercent: p95,
                                p99DeltaPercent: p99, maxDeltaPercent: max,
-                               meanFPSDeltaPercent: fps, onePercentLowFPSDeltaPercent: low,
+                               medianFPSDeltaPercent: fps, onePercentLowFPSDeltaPercent: low,
                                peakRSSDeltaPercent: rss, peakFootprintDeltaPercent: footprint,
                                timeToFirstFrameDeltaPercent: ttff,
-                               droppedPerFrameDelta: dropped, reasons: reasons, warnings: warnings)
+                               droppedDrawsPerFrameDelta: dropped,
+                               beforeDurationSeconds: beforeDuration, afterDurationSeconds: afterDuration,
+                               beforeRawFrameWindows: beforeRaw, afterRawFrameWindows: afterRaw,
+                               beforeMeasuredFrameWindows: before.frames,
+                               afterMeasuredFrameWindows: after.frames,
+                               underSampled: underSampled,
+                               reasons: reasons, warnings: warnings)
     }
 
     /// The newest checkout and newest candidate in one title's history, if both exist.

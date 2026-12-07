@@ -2,9 +2,21 @@ import XCTest
 @testable import ElvoraCore
 
 final class VXMemoryTelemetryTests: XCTestCase {
-    private let evidenceContext = VXRunContext(
-        scene: .gameplay,
-        cache: VXCacheEvidence(state: .warm, bytes: 1, files: 1))
+    private var evidenceContext: VXRunContext {
+        let samples = (0..<6).map { _ in
+            VXFrameSample(frameTimeMS: 100, preparingMS: 1, gpuMS: 50, drawsPerFrame: 4_800)
+        }
+        return VXRunContext(
+            scene: .gameplay,
+            cacheApplied: true,
+            cache: VXCacheEvidence(state: .warm, bytes: 1, files: 1),
+            manifest: VXManifestEvidence(fingerprint: "manifest-test", build: "1",
+                                         identity: "cache-test", mode: "test", keys: 1,
+                                         truncated: false,
+                                         recordedAt: Date(timeIntervalSince1970: 1_800_000_000)),
+            versions: VXRunVersions(cacheIdentity: "cache-test"),
+            frameSummary: VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames))
+    }
     func testTreeParseSumsOnlyDescendantsAndFootprint() {
         let output = """
         100 1 5.0 204800
@@ -88,13 +100,13 @@ final class VXMemoryTelemetryTests: XCTestCase {
     func testSingleLeverEvaluatorAcceptsOneMemoryWin() {
         let baseline = (0..<3).map { _ -> VXABRun in
             VXABRun(mode: "checkout", profile: "checkout-default", build: "1", titleID: "gta",
-                    frames: 120, p50MS: 100, p95MS: 120, maxMS: 200,
+                    durationSeconds: 600, frames: 120, p50MS: 100, p95MS: 120, maxMS: 200,
                     medianGPUMS: 10, draws: 100, peakResidentMB: 1_000, pressureEvents: 2,
                     context: evidenceContext)
         }
         let candidate = (0..<3).map { _ -> VXABRun in
             VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta",
-                    frames: 120, p50MS: 99, p95MS: 119, maxMS: 198,
+                    durationSeconds: 600, frames: 120, p50MS: 99, p95MS: 119, maxMS: 198,
                     medianGPUMS: 10, draws: 100, lever: "idle-release",
                     leverSwitches: ["VICTORY_IDLE_RELEASE_S=30"],
                     peakResidentMB: 900, pressureEvents: 0, context: evidenceContext)

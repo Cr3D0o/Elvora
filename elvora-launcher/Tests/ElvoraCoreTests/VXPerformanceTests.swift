@@ -196,14 +196,26 @@ final class VXPerformanceTests: XCTestCase {
                      frames: Int = 120, build: String = "1.0.2.1", titleID: String? = nil,
                      duration: Double? = 600,
                      at seconds: TimeInterval = 0) -> VXABRun {
-        VXABRun(mode: mode, profile: mode == "checkout" ? "checkout-default" : "16gb",
-                build: build, titleID: titleID,
-                startedAt: Date(timeIntervalSince1970: 1_800_000_000 + seconds),
-                durationSeconds: duration, frames: frames, p50MS: p50, p95MS: p50 * 1.1,
-                maxMS: p50 * 1.3, medianGPUMS: p50 * 0.6, draws: draws,
-                context: VXRunContext(scene: .gameplay,
-                                      cache: VXCacheEvidence(state: .warm, bytes: 1, files: 1,
-                                                             capturedAt: Date(timeIntervalSince1970: 1_800_000_000))))
+        let samples = (0..<6).map { _ in
+            VXFrameSample(frameTimeMS: p50, preparingMS: 1, gpuMS: p50 * 0.6,
+                          drawsPerFrame: draws)
+        }
+        let summary = VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames)
+        return VXABRun(mode: mode, profile: mode == "checkout" ? "checkout-default" : "16gb",
+                       build: build, titleID: titleID,
+                       startedAt: Date(timeIntervalSince1970: 1_800_000_000 + seconds),
+                       durationSeconds: duration, frames: frames, rawFrameWindows: frames,
+                       p50MS: p50, p95MS: p50 * 1.1,
+                       maxMS: p50 * 1.3, medianGPUMS: p50 * 0.6, draws: draws,
+                       cacheIdentity: "cache-test",
+                       context: VXRunContext(scene: .gameplay, cacheApplied: true,
+                                             cache: VXCacheEvidence(state: .warm, bytes: 1, files: 1,
+                                                                    capturedAt: Date(timeIntervalSince1970: 1_800_000_000)),
+                                             manifest: VXManifestEvidence(fingerprint: "manifest-test",
+                                                                         build: build, identity: "cache-test",
+                                                                         mode: "test", keys: 1, truncated: false,
+                                                                         recordedAt: Date(timeIntervalSince1970: 1_800_000_000)),
+                                             frameSummary: summary))
     }
 
     private func runs(_ mode: String, _ values: [Double], draws: Int = 4_800,
@@ -323,6 +335,33 @@ final class VXPerformanceTests: XCTestCase {
         let evaluation = VXABPolicy.evaluate(runs: short)
         XCTAssertEqual(evaluation.verdict, .invalid)
         XCTAssertTrue(evaluation.reasons.contains { $0.contains("fewer than 120") })
+    }
+
+    func testRawWindowsSatisfyTheProtocolWhenWarmupIsExcludedFromMeasuredWindows() {
+        var evidence = alternating([330, 332, 334, 336, 338], [290, 292, 294, 296, 298])
+        evidence[0].frames = 115
+        evidence[0].rawFrameWindows = 120
+        let evaluation = VXABPolicy.evaluate(runs: evidence)
+        XCTAssertEqual(evaluation.verdict, .candidateFaster)
+        XCTAssertFalse(evaluation.reasons.contains { $0.contains("fewer than 120") })
+    }
+
+    func testAnUnrecordedDrawWorkloadCannotProveEquivalentScenes() {
+        var evidence = alternating([330, 332, 334, 336, 338], [290, 292, 294, 296, 298])
+        for index in evidence.indices { evidence[index].draws = 0 }
+        let evaluation = VXABPolicy.evaluate(runs: evidence)
+        XCTAssertEqual(evaluation.verdict, .invalid)
+        XCTAssertTrue(evaluation.reasons.contains { $0.contains("draw workload was not recorded") })
+    }
+
+    func testAFullProfileComparisonRejectsSingleLeverCandidates() {
+        var evidence = alternating([330, 332, 334, 336, 338], [290, 292, 294, 296, 298])
+        for index in evidence.indices where evidence[index].isCandidate {
+            evidence[index].lever = "idle-release"
+        }
+        let evaluation = VXABPolicy.evaluate(runs: evidence)
+        XCTAssertEqual(evaluation.verdict, .invalid)
+        XCTAssertTrue(evaluation.reasons.contains { $0.contains("single-lever") })
     }
 
     func testAnUnknownBuildDoesNotChooseTheComparisonBuild() {

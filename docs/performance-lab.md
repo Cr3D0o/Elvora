@@ -56,7 +56,10 @@ windows, not presented frames; the basis is in every report.
 It records nothing and refuses a log without a frame report; a log's numbers do not become a
 claimable GTA VI run by themselves. A log whose frame lines are all inside the warm-up is refused
 with its line count, not reported as a log without frames, and frame lines without a positive frame
-time are counted in `unmeasurable_frames` instead of being dropped silently.
+time are counted in `unmeasurable_frames` instead of being dropped silently. A line that looks like
+a frame report but loses a core field is counted in `unparsed_frame_lines` and named in the report.
+The CLI launch probe (`performance play`) archives only when explicitly given `--record`; the GUI
+Play action records its own evidence.
 
 Rank 6 adds the unified evidence document and the scene/cache gates. The full format, panel/CLI
 surfaces, example JSON and limitations are in

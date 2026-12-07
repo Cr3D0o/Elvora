@@ -45,26 +45,27 @@ extension AppModel {
         // Scope the tuning row to the title the panel is showing. A stopped run of another title
         // must not lend it its evidence.
         let titleID = currentVXCache?.identity.titleID ?? selectedGame?.titleID
-        let runCount = titleID.map { id in tuning.runs.filter { $0.titleID == id }.count } ?? tuning.runs.count
+        let evidenceRuns = mergedVXRuns(tuning.runs, titleID: titleID)
+        let runCount = evidenceRuns.count
         rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VORTEX tuning and A/B evidence",
                              detail: tuning.summary(titleID: titleID) + ". "
                                  + tuning.abEvaluation(titleID: titleID).summary
                                  + leverScreening(tuning.runs)
                                  + latestPipelineAheadEvidence(tuning.runs, titleID: titleID),
                              symbol: "memorychip", kind: .info("\(runCount) run(s)"), wraps: true))
-        if let latest = latestVXEvidence(tuning.runs, titleID: titleID) {
+        if let latest = latestVXEvidence(evidenceRuns, titleID: titleID) {
             rows.append(PanelRow(id: "performance-vx-latest", title: "Latest VORTEX evidence",
                                  detail: vxEvidenceDetail(latest),
                                  symbol: "waveform.path.ecg",
                                  kind: .info(latest.scene?.title ?? "scene unknown"), wraps: true))
         }
-        if let comparison = VXRunComparisonPolicy.latestPair(runs: tuning.runs, titleID: titleID) {
-            rows.append(PanelRow(id: "performance-vx-run-comparison", title: "Latest two VORTEX runs",
+        if let comparison = VXRunComparisonPolicy.latestPair(runs: evidenceRuns, titleID: titleID) {
+            rows.append(PanelRow(id: "performance-vx-run-comparison", title: "Latest checkout vs optimised run",
                                  detail: comparison.summary + " " + comparison.warnings.joined(separator: " "),
                                  symbol: "arrow.left.arrow.right.circle",
                                  kind: .info(comparison.verdict.rawValue), wraps: true))
         }
-        if latestVXEvidence(tuning.runs, titleID: titleID) != nil {
+        if latestVXEvidence(evidenceRuns, titleID: titleID) != nil {
             rows.append(PanelRow(id: "performance-vx-export", title: "Export VORTEX evidence",
                                  detail: "Writes the latest run as a complete structured JSON document: raw report windows, scene, cache and manifest association, pipeline/system/startup counters, exact runtime/build identity and limitations. It is the same format `performance export` writes.",
                                  symbol: "square.and.arrow.down",
@@ -286,6 +287,22 @@ extension AppModel {
     }
 
     /// The newest run for the title, preferring the full archived document.
+    /// The archive can contain a CLI `--record` run that is not in the compact tuning history.
+    /// Merge both stores, preferring the archived document, so the panel and the CLI do not
+    /// disagree about which run is latest.
+    private func mergedVXRuns(_ tuningRuns: [VXABRun], titleID: String?) -> [VXABRun] {
+        var seen = Set<UUID>()
+        var merged: [VXABRun] = []
+        for document in VXEvidenceArchive().all(limit: 500) where seen.insert(document.run.id).inserted {
+            merged.append(document.run)
+        }
+        for run in tuningRuns where seen.insert(run.id).inserted {
+            merged.append(run)
+        }
+        let relevant = titleID.map { id in merged.filter { $0.titleID == id } } ?? merged
+        return relevant.sorted { $0.startedAt > $1.startedAt }
+    }
+
     private func latestVXEvidence(_ runs: [VXABRun], titleID: String?) -> VXABRun? {
         let relevant = titleID.map { id in runs.filter { $0.titleID == id } } ?? runs
         return relevant.max { $0.startedAt < $1.startedAt }
@@ -298,16 +315,18 @@ extension AppModel {
                                 summary.p95FrameTimeMS, summary.p99FrameTimeMS, summary.maxFrameTimeMS,
                                 summary.onePercentLowFPS, summary.frameTimeCVPercent))
             if let dropped = summary.droppedPerFrameMedian {
-                parts.append(String(format: "dropped %.2f/frame", dropped))
+                parts.append(String(format: "dropped draws %.2f/frame", dropped))
             } else {
-                parts.append("dropped not reported")
+                parts.append("dropped draws not reported")
             }
         }
         if let system = run.context?.system { parts.append(system.summary) }
         if let startup = run.context?.startup {
             parts.append(String(format: "TTFF %.2f s", startup.timeToFirstFrameSeconds))
         }
-        if let cache = run.context?.cache { parts.append("cache \(cache.state.rawValue)") }
+        if let cache = run.context?.cache {
+            parts.append("cache \(cache.state.rawValue)\(run.cacheApplied == true ? " active" : " inactive")")
+        }
         if let manifest = run.context?.manifest { parts.append("manifest \(manifest.shortFingerprint)") }
         if let pipeline = run.context?.pipeline { parts.append(pipeline.summary) }
         if let tuning = run.context?.tuningSummary { parts.append("optimisations: \(tuning)") }
@@ -322,7 +341,7 @@ extension AppModel {
     func exportVXEvidence() {
         let tuning = VXTuningStore().load()
         let titleID = currentVXCache?.identity.titleID ?? selectedGame?.titleID
-        guard let latest = latestVXEvidence(tuning.runs, titleID: titleID) else {
+        guard let latest = latestVXEvidence(mergedVXRuns(tuning.runs, titleID: titleID), titleID: titleID) else {
             show("No VORTEX evidence run to export yet.", symbol: "exclamationmark.triangle.fill")
             return
         }

@@ -15,9 +15,9 @@ public struct VXFrameSample: Codable, Equatable, Sendable {
     public let copiesMBPerFrame: Double?
     public let texturesMBPerFrame: Double?
     public let copiesBackMBPerFrame: Double?
-    /// The runtime's own `dropped N without a host pipeline` value, which is dropped draws per
-    /// frame in this report window. Nil when the line did not carry it: a missing counter is not
-    /// a measured zero.
+    /// The runtime's own `dropped N without a host pipeline` value, which is dropped draw calls or
+    /// dispatches per frame in this report window, **not presented frames**. Nil when the line did
+    /// not carry it: a missing counter is not a measured zero.
     public let droppedPerFrame: Double?
 
     public init(frameTimeMS: Double, preparingMS: Double, gpuMS: Double, drawsPerFrame: Int,
@@ -111,13 +111,14 @@ public struct VXFrameSummary: Codable, Equatable, Sendable {
     public let medianCopiesMBPerFrame: Double?
     public let medianTexturesMBPerFrame: Double?
     public let medianCopiesBackMBPerFrame: Double?
-    /// The runtime's dropped-draws-per-frame counter, across report windows that printed it.
+    /// The runtime's dropped-draws-per-frame counter, across report windows that printed it. The
+    /// runtime does not report dropped presented frames, so this summary never derives one.
     public let droppedPerFrameMedian: Double?
     public let droppedPerFrameMax: Double?
     public let droppedFrameReports: Int
-    /// Derived, not directly reported: each report's dropped-per-frame value multiplied by its
-    /// approximate frame count (`fps × 5 s`). Nil when no report carried the counter.
-    public let estimatedDroppedFrames: Int?
+    /// Lines that looked like the runtime's frame report but did not carry the required core
+    /// fields. They are counted and reported, never silently treated as absent evidence.
+    public let unparsedFrameLines: Int
 
     public var reportWindows: Int { frames }
     public var medianFPS: Double { medianFrameTimeMS > 0 ? 1_000 / medianFrameTimeMS : 0 }
@@ -164,10 +165,12 @@ public struct VXFrameSummary: Codable, Equatable, Sendable {
         values["median_copies_mb_per_frame"] = medianCopiesMBPerFrame ?? NSNull()
         values["median_textures_mb_per_frame"] = medianTexturesMBPerFrame ?? NSNull()
         values["median_copy_back_mb_per_frame"] = medianCopiesBackMBPerFrame ?? NSNull()
-        values["dropped_per_frame_median"] = droppedPerFrameMedian ?? NSNull()
-        values["dropped_per_frame_max"] = droppedPerFrameMax ?? NSNull()
-        values["dropped_frame_reports"] = droppedFrameReports
-        values["estimated_dropped_frames"] = estimatedDroppedFrames ?? NSNull()
+        values["dropped_draws_per_frame_median"] = droppedPerFrameMedian ?? NSNull()
+        values["dropped_draws_per_frame_max"] = droppedPerFrameMax ?? NSNull()
+        values["dropped_draws_frame_reports"] = droppedFrameReports
+        values["unparsed_frame_lines"] = unparsedFrameLines
+        values["dropped_frames"] = NSNull()
+        values["dropped_frames_basis"] = "the runtime reports dropped draws, not presented frames"
         return values
     }
 
@@ -177,17 +180,17 @@ public struct VXFrameSummary: Codable, Equatable, Sendable {
         if unmeasurableFrames > 0 {
             text += ", \(unmeasurableFrames) unmeasurable left out"
         }
+        if unparsedFrameLines > 0 {
+            text += ", \(unparsedFrameLines) frame line(s) could not be parsed"
+        }
         text += String(format: " · p50 %.2f ms (%.1f fps) · p95 %.2f ms · p99 %.2f ms · max %.2f ms · 1%% low %.1f fps · report CV %.1f%% · prep %.1f ms · GPU %.1f ms · %d draws/frame",
                        medianFrameTimeMS, medianFPS, p95FrameTimeMS, p99FrameTimeMS,
                        maxFrameTimeMS, onePercentLowFPS, frameTimeCVPercent,
                        medianPreparingMS, medianGPUMS, medianDrawsPerFrame)
         if let droppedPerFrameMedian {
-            text += String(format: " · dropped %.2f/frame", droppedPerFrameMedian)
-            if let estimatedDroppedFrames {
-                text += " (~\(estimatedDroppedFrames) estimated total)"
-            }
+            text += String(format: " · dropped draws %.2f/frame", droppedPerFrameMedian)
         } else {
-            text += " · dropped not reported"
+            text += " · dropped draws not reported"
         }
         return text
     }
@@ -200,6 +203,7 @@ public enum VXFrameLogError: Error, Equatable {
     /// The path exists but its bytes are not UTF-8 text. A file that is there is not "missing".
     case unreadable(path: String)
     case noFrames(path: String)
+    case malformedOnly(path: String, unparsed: Int)
     case noPositiveFrameTime(path: String, lines: Int)
     case nothingMeasurableAfterWarmup(path: String, lines: Int, warmup: Int)
 
@@ -216,6 +220,8 @@ public enum VXFrameLogError: Error, Equatable {
             return "\(path) exists but could not be read as UTF-8 text. A VORTEX log is the runtime's text output."
         case .noFrames(let path):
             return "No host frame lines were found in \(path). A run only reports the frames the runtime measured; this log has none."
+        case .malformedOnly(let path, let unparsed):
+            return "\(path) has \(unparsed) frame line(s), but every one lost a required field. They are counted, not silently dropped; no frame time is measurable."
         case .noPositiveFrameTime(let path, let lines):
             return "\(path) has \(lines) frame line(s), but none with a positive frame time. There is nothing measured to summarise."
         case .nothingMeasurableAfterWarmup(let path, let lines, let warmup):
@@ -231,8 +237,36 @@ public enum VXFrameLog {
     /// itself never defaults this; the constant is shared so the command and its help agree.
     public static let defaultWarmupFrames = 5
 
+    /// Parses every frame report line and counts the lines that looked like one but lost a core
+    /// field. A malformed line is not evidence, but it is reported instead of disappearing.
+    public static func parse(in text: String) -> (samples: [VXFrameSample], unparsed: Int) {
+        var samples: [VXFrameSample] = []
+        var unparsed = 0
+        for rawLine in text.split(separator: "\n") {
+            let line = String(rawLine)
+            if let sample = VXFrameSample.parse(line) {
+                samples.append(sample)
+            } else if line.contains("ms/frame") || (line.contains(" fps,") && line.contains("draws/frame")) {
+                unparsed += 1
+            }
+        }
+        return (samples, unparsed)
+    }
+
     public static func samples(in text: String) -> [VXFrameSample] {
-        text.split(separator: "\n").compactMap { VXFrameSample.parse(String($0)) }
+        parse(in: text).samples
+    }
+
+    /// The runtime's own build line (`build          Series …`), for a frame-only report. This is
+    /// read as written; it is never inferred from an Elvora build or a file timestamp.
+    public static func runtimeBuild(in text: String) -> String? {
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("build") else { continue }
+            let value = line.dropFirst("build".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty { return value }
+        }
+        return nil
     }
 
     /// Reads `path`, then summarises it. A missing file, a log without frame lines, a log whose
@@ -249,12 +283,19 @@ public enum VXFrameLog {
 
     /// Summarises `text`, reporting a refusal with the exact counts it saw.
     public static func summary(in text: String, path: String, warmupFrames: Int) throws -> VXFrameSummary {
-        let samples = samples(in: text)
-        guard !samples.isEmpty else { throw VXFrameLogError.noFrames(path: path) }
+        let parsed = parse(in: text)
+        let samples = parsed.samples
+        guard !samples.isEmpty else {
+            if parsed.unparsed > 0 {
+                throw VXFrameLogError.malformedOnly(path: path, unparsed: parsed.unparsed)
+            }
+            throw VXFrameLogError.noFrames(path: path)
+        }
         guard samples.contains(where: { $0.frameTimeMS > 0 }) else {
             throw VXFrameLogError.noPositiveFrameTime(path: path, lines: samples.count)
         }
-        guard let summary = summarize(samples, warmupFrames: warmupFrames) else {
+        guard let summary = summarize(samples, warmupFrames: warmupFrames,
+                                      unparsedFrameLines: parsed.unparsed) else {
             throw VXFrameLogError.nothingMeasurableAfterWarmup(
                 path: path, lines: samples.count, warmup: max(0, warmupFrames))
         }
@@ -262,7 +303,8 @@ public enum VXFrameLog {
     }
 
     /// The caller owns the warm-up policy; the library does not default it.
-    public static func summarize(_ samples: [VXFrameSample], warmupFrames: Int) -> VXFrameSummary? {
+    public static func summarize(_ samples: [VXFrameSample], warmupFrames: Int,
+                                 unparsedFrameLines: Int = 0) -> VXFrameSummary? {
         let warmup = max(0, warmupFrames)
         // A frame the runtime printed without a positive time is not measured evidence, and it is
         // not counted as one: every field below describes the same set of report windows.
@@ -278,10 +320,6 @@ public enum VXFrameLog {
         let slowCount = max(1, frameTimes.count / 100)
         let slowMean = frameTimes.suffix(slowCount).reduce(0, +) / Double(slowCount)
         let dropped = measured.compactMap(\.droppedPerFrame)
-        let estimatedDropped = measured.compactMap { sample -> Double? in
-            guard let perFrame = sample.droppedPerFrame, sample.frameTimeMS > 0 else { return nil }
-            return perFrame * (VXFrameSummary.reportWindowSeconds * 1_000 / sample.frameTimeMS)
-        }
         return VXFrameSummary(
             frames: measured.count,
             skippedWarmupFrames: warmup,
@@ -303,9 +341,7 @@ public enum VXFrameLog {
             droppedPerFrameMedian: optionalPercentile(dropped, 0.5),
             droppedPerFrameMax: dropped.max(),
             droppedFrameReports: dropped.count,
-            estimatedDroppedFrames: estimatedDropped.isEmpty
-                ? nil
-                : Int(estimatedDropped.reduce(0, +).rounded()))
+            unparsedFrameLines: max(0, unparsedFrameLines))
     }
 
     /// Nearest rank: with 20 frames the 95th percentile is the 19th sorted frame, not an

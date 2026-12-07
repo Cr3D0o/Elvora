@@ -334,6 +334,13 @@ final class PerformanceLabTests: XCTestCase {
         XCTAssertEqual(error?.message.contains("this log has none"), true)
     }
 
+    func testALogWithOnlyMalformedFrameLinesReportsTheirCount() {
+        let malformed = "INFO victory_gpu::host: 30.0 fps, not-a-frame-time ms/frame, 11 draws/frame"
+        XCTAssertEqual(refusal(of: malformed),
+                       .malformedOnly(path: "run.log", unparsed: 1))
+        XCTAssertTrue(refusal(of: malformed)?.message.contains("lost a required field") == true)
+    }
+
     func testALogWhoseOnlyFramesHaveNoPositiveTimeIsRefusedWithItsLineCount() {
         let zero = "INFO victory_gpu::host: 0.0 fps, 0.0 ms/frame (0.0 preparing: copies 0.0 ms 0.0 MB; 0.0 on the GPU; 0.0 copying back 0.0 MB), 0 draws/frame"
         XCTAssertEqual(refusal(of: zero + "\n" + zero),
@@ -404,8 +411,8 @@ final class PerformanceLabTests: XCTestCase {
         }
         let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.report,
-                       "4 report window(s) (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · p99 40.00 ms · max 40.00 ms · 1% low 25.0 fps · report CV 44.7% · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame · dropped not reported")
-        XCTAssertEqual(summary.fields.count, 30)
+                       "4 report window(s) (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · p99 40.00 ms · max 40.00 ms · 1% low 25.0 fps · report CV 44.7% · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame · dropped draws not reported")
+        XCTAssertEqual(summary.fields.count, 32)
         XCTAssertEqual(summary.fields["p95_frame_time_ms"] as? Double, 40)
         XCTAssertEqual(summary.fields["median_draws_per_frame"] as? Int, 9)
         XCTAssertNil(summary.fields["log"])

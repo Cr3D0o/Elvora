@@ -145,19 +145,26 @@ elvora performance list --vx --json
 elvora performance inspect <run-id> --json
 elvora performance compare <before-run-id> <after-run-id> --vx --json
 elvora performance export <run-id> --file /tmp/vortex-run.json
-elvora performance frames ~/Library/Logs/Elvora/Victory/run.log --warmup 5
+elvora performance play <title-id> --scene menu --seconds 60 --record --yes
+elvora performance frames ~/Library/Logs/Elvora/Victory/run.log --warmup 5 --scene menu
 elvora performance import ~/run.json --yes
 ```
 
 `performance frames` reads the frame lines a finished VORTEX session log already carries and reports
 nearest-rank p50/p95/p99/min/max, 1%-low, report-window CV, dropped draws and streaming counters;
 it records nothing and refuses a log without a frame report. The percentiles are over the runtime's
-five-second aggregate report windows, not individual frames.
+five-second aggregate report windows, not individual frames. `--scene` records the scene explicitly
+(unrecorded stays `unknown`, never gameplay). The JSON also carries the runtime's own `build`
+marker as `runtime_log_build`; it is a frame-only report (`evidence_scope: frame-only`) because the
+log has no cache snapshot or pipeline manifest, and its `limitations` list says so.
 
 `--vx` reads the launcher's unified VORTEX evidence: the run's scene, cache state and manifest
 fingerprint, frame/pipeline/system/startup counters, exact versions, enabled optimisation switches
-and raw report windows. `performance inspect` and `performance export` write the same schema-1
-`elvora.vx-performance-evidence` document. A two-run comparison is descriptive, never claimable,
+and raw report windows. A two-run comparison reports both sides' duration and measured/raw window
+counts, marks an under-sampled pair `underSampled` and `inconclusive`, and exits 1. `performance play --record` archives a clean bounded launch into that same
+family; without it, the launch probe records nothing. `performance inspect` and `performance
+export` write the same schema-1 `elvora.vx-performance-evidence` document, and `performance list
+--vx` reports corrupt archive files instead of silently omitting them. A two-run comparison is descriptive, never claimable,
 and exits 1 for a regression or an inconclusive pair. Full details are in
 [`rank6-performance-evidence.md`](rank6-performance-evidence.md).
 
