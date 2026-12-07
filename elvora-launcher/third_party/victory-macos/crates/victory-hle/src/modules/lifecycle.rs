@@ -99,6 +99,9 @@ const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 /// The stand-in window shown for a title window (a property of the title's).
 const STAND_IN: PCWSTR = w!("victory.standin");
 
+/// The title window a stand-in belongs to (a property of the stand-in's).
+const TITLE_WINDOW: PCWSTR = w!("victory.title");
+
 // The window the player sees is never the title's. A title makes its window
 // on one of its own threads and reads its messages only when that thread
 // gets round to it, which in a slow frame or a load is seconds apart; the
@@ -302,10 +305,18 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
         (wm::GetClassLongPtrW(title, wm::GCLP_HICON), text)
     };
     let (sender, receiver) = std::sync::mpsc::channel();
+    let title_handle = title as usize;
     let spawned = std::thread::Builder::new()
         .name("victory-window".into())
         .spawn(move || {
-            let window = make_stand_in(&text, ex_style, style, (x, y, width, height), icon);
+            let window = make_stand_in(
+                title_handle as HWND,
+                &text,
+                ex_style,
+                style,
+                (x, y, width, height),
+                icon,
+            );
             let _ = sender.send(window as usize);
             if !window.is_null() {
                 pump();
@@ -409,6 +420,7 @@ fn secondary_work_area() -> Option<RECT> {
 
 /// The stand-in window for `stand_in`, on the calling thread.
 fn make_stand_in(
+    title: HWND,
     text: &[u16],
     ex_style: u32,
     style: u32,
@@ -449,6 +461,10 @@ fn make_stand_in(
                 wm::SendMessageW(window, wm::WM_SETICON, kind as usize, icon as isize);
             }
         }
+        if !window.is_null() {
+            wm::SetPropW(window, TITLE_WINDOW, title);
+            super::gameinput::register_raw_mouse_stand_in(window);
+        }
         window
     }
 }
@@ -462,6 +478,15 @@ extern "system" fn stand_in_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_INPUT {
+        super::gameinput::raw_mouse_message(hwnd, lparam);
+    }
+    if matches!(
+        message,
+        wm::WM_ACTIVATE | wm::WM_SETFOCUS | wm::WM_KILLFOCUS
+    ) {
+        super::gameinput::focus_changed();
+    }
     match message {
         // A user close (close button, Alt+F4, window or taskbar menu).
         wm::WM_CLOSE => {
@@ -475,6 +500,18 @@ extern "system" fn stand_in_proc(
             // SAFETY: our window, on its thread.
             unsafe { wm::DestroyWindow(hwnd) };
             return 0;
+        }
+        wm::WM_NCDESTROY => {
+            // If the title outlives its stand-in, let the title own raw input
+            // again instead of leaving capture unavailable.
+            // SAFETY: plain property queries on our window.
+            let title = unsafe { wm::GetPropW(hwnd, TITLE_WINDOW) };
+            super::gameinput::forget_raw_mouse(hwnd);
+            // SAFETY: a property on our window.
+            unsafe { wm::RemovePropW(hwnd, TITLE_WINDOW) };
+            if !title.is_null() {
+                super::gameinput::register_raw_mouse_any(title);
+            }
         }
         // SAFETY: ends `pump`, the loop of this window's thread.
         wm::WM_DESTROY => unsafe { wm::PostQuitMessage(0) },
@@ -509,7 +546,11 @@ pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
     let target = if window.is_null() { hwnd } else { window };
     // SAFETY: the title's window, or our stand-in for it, whose thread
     // always reads its messages, so this never waits long.
-    unsafe { wm::ShowWindow(target, command) }
+    let shown = unsafe { wm::ShowWindow(target, command) };
+    if command != wm::SW_HIDE {
+        super::gameinput::register_raw_mouse(target);
+    }
+    shown
 }
 
 /// Puts our procedure in front of the title's.
@@ -523,6 +564,7 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        super::gameinput::register_raw_mouse(hwnd);
     }
 }
 
@@ -532,6 +574,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_INPUT {
+        super::gameinput::raw_mouse_message(hwnd, lparam);
+    }
+    if matches!(
+        message,
+        wm::WM_ACTIVATE | wm::WM_SETFOCUS | wm::WM_KILLFOCUS
+    ) {
+        super::gameinput::focus_changed();
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -552,6 +603,7 @@ extern "system" fn window_proc(
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         let window = stand_in_of(hwnd);
         if message == wm::WM_NCDESTROY {
+            super::gameinput::forget_raw_mouse(hwnd);
             wm::RemovePropW(hwnd, TITLE_PROC);
             if !window.is_null() {
                 wm::RemovePropW(hwnd, STAND_IN);

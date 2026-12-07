@@ -388,6 +388,33 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(plan.source, game)
     }
 
+    func testVICTORYROOTSelectsTheOwnedRuntimeInsteadOfTheExternalCheckout() throws {
+        let plan = try VXPlay.plan(executable: game,
+                                   environment: ["VICTORY_ROOT": checkout.path],
+                                   log: log, lock: lock, quit: quit,
+                                   physicalMemory: 8 << 30,
+                                   home: root, fileManager: manager)
+        XCTAssertEqual(plan.root, checkout)
+        XCTAssertEqual(plan.script, script)
+        XCTAssertEqual(plan.wine, wine)
+        XCTAssertEqual(plan.workingDirectory, checkout)
+
+        let readiness = VXPlay.readiness(executable: game,
+                                         environment: ["VICTORY_ROOT": checkout.path],
+                                         physicalMemory: 8 << 30,
+                                         home: root, fileManager: manager)
+        XCTAssertTrue(readiness.isReady, readiness.summary)
+        XCTAssertEqual(readiness.items.first { $0.requirement == .script }?.detail, script.path)
+
+        let prepared = try VXPlay.preparePlay(executable: game,
+                                              environment: ["VICTORY_ROOT": checkout.path],
+                                              log: log, lock: lock, quit: quit,
+                                              physicalMemory: 8 << 30,
+                                              home: root, fileManager: manager)
+        XCTAssertEqual(prepared.root, checkout)
+        XCTAssertEqual(prepared.script, script)
+    }
+
     func testAMissingOrInvalidRuntimeManifestLeavesTheSkipSwitchesUnset() throws {
         let missing = try plan()
         XCTAssertFalse(missing.runtimePrebuilt)

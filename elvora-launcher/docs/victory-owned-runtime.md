@@ -25,7 +25,9 @@ The default source is the vendored checkout. To use that owned runtime from the 
 point `VICTORY_ROOT` at `third_party/victory-macos` (or update the external checkout's
 `tools/macos/victory.sh` first). An older external checkout does not understand the skip
 variables; `build-victory.sh` rejects it instead of running its launch path, so update that
-checkout before setting `VICTORY_SOURCE` to it. `VXRuntimeManager.inspect(root:)` verifies that record again before a launch,
+checkout before setting `VICTORY_SOURCE` to it. The mouse input added to the vendored runtime
+is available through the vendored `VICTORY_ROOT` path until the external checkout receives the
+same source update; a normal external-first launch does not select it automatically. `VXRuntimeManager.inspect(root:)` verifies that record again before a launch,
 including that its host matches the host the next launch would use. Only a verified
 record sets `VICTORY_SKIP_BUILD=1` and `VICTORY_RUNTIME_TARGET_DIR`; otherwise `victory.sh`
 builds normally. This avoids the runtime Cargo build invocation on every Play and falls back

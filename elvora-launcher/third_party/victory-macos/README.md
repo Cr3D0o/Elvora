@@ -230,6 +230,9 @@ ordinary release builds and require an explicit `1`; no diagnostics build is nee
 | `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `VICTORY_KEYS=30:Enter,35:X,2-120/1:Down` | presses keys at those seconds, focus or not: `<from>-<to>:<key>` holds the key that whole time, `/<every>[+<hold>]:<key>` presses it again every `<every>` seconds (each press `<hold>` long, 0.2 s by default, bounds in front, e.g. `2-200/3+2.5:Enter`); times are seconds, scientific notation included (`1e-3:Enter`) |
 | `VICTORY_KEYS_FILE=<path>` | one key name per line, each pressed 0.2 s once its line is newline-terminated, in order (`Add-Content <path> Enter`) |
+| `VICTORY_MOUSE=0` | disables the mouse device and the keyboard/mouse stand-in pad mapping; the keyboard remains |
+| `VICTORY_MOUSE_LOOK=0` | keeps the mouse device and buttons but stops mouse movement from driving the no-controller right stick |
+| `VICTORY_MOUSE_SENSITIVITY=0.02` | pixels per poll to right-stick units; finite values are clamped to 0.0001–1.0 |
 | `VICTORY_FRAME_HZ=60` | tests a 60 Hz frame interval for the runtime's flip events |
 | `VICTORY_CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |

@@ -160,6 +160,16 @@ Measured on an M1 Max with macOS 27.0 on 26 November 2026, with a wired Xbox 360
 
 Listing the adapter in `EnableHidraw` instead, without SDL, does not work. Wine's XInput reads only HID buttons 1 to 10, in DirectInput's order, and the D-pad only from a hat switch, while Apple's report descriptor puts the D-pad on buttons 12 to 15. The D-pad was lost, and Start, Back and the stick clicks were swapped.
 
+## Keyboard and mouse
+
+The keyboard has always been a GameInput device, and it drives a stand-in pad when no XInput controller is connected: `W/A/S/D` move, `I/J/K/L` move the camera, `Z` and `C` are the triggers, and `Q/E` are the shoulders. The full button table is in `FALLBACK_BUTTONS_QWERTY` (and `FALLBACK_BUTTONS_AZERTY` for `VICTORY_KEYBOARD_LAYOUT=azerty`).
+
+The mouse is now a GameInput mouse device with the documented v0 `GameInputMouseState` layout (40 bytes: buttons, then cumulative x/y position and wheel values). The host registers the title and stand-in windows for Windows Raw Input, whose device deltas keep working when the cursor is clamped at a screen edge. It only accumulates while this process owns the foreground window, and it resets on focus changes, so moving the pointer in the launcher or another app cannot swing the camera. If raw input registration fails under a particular Wine build, the host falls back to screen-cursor deltas and logs that mouse motion stops at the screen edge.
+
+While no XInput controller is connected, mouse movement also drives the stand-in pad's right stick, the left button drives the right trigger (fire), and the right button drives the left trigger (aim). The movement has a short decay so it survives a slow title frame, and has no effect while a controller is connected. Middle and extra buttons, and the wheel, stay on the direct GameInput mouse reading; they do not press arbitrary gamepad actions. The stand-in pad and direct mouse are both disabled while a world-frame input replay owns gameplay input. The direct device is authoritative for a title that polls it; the no-controller mapping exists for titles that consume the stand-in pad. A title that reads both surfaces must arbitrate them itself, as it would any two input devices.
+
+`VICTORY_MOUSE=0` disables all mouse input, `VICTORY_MOUSE_LOOK=0` disables only the camera fallback, and `VICTORY_MOUSE_SENSITIVITY=<value>` sets the pixels-per-poll conversion (default `0.02`, clamped to `0.0001`–`1.0`). Mouse input is not part of `VICTORY_INPUT_RECORD`; that trace remains pad and keyboard only.
+
 To avoid triggering `try_map_free_area` scans across host Metal mappings when running under an unpatched CrossOver build as well, `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB under Wine (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `VICTORY_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views request addresses at or above 2 TiB via `MapViewOfFile3`.
 
 ## Use D3DMetal 4.0 beta 3

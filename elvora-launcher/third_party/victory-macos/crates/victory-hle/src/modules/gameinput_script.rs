@@ -18,7 +18,7 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use super::gameinput::{KeyState, PadState, Source};
+use super::gameinput::{KeyState, MouseInput, PadState, Source};
 
 const PADS: usize = 4;
 
@@ -392,6 +392,15 @@ impl Source for ScriptedSource {
             rec.record_keys(wf, &keys);
         }
         keys
+    }
+
+    fn mouse(&mut self) -> Option<MouseInput> {
+        // A world-frame replay owns every gameplay input; a live mouse must not
+        // perturb a deterministic run through the camera fallback.
+        match &self.replay {
+            Some(_) => None,
+            None => self.inner.mouse(),
+        }
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -768,6 +777,7 @@ mod tests {
     struct MockHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<MouseInput>,
         scripted: Vec<KeyState>,
     }
 
@@ -779,6 +789,9 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn mouse(&mut self) -> Option<MouseInput> {
+            self.0.lock().unwrap().mouse
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
@@ -822,6 +835,32 @@ mod tests {
         drop(wrap_with_paths(source, Some(&replay), Some(&record)));
         assert_eq!(std::fs::read(&replay).unwrap(), trace);
         assert!(std::fs::read(&record).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_world_replay_disables_live_mouse_without_touching_the_live_source() {
+        let mouse = MouseInput {
+            state: crate::modules::gameinput::MouseState {
+                buttons: 1,
+                position_x: 7,
+                ..Default::default()
+            },
+            look_x: 0.5,
+            look_y: -0.5,
+        };
+        let host = Arc::new(Mutex::new(MockHost {
+            mouse: Some(mouse),
+            ..Default::default()
+        }));
+        let source = Box::new(MockSource(Arc::clone(&host)));
+        let mut live = ScriptedSource::with_fn(source, None, None, || 0);
+        assert_eq!(live.mouse(), Some(mouse));
+
+        let replay = Script::parse("{\"from\":1,\"to\":2,\"buttons\":16}\n").unwrap();
+        let source = Box::new(MockSource(Arc::clone(&host)));
+        let mut replayed = ScriptedSource::with_fn(source, Some(replay), None, || 1);
+        assert_eq!(replayed.mouse(), None);
+        assert_eq!(host.lock().unwrap().mouse, Some(mouse));
     }
 
     static TEST_WFRAME: AtomicU64 = AtomicU64::new(0);
@@ -973,6 +1012,7 @@ mod tests {
                 None,
             ],
             keys: vec![enter],
+            mouse: None,
             scripted: vec![enter],
         }));
 
