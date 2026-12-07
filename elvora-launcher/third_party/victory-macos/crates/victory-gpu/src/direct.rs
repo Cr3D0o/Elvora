@@ -2988,7 +2988,10 @@ mod tests {
         assert!(!decide(Some("0"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(32 * GIB)));
-        assert!(decide(Some("1"), Some(32 * GIB - 4096)), "a 32 GB Mac under Wine");
+        assert!(
+            decide(Some("1"), Some(32 * GIB - 4096)),
+            "a 32 GB Mac under Wine"
+        );
         assert!(
             !decide(Some("1"), Some(24 * GIB)),
             "24 GB Macs: GTA's 11.7 GB of heaps are wired"

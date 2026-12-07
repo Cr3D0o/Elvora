@@ -600,7 +600,6 @@ impl ID3DBlob_Impl for Blob_Impl {
 mod alias;
 pub mod archive;
 mod cache;
-pub mod queues;
 mod cmds;
 mod debug;
 mod draw;
@@ -623,6 +622,7 @@ pub mod patches;
 mod pipeline;
 mod private;
 mod prof;
+pub mod queues;
 mod recycle;
 mod repeat;
 mod residency;

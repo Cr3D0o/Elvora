@@ -19,8 +19,8 @@
 //! even when the title submits no further work.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark};
@@ -80,7 +80,9 @@ fn head_drained_fn() -> Option<HeadDrainedFn> {
         // SAFETY: valid module and NUL-terminated export name.
         let sym = unsafe { GetProcAddress(module, c"VictoryHeadDrained".as_ptr().cast()) }?;
         // SAFETY: exact `VictoryHeadDrained` ABI (`extern "system" fn() -> u64`).
-        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, HeadDrainedFn>(sym) })
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, HeadDrainedFn>(sym)
+        })
     })
 }
 
@@ -309,8 +311,7 @@ pub(crate) fn max_flights() -> usize {
 }
 
 #[cfg(test)]
-static TEST_MAX_FLIGHTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static TEST_MAX_FLIGHTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn with_max_flights<R>(limit: usize, f: impl FnOnce() -> R) -> R {
@@ -783,8 +784,7 @@ pub(crate) fn has_ahead_footprint() -> bool {
 pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
     AHEAD_OF.with(|w| {
         w.borrow().as_ref().is_some_and(|w| {
-            w.whole.contains(&copy)
-                || ranges.iter().any(|&(from, to)| w.overlaps(from, to))
+            w.whole.contains(&copy) || ranges.iter().any(|&(from, to)| w.overlaps(from, to))
         })
     })
 }
@@ -835,7 +835,9 @@ pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
 /// Whether `[from, to)` shares a byte with sorted, non-overlapping `spans`.
 fn spans_overlap(spans: &[(usize, usize)], from: usize, to: usize) -> bool {
     let i = spans.partition_point(|&(_, end)| end <= from);
-    spans.get(i).is_some_and(|&(start, _)| start < to && from < to)
+    spans
+        .get(i)
+        .is_some_and(|&(start, _)| start < to && from < to)
 }
 
 /// Lands a flight before texture staging reads bytes that its copy-back can
@@ -976,7 +978,9 @@ pub(crate) fn sync_early_enabled() -> bool {
     *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_SYNC_EARLY");
         if on {
-            tracing::info!("heap views synced while the last host submission runs (VICTORY_SYNC_EARLY=1)");
+            tracing::info!(
+                "heap views synced while the last host submission runs (VICTORY_SYNC_EARLY=1)"
+            );
         }
         on
     })
@@ -1038,7 +1042,9 @@ pub(crate) fn log_frame(frames: f64) {
         ms(worker),
         unasked + idle_preparing,
     );
-    let [early, early_us] = SYNCED_EARLY.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let [early, early_us] = SYNCED_EARLY
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
     if sync_early_enabled() {
         tracing::info!(
             "heap views synced while the last host submission ran, per frame: {:.1} syncs, {:.1} ms \
@@ -1057,7 +1063,13 @@ pub(crate) fn log_frame(frames: f64) {
              preparations right behind one {:.1}: behind one not quiet only for ranges/marks/BoP {:.1}; refreshing \
              nothing it declared {:.1}, nothing it wrote {:.1}, nothing a view write reaches {:.1}; could go ahead \
              by ranges {:.1} (if marks were known ahead {:.1})",
-            per(r[0]), per(r[1]), per(r[2]), per(r[3]), per(r[4]), per(r[5]), per(r[6]),
+            per(r[0]),
+            per(r[1]),
+            per(r[2]),
+            per(r[3]),
+            per(r[4]),
+            per(r[5]),
+            per(r[6]),
             per(p[Probe::Behind as usize]),
             per(p[Probe::RangesOnly as usize]),
             per(p[Probe::CleanKnown as usize]),
@@ -1103,7 +1115,6 @@ pub(crate) fn log_frame(frames: f64) {
         }
     }
 }
-
 
 /// Why a landed flight was not quiet at landing, as bits of the probe below.
 #[derive(Clone, Copy)]
@@ -1173,7 +1184,8 @@ struct Landed {
 /// [`probe_marked`] (one landing at a time, under `Host::submitted`).
 /// Title ranges as start and length.
 type Spans = Vec<(usize, usize)>;
-static PROBE_SINK: std::sync::Mutex<(Spans, Spans)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+static PROBE_SINK: std::sync::Mutex<(Spans, Spans)> =
+    std::sync::Mutex::new((Vec::new(), Vec::new()));
 static LAST_LANDED: std::sync::Mutex<Option<Landed>> = std::sync::Mutex::new(None);
 
 thread_local! {
@@ -1205,14 +1217,22 @@ pub(crate) fn probe_landing_starts() {
 /// shaders declared, or a bottom-of-pipe write.
 pub(crate) fn probe_wrote(address: usize, len: usize) {
     if prep_ahead_enabled() {
-        PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()).0.push((address, len));
+        PROBE_SINK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push((address, len));
     }
 }
 
 /// The landing writes back a page shaders marked.
 pub(crate) fn probe_marked(address: usize, len: usize) {
     if prep_ahead_enabled() {
-        PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()).1.push((address, len));
+        PROBE_SINK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .push((address, len));
     }
 }
 
@@ -1247,12 +1267,14 @@ fn probe_compare(landed: &Landed, asked: &[(usize, usize, usize)]) {
         == 0;
     let mut refreshed: Vec<(usize, usize)> = asked.iter().map(|&(_, a, n)| (a, n)).collect();
     let clean_known = !overlaps(&mut refreshed, &mut landed.wrote.clone());
-    let mut actual: Vec<(usize, usize)> = landed.wrote.iter().chain(&landed.marked).copied().collect();
+    let mut actual: Vec<(usize, usize)> =
+        landed.wrote.iter().chain(&landed.marked).copied().collect();
     let clean_actual = !overlaps(&mut refreshed, &mut actual);
-    let clean_bound = clean_known && (!bit(N::Marks) || {
-        let owners = crate::shadow::mark_owners();
-        !asked.iter().any(|(copy, ..)| owners.contains(copy))
-    });
+    let clean_bound = clean_known
+        && (!bit(N::Marks) || {
+            let owners = crate::shadow::mark_owners();
+            !asked.iter().any(|(copy, ..)| owners.contains(copy))
+        });
     let count = |p: Probe, on: bool| {
         if on {
             PROBE[p as usize].fetch_add(1, Ordering::Relaxed);
@@ -1422,7 +1444,9 @@ impl Host {
             self.prepare_submission(next, slot, &run_refs, &barrier_before, false)
         };
         if probing {
-            let asked = PROBE_ASKED.with(|p| p.borrow_mut().take()).unwrap_or_default();
+            let asked = PROBE_ASKED
+                .with(|p| p.borrow_mut().take())
+                .unwrap_or_default();
             let landed = LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()).take();
             // Only right behind the flight that landed last, with nothing
             // submitted between.
@@ -1450,7 +1474,11 @@ impl Host {
         let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
         if mark.is_none() || still_behind {
-            let why = if mark.is_none() { LeftOut::NoMark } else { LeftOut::Behind };
+            let why = if mark.is_none() {
+                LeftOut::NoMark
+            } else {
+                LeftOut::Behind
+            };
             super::calls::splits_left_out(why, native_boundaries.len());
             native_boundaries.clear();
         }
@@ -1611,7 +1639,9 @@ impl Host {
         };
         {
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            debug_assert!(state.flights.len() < limit && (state.flights.is_empty() || still_behind));
+            debug_assert!(
+                state.flights.len() < limit && (state.flights.is_empty() || still_behind)
+            );
             if let Some(free) = state.free_since.take() {
                 let (unasked, preparing) = idle_split(free, asked, launched);
                 add_step(Step::IdleUnasked, unasked);
@@ -1665,7 +1695,10 @@ impl Host {
     /// Notes that a synchronous submission left the host GPU free at `at`,
     /// for the next flight's idle time.
     pub(super) fn note_gpu_free(&self, at: std::time::Instant) {
-        self.flight.lock().unwrap_or_else(|e| e.into_inner()).free_since = Some(at);
+        self.flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_since = Some(at);
     }
 
     /// Whether a flight is currently in the air or landing.
@@ -1758,8 +1791,10 @@ impl Host {
                 let done = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 if let Some((reason, started)) = _reason.zip(started) {
-                    AHEAD_WAIT_US[reason as usize]
-                        .fetch_add(done.duration_since(started).as_micros() as u64, Ordering::Relaxed);
+                    AHEAD_WAIT_US[reason as usize].fetch_add(
+                        done.duration_since(started).as_micros() as u64,
+                        Ordering::Relaxed,
+                    );
                 }
                 done
             } else {
@@ -1801,7 +1836,10 @@ impl Host {
             // first, as the probe that follows submits behind it.
             let newest = {
                 let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                state.flights.back().map(|f| (f.is_async, f.queue_fence_value))
+                state
+                    .flights
+                    .back()
+                    .map(|f| (f.is_async, f.queue_fence_value))
             };
             if let Some((is_async, v)) = newest {
                 wait_all_launched();
@@ -1848,7 +1886,10 @@ impl Host {
 
         let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
         if probe || land_why {
-            let mut reasons = flight.segments.iter().fold(0, |b, s| b | s.not_quiet_reasons());
+            let mut reasons = flight
+                .segments
+                .iter()
+                .fold(0, |b, s| b | s.not_quiet_reasons());
             if flight.uploads.is_some() {
                 reasons |= 1 << NotQuiet::Uploads as u8;
             }
@@ -1863,8 +1904,12 @@ impl Host {
                 }
                 let (wrote, marked) =
                     std::mem::take(&mut *PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()));
-                *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Landed { fence: done, reasons, wrote, marked });
+                *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Landed {
+                    fence: done,
+                    reasons,
+                    wrote,
+                    marked,
+                });
             }
         }
 
@@ -1922,7 +1967,12 @@ fn spawn_flight_worker() {
                 // `Host::submitted`, ensuring `victory-launch` already signaled it.
                 wait_until_launched(fence_value);
                 if waited {
-                    host.wait_for_queue_on_event(is_async, host.flight_event, queue_fence_value, 250);
+                    host.wait_for_queue_on_event(
+                        is_async,
+                        host.flight_event,
+                        queue_fence_value,
+                        250,
+                    );
                 }
                 let gpu_done = std::time::Instant::now();
                 #[cfg(test)]
@@ -1974,13 +2024,7 @@ mod tests {
         let q = crate::queue::create_direct_for_test();
         let mut f = std::ptr::null();
         assert_eq!(
-            crate::fence::create(
-                std::ptr::null(),
-                0,
-                0,
-                &crate::fence::FENCE_IIDS[0],
-                &mut f
-            ),
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f),
             S_OK
         );
         (q, f)
@@ -2116,7 +2160,10 @@ mod tests {
             "BoP writes must run after defer_after"
         );
         // SAFETY: flight has landed and fence reached 7.
-        assert_eq!(unsafe { (&raw const bop_word).read_volatile() }, 0x1234_5678);
+        assert_eq!(
+            unsafe { (&raw const bop_word).read_volatile() },
+            0x1234_5678
+        );
         assert_eq!(title_buf[0], 0xCAFE_BABE);
         assert!(!host.has_in_flight());
     }
@@ -2194,13 +2241,7 @@ mod tests {
 
             let seg1 = Arc::new(host.new_list().expect("seg1"));
             shadow.refresh(&seg1, title_addr, 64);
-            seg1.copy_buffer(
-                &out1_buf,
-                0,
-                &shadow.buffer,
-                shadow.offset(title_addr),
-                4,
-            );
+            seg1.copy_buffer(&out1_buf, 0, &shadow.buffer, shadow.offset(title_addr), 4);
             seg1.keep(&out1_buf);
             HostCommands::close(&*seg1);
 
@@ -2216,13 +2257,7 @@ mod tests {
 
             let seg2 = Arc::new(host.new_list().expect("seg2"));
             shadow.refresh(&seg2, title_addr, 64);
-            seg2.copy_buffer(
-                &out2_buf,
-                0,
-                &shadow.buffer,
-                shadow.offset(title_addr),
-                4,
-            );
+            seg2.copy_buffer(&out2_buf, 0, &shadow.buffer, shadow.offset(title_addr), 4);
             seg2.keep(&out2_buf);
             HostCommands::close(&*seg2);
 
@@ -2331,9 +2366,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         _worker.step_heap(title_heap);
         assert!(crate::heap_worker::has_ready());
 
-        let (root, pso) =
-            crate::compute::pipeline(SHADER, s!("flight_worker"), 0, &[Param::Table(&[uav(0, 1), srv(0, 1)])])
-                .unwrap();
+        let (root, pso) = crate::compute::pipeline(
+            SHADER,
+            s!("flight_worker"),
+            0,
+            &[Param::Table(&[uav(0, 1), srv(0, 1)])],
+        )
+        .unwrap();
         let seg = Arc::new(host.new_list().unwrap());
         seg.set_descriptor_heaps(&[&heap_host.heap]);
         seg.set_compute_root_signature(&root);
@@ -2380,7 +2419,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let free = Instant::now();
         let ms = Duration::from_millis;
         assert_eq!(idle_split(free, free + ms(5), free + ms(8)), (ms(5), ms(3)));
-        assert_eq!(idle_split(free + ms(4), free, free + ms(10)), (ms(0), ms(6)));
+        assert_eq!(
+            idle_split(free + ms(4), free, free + ms(10)),
+            (ms(0), ms(6))
+        );
         assert_eq!(idle_split(free, free, free), (ms(0), ms(0)));
     }
 
@@ -2415,7 +2457,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         queue_execute(q, &[list]);
         queue_signal(q, f, 1);
 
-        assert_eq!(crate::fence::value(f), 0, "the fence moved before the work ran");
+        assert_eq!(
+            crate::fence::value(f),
+            0,
+            "the fence moved before the work ran"
+        );
         assert!(ran_on.lock().unwrap().is_none(), "the held work ran");
         // D3D12 lets a submitted list be reset at once.
         reset_title_list(list, alloc);
@@ -2429,7 +2475,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: the fence reached 1, so the write landed before it.
         assert_eq!(unsafe { (&raw const word).read_volatile() }, 0x5eed);
         let thread = ran_on.lock().unwrap().expect("the work ran");
-        assert_ne!(thread, std::thread::current().id(), "host work ran on the title's thread");
+        assert_ne!(
+            thread,
+            std::thread::current().id(),
+            "host work ran on the title's thread"
+        );
         let (flights, _) = take_flight_times();
         assert!(flights >= 1, "the flight was not counted");
     }
@@ -2546,7 +2596,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         assert_eq!((crate::fence::value(fa), crate::fence::value(fb)), (0, 0));
         // SAFETY: plain reads of words the landings write.
-        let words = || unsafe { ((&raw const a_word).read_volatile(), (&raw const b_word).read_volatile()) };
+        let words = || unsafe {
+            (
+                (&raw const a_word).read_volatile(),
+                (&raw const b_word).read_volatile(),
+            )
+        };
         assert_eq!(words(), (0, 0), "held work wrote before its wait held");
         flag.store(1, Ordering::Release);
         let start = Instant::now();
@@ -2559,7 +2614,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!(words(), (1, 2), "a fence moved before its queue's writes");
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "the waiting queue's work did not run");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the waiting queue's work did not run"
+            );
             std::thread::yield_now();
         }
     }
@@ -2659,10 +2717,16 @@ void main(uint3 id : SV_DispatchThreadID) {
         loop {
             let (b, a) = (crate::fence::value(f2), crate::fence::value(f1));
             if b >= 1 {
-                assert_eq!(a, 1, "the newer flight's fence moved before the older one's");
+                assert_eq!(
+                    a, 1,
+                    "the newer flight's fence moved before the older one's"
+                );
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "the flights did not land");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the flights did not land"
+            );
             std::thread::yield_now();
         }
         // SAFETY: both flights have landed.
@@ -2722,15 +2786,26 @@ void main(uint3 id : SV_DispatchThreadID) {
         seg2.close();
         host.execute_flight1(vec![seg2], vec![]);
         let after = ahead_counts();
-        assert_eq!(after[0], before[0], "prepared behind a flight that writes back");
+        assert_eq!(
+            after[0], before[0],
+            "prepared behind a flight that writes back"
+        );
         let taken = after[2 + Early::NotQuiet as usize] - before[2 + Early::NotQuiet as usize] == 1;
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
         // SAFETY: both flights have landed.
         unsafe {
-            assert_eq!(title_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
-            assert_eq!(out2_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the refresh overwrote it");
+            assert_eq!(
+                title_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the GPU's write went back"
+            );
+            assert_eq!(
+                out2_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the refresh overwrote it"
+            );
         }
         drop(shadow);
         // Not freed: the next attempt gets other memory. Freed here, its host
@@ -2812,7 +2887,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     /// A list whose shader-like copy writes `value` into the first word of
     /// `shadow`'s copy of `at`, declared as a GPU write (it goes back).
-    fn writes_back(host: &Host, shadow: &Arc<crate::shadow::Shadow>, at: u64, value: u32) -> Arc<HostList> {
+    fn writes_back(
+        host: &Host,
+        shadow: &Arc<crate::shadow::Shadow>,
+        at: u64,
+        value: u32,
+    ) -> Arc<HostList> {
         let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
         // SAFETY: mapped 64-byte upload buffer.
         unsafe { src_ptr.cast::<u32>().write_volatile(value) };
@@ -2902,7 +2982,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         until_taken(|| texture_upload_dependency_once(host, prep_ranges, memory));
     }
 
-    fn texture_upload_dependency_once(host: &Host, prep_ranges: bool, memory: TextureMemory) -> bool {
+    fn texture_upload_dependency_once(
+        host: &Host,
+        prep_ranges: bool,
+        memory: TextureMemory,
+    ) -> bool {
         use crate::compute::{Param, srv};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -3000,7 +3084,10 @@ void main() {
         // SAFETY: a live upload allocation, buffer, and shader-visible heap.
         let (out_va, heap_start) = unsafe {
             upload_ptr.cast::<u32>().write(NEW);
-            (out.GetGPUVirtualAddress(), heap.GetGPUDescriptorHandleForHeapStart())
+            (
+                out.GetGPUVirtualAddress(),
+                heap.GetGPUDescriptorHandleForHeapStart(),
+            )
         };
         writer_host.copy_buffer(
             &shadow.buffer,
@@ -3039,7 +3126,11 @@ void main() {
             crate::object::release_ref(object);
         }
         assert_eq!(title_word, NEW, "submission N copied its write back");
-        let expected = if memory == TextureMemory::Disjoint { OLD } else { NEW };
+        let expected = if memory == TextureMemory::Disjoint {
+            OLD
+        } else {
+            NEW
+        };
         assert_eq!(sampled, expected, "submission N+1 sampled the wrong texel");
         !prep_ranges || (behind && (memory != TextureMemory::Disjoint || launched_behind))
     }
@@ -3176,7 +3267,11 @@ void main() {
         queue_execute(q, &[warmup]);
         crate::queue::drain_submit(crate::queue::Why::Present);
         // SAFETY: warmup completed.
-        assert_eq!(unsafe { mapped.cast::<u32>().read() }, OLD, "warmup sampled OLD");
+        assert_eq!(
+            unsafe { mapped.cast::<u32>().read() },
+            OLD,
+            "warmup sampled OLD"
+        );
 
         let (alloc_n, writer) = make_title_list();
         let (alloc_next, reader) = make_title_list();
@@ -3292,8 +3387,16 @@ void main() {
         host.finish_flight_now();
         // SAFETY: both flights have landed.
         unsafe {
-            assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
-            assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x2222_0002, "the refresh read the title's write");
+            assert_eq!(
+                a_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the GPU's write went back"
+            );
+            assert_eq!(
+                out_ptr.cast::<u32>().read_volatile(),
+                0x2222_0002,
+                "the refresh read the title's write"
+            );
         }
         taken
     }
@@ -3328,14 +3431,25 @@ void main() {
         host.execute_flight1(vec![reads(host, &a_copy, a, &out)], vec![]);
         let after = ahead_counts();
         let taken = after[0] - before[0] == 1 && after[overlap] - before[overlap] == 1;
-        assert_eq!(after[1], before[1], "launched behind a flight writing what it refreshed");
+        assert_eq!(
+            after[1], before[1],
+            "launched behind a flight writing what it refreshed"
+        );
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
         // SAFETY: both flights have landed.
         unsafe {
-            assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
-            assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the refresh overwrote it");
+            assert_eq!(
+                a_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the GPU's write went back"
+            );
+            assert_eq!(
+                out_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the refresh overwrote it"
+            );
             assert_eq!(a_ptr.add(32).cast::<u32>().read_volatile(), 0x3333_0003);
         }
         taken
@@ -3367,13 +3481,19 @@ void main() {
         host.execute_flight1(vec![seg2], vec![]);
         let after = ahead_counts();
         let early = |e: Early| after[2 + e as usize] - before[2 + e as usize];
-        assert_eq!(after[1], before[1], "launched while the first was in the air");
+        assert_eq!(
+            after[1], before[1],
+            "launched while the first was in the air"
+        );
         let taken = after[0] - before[0] == 1 && early(Early::Marks) == 1;
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
         // SAFETY: the flights have landed.
-        assert_eq!(unsafe { out2_ptr.cast::<u32>().read_volatile() }, 0x3333_0003);
+        assert_eq!(
+            unsafe { out2_ptr.cast::<u32>().read_volatile() },
+            0x3333_0003
+        );
         taken
     }
 
@@ -3404,7 +3524,10 @@ void main() {
         host.execute_flight1(vec![seg2], vec![]);
         let after = ahead_counts();
         let early = |e: Early| after[2 + e as usize] - before[2 + e as usize];
-        assert_eq!(after[1], before[1], "launched behind the flight with a title copy");
+        assert_eq!(
+            after[1], before[1],
+            "launched behind the flight with a title copy"
+        );
         let taken = after[0] - before[0] == 1 && early(Early::TitleCopy) == 1;
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
@@ -3432,9 +3555,17 @@ void main() {
         let _mode = ModeGuard::with_prep_ahead(true, false, true);
         let layout = std::alloc::Layout::from_size_align(1 << 16, 1 << 16).unwrap();
         // SAFETY: valid layouts; freed at the end.
-        let (a_ptr, b_ptr) = unsafe { (std::alloc::alloc_zeroed(layout), std::alloc::alloc_zeroed(layout)) };
+        let (a_ptr, b_ptr) = unsafe {
+            (
+                std::alloc::alloc_zeroed(layout),
+                std::alloc::alloc_zeroed(layout),
+            )
+        };
         let (a, b) = (a_ptr as u64, b_ptr as u64);
-        let (sa, sb) = (crate::shadow::find(a, 4096).expect("a"), crate::shadow::find(b, 4096).expect("b"));
+        let (sa, sb) = (
+            crate::shadow::find(a, 4096).expect("a"),
+            crate::shadow::find(b, 4096).expect("b"),
+        );
         let (src, _) = host.upload_buffer(64).expect("upload buffer");
         let slot = |s: Probe| s as usize;
         // One round: a flight writing `a`, then one refreshing `refreshed`
@@ -3455,8 +3586,13 @@ void main() {
             host.execute_flight1(vec![seg2], vec![]);
             host.finish_flight_now();
             let after = probe_counts();
-            [Probe::Behind, Probe::RangesOnly, Probe::CleanKnown, Probe::Ceiling]
-                .map(|p| after[slot(p)] - before[slot(p)])
+            [
+                Probe::Behind,
+                Probe::RangesOnly,
+                Probe::CleanKnown,
+                Probe::Ceiling,
+            ]
+            .map(|p| after[slot(p)] - before[slot(p)])
         };
         // Another test's flight landing between the two (the last landed is
         // the process's) leaves a round uncompared: it runs again.
@@ -3467,7 +3603,10 @@ void main() {
                 .expect("another test's flight landed between the two every time")
         };
         let [_, ranges, clean, ceiling] = compared(b, &sb);
-        assert_eq!(ranges, 1, "compared behind a flight with declared writes only");
+        assert_eq!(
+            ranges, 1,
+            "compared behind a flight with declared writes only"
+        );
         assert_eq!((clean, ceiling), (1, 1), "another copy: could go ahead");
         let [_, _, clean, ceiling] = compared(a, &sa);
         assert_eq!((clean, ceiling), (0, 0), "the range it wrote: could not");
@@ -3492,7 +3631,10 @@ void main() {
         if let Some(mapped) = mapping_tests::remap(to, from, len, fence) {
             return mapped;
         }
-        MAPPED.lock().unwrap().push((to, crate::fence::value(fence)));
+        MAPPED
+            .lock()
+            .unwrap()
+            .push((to, crate::fence::value(fence)));
         true
     }
 
@@ -3524,14 +3666,23 @@ void main() {
         queue_execute(q, &[la]);
         queue_signal(q, f, 1);
         let destination = 0x7_1234_0000;
-        assert_eq!(crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1, 0), S_OK);
-        assert!(MAPPED.lock().unwrap().is_empty(), "mapped ahead of the work its queue holds");
+        assert_eq!(
+            crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1, 0),
+            S_OK
+        );
+        assert!(
+            MAPPED.lock().unwrap().is_empty(),
+            "mapped ahead of the work its queue holds"
+        );
         close_title_list(lb);
         queue_execute(q, &[lb]);
         queue_signal(q, f, 2);
 
         flag.store(1, Ordering::Release);
-        assert!(wait_fence(f, 2, Duration::from_secs(5)), "the queue's work did not run");
+        assert!(
+            wait_fence(f, 2, Duration::from_secs(5)),
+            "the queue's work did not run"
+        );
         assert_eq!(*MAPPED.lock().unwrap(), [(destination, 1)]);
     }
 
@@ -3605,12 +3756,18 @@ void main() {
                 "async compute queue must finish independently while direct queue is gated"
             );
             // SAFETY: async_target fence completed, so out_b is written.
-            assert_eq!(unsafe { out_b_ptr.cast::<u32>().read_volatile() }, 0x7777_0007);
+            assert_eq!(
+                unsafe { out_b_ptr.cast::<u32>().read_volatile() },
+                0x7777_0007
+            );
 
             gate.open();
             host.finish_flight_now();
             // SAFETY: both flights landed.
-            assert_eq!(unsafe { out_a_ptr.cast::<u32>().read_volatile() }, 0x1111_0001);
+            assert_eq!(
+                unsafe { out_a_ptr.cast::<u32>().read_volatile() },
+                0x1111_0001
+            );
         });
     }
 
@@ -3629,7 +3786,10 @@ void main() {
             let barriers_idx = 2 + Early::Barriers as usize;
 
             TEST_PAUSE_LANDING.store(true, Ordering::Release);
-            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![false]);
+            host.execute_flight1(
+                vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)],
+                vec![false],
+            );
             // SAFETY: valid title memory.
             unsafe { b_ptr.cast::<u32>().write_volatile(0x4444_0004) };
             let seg2a = Arc::new(host.new_list().expect("list 2a"));
@@ -3761,9 +3921,8 @@ void main() {
             host.execute_flight1(vec![seg2], vec![]);
 
             let after = ahead_counts();
-            let taken = after[0] - before[0] == 1
-                && after[1] - before[1] == 1
-                && flights_in_air(host) == 2;
+            let taken =
+                after[0] - before[0] == 1 && after[1] - before[1] == 1 && flights_in_air(host) == 2;
 
             TEST_PAUSE_LANDING.store(false, Ordering::Release);
             host.finish_flight_now();

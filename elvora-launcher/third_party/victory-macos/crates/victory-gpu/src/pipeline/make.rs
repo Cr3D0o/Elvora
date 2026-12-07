@@ -90,6 +90,10 @@ pub(crate) struct Pending {
     ahead_started: AtomicBool,
     ahead_counted: AtomicBool,
     ahead_reused: AtomicBool,
+    /// One-shot latches for a pipeline refused admission once, so repeated
+    /// `SetPipelineState` calls do not inflate the skipped/paused counters.
+    ahead_skipped: AtomicBool,
+    ahead_paused: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// A runtime policy that permanently omits this title pipeline before
     /// any early or first-use queue can start it.
@@ -217,6 +221,8 @@ impl Pending {
             ahead_started: AtomicBool::new(false),
             ahead_counted: AtomicBool::new(false),
             ahead_reused: AtomicBool::new(false),
+            ahead_skipped: AtomicBool::new(false),
+            ahead_paused: AtomicBool::new(false),
             made,
             compile_omission: None,
             refusal: OnceLock::new(),
@@ -507,6 +513,17 @@ static AHEAD_PAUSED: AtomicU64 = AtomicU64::new(0);
 /// when the job is admitted and released when a worker starts it.
 static AHEAD_WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Test-only override for `ahead_on`, whose real switch is read once per
+/// process. No other pipeline test calls `ahead`, so this latch is private
+/// to [`an_ahead_job_is_admitted_started_and_counted_once`].
+#[cfg(test)]
+static AHEAD_TEST_FORCE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn force_ahead_for_test(on: bool) {
+    AHEAD_TEST_FORCE.store(on, Ordering::Relaxed);
+}
+
 /// The bounded ahead queue's admitted-but-not-started jobs, or a skipped
 /// admission. A pure form of the decision so the safety limits are testable
 /// without touching a device or the filesystem.
@@ -528,7 +545,11 @@ fn ahead_admission(paused: bool, waiting: u64, limit: u64) -> AheadAdmission {
 }
 
 /// `VICTORY_PIPELINE_AHEAD=1`.
-fn ahead_on() -> bool {
+pub(crate) fn ahead_on() -> bool {
+    #[cfg(test)]
+    if AHEAD_TEST_FORCE.load(Ordering::Relaxed) {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_PIPELINE_AHEAD");
@@ -682,11 +703,15 @@ pub(crate) fn ahead(p: &Arc<Pending>) {
         ahead_max(),
     ) {
         AheadAdmission::Paused => {
-            AHEAD_PAUSED.fetch_add(1, Ordering::Relaxed);
+            if !p.ahead_paused.swap(true, Ordering::Relaxed) {
+                AHEAD_PAUSED.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         AheadAdmission::Full => {
-            AHEAD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            if !p.ahead_skipped.swap(true, Ordering::Relaxed) {
+                AHEAD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         AheadAdmission::Admit => {}
@@ -1498,6 +1523,52 @@ mod tests {
         release_ahead_slot();
         assert_eq!(AHEAD_WAITING.load(Ordering::Relaxed), before);
         p.ahead_admitted.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn an_ahead_job_is_admitted_started_and_counted_once() {
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash: "abcdef0123456789".into(),
+            full_hash: [0; 32],
+            size: 4,
+            container: std::sync::Mutex::new(vec![1, 2, 3, 4]),
+            translated: OnceLock::new(),
+            spilled: OnceLock::new(),
+        });
+        let p = Arc::new(Pending::new(
+            vec![shader],
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        ));
+        let admitted_before = AHEAD.load(Ordering::Relaxed);
+        force_ahead_for_test(true);
+        ahead(&p);
+        force_ahead_for_test(false);
+        assert_eq!(AHEAD.load(Ordering::Relaxed), admitted_before + 1);
+        assert!(p.ahead_admitted.load(Ordering::Relaxed));
+
+        // The worker releases the reserved slot when it starts, not when the
+        // job was queued; the pipeline is made or refused, never left queued.
+        let started = Instant::now();
+        while p.made.get().is_none()
+            || !p.ahead_counted.load(Ordering::Relaxed)
+        {
+            if started.elapsed() >= Duration::from_secs(10) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(p.made.get().is_some());
+        // Other pipeline tests use the same process-wide counters, so assert this pipeline's
+        // one-shot latches rather than a global delta. The worker's own `make` sets both.
+        assert!(p.ahead_started.load(Ordering::Relaxed));
+        assert!(p.ahead_counted.load(Ordering::Relaxed));
+
+        // A second title-set call for the same pipeline adds no second job.
+        ahead(&p);
+        assert_eq!(AHEAD.load(Ordering::Relaxed), admitted_before + 1);
     }
 
     #[test]

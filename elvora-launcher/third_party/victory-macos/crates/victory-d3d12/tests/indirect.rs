@@ -381,7 +381,10 @@ fn an_indirect_dispatch_waits_for_a_barrier_only_where_one_came() {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let shared = env("VICTORY_D3D12_DISPATCH_BARRIERS") == "d3d12"
         && env("VICTORY_D3D12_INDIRECT_ENCODERS") == "0"
-        && !matches!(env("VICTORY_D3D12_ENCODER_ORDER").as_str(), "d3d12" | "none")
+        && !matches!(
+            env("VICTORY_D3D12_ENCODER_ORDER").as_str(),
+            "d3d12" | "none"
+        )
         && env("VICTORY_D3D12_INDIRECT") != "cpu"
         && env("VICTORY_D3D12_SYNC") != "1";
     let scope = env("VICTORY_D3D12_INDIRECT_SCOPE") == "1";

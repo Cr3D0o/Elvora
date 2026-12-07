@@ -18,17 +18,17 @@
 
 #[cfg(windows)]
 mod alias;
-pub mod bench;
-#[cfg(windows)]
-mod back_split;
-mod refresh_split;
-mod mem_census;
-#[cfg(windows)]
-mod backend;
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod ambient_estimate;
+#[cfg(windows)]
+mod back_split;
+#[cfg(windows)]
+mod backend;
+pub mod bench;
+mod mem_census;
+mod refresh_split;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ambient_estimate_set;
@@ -44,15 +44,15 @@ mod slot_group;
 #[cfg(any(windows, test))]
 mod slot_set;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
-mod slot_table;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(any(windows, test))]
+mod slot_table;
 // Plain std, so its tests run everywhere.
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
-mod capture_after;
 #[cfg(any(windows, test))]
 mod caption;
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+mod capture_after;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod census_fast;
@@ -83,20 +83,20 @@ mod fresh;
 // The word table and counts are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod guard_fast;
-#[cfg(windows)]
-mod heap_worker;
-#[cfg(any(windows, test))]
-mod heap_fit;
 #[cfg(any(windows, test))]
 mod hdr_probe;
+#[cfg(any(windows, test))]
+mod heap_fit;
+#[cfg(windows)]
+mod heap_worker;
 mod hold;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod indirect;
+#[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) mod metal;
-#[cfg(windows)]
-mod indirect;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod land_why;
@@ -113,11 +113,11 @@ pub mod object;
 pub mod pipeline;
 // The title's descriptor record writers mark their slots
 // (`VICTORY_DESCRIPTOR_STORES`, off by default).
-#[cfg(windows)]
-pub mod port_descriptors;
 pub mod pipeline_filter;
 #[cfg(windows)]
 mod placement;
+#[cfg(windows)]
+pub mod port_descriptors;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
@@ -136,6 +136,8 @@ mod recent;
 pub mod replay;
 pub mod resource;
 // Plain std, so its tests run everywhere.
+#[cfg(windows)]
+mod direct;
 #[cfg(any(windows, test))]
 mod refresh_kinds;
 #[cfg(any(windows, test))]
@@ -147,13 +149,9 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+pub mod signature;
 #[cfg(any(windows, test))]
 mod slow_frames;
-#[cfg(windows)]
-mod tiled;
-#[cfg(windows)]
-mod direct;
-pub mod signature;
 mod switch;
 #[cfg(windows)]
 mod tdr;
@@ -161,6 +159,8 @@ mod tdr;
 mod texback;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod tiled;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod timing_cuts;
@@ -172,9 +172,9 @@ mod title_split;
 pub mod cores;
 // The Mac's kernel asked from inside the process: its cores by perf level
 // and each thread's time on them (`VICTORY_CORES`).
-pub mod darwin;
 #[cfg(windows)]
 mod census;
+pub mod darwin;
 #[cfg(windows)]
 mod twin;
 #[cfg(windows)]
@@ -197,9 +197,11 @@ pub use copystat::CountingAlloc;
 #[global_allocator]
 static TEST_ALLOC: victory_alloc::Alloc = victory_alloc::Alloc;
 #[cfg(windows)]
-pub use alias::{Unaliased, alias_region, enabled as alias_buffers, note_unaliased, unalias_region};
-#[cfg(windows)]
 pub use alias::{PhysicalHeap, Tile, physical_heap, physical_tiles};
+#[cfg(windows)]
+pub use alias::{
+    Unaliased, alias_region, enabled as alias_buffers, note_unaliased, unalias_region,
+};
 #[cfg(windows)]
 pub use direct::{
     back as direct_back, decommitting as direct_decommitting, foreign as direct_foreign,

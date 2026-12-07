@@ -353,7 +353,10 @@ impl Shader {
 fn thread_cpu() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let mut t = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
     let [created, exited, kernel, user] = &mut t;
     // SAFETY: four times of our own thread into our own variables.
     unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user) };
@@ -379,7 +382,10 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
 #[cfg(windows)]
 fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
     let (host, cached) = crate::shader_cache::host_shader_meeting_first_lanes(container);
-    (host.and_then(|host| with_resources(container, host, cached)), cached)
+    (
+        host.and_then(|host| with_resources(container, host, cached)),
+        cached,
+    )
 }
 
 #[cfg(windows)]
@@ -903,11 +909,7 @@ fn build_linked_pair(
     let pixel_bytes = ps.map(Shader::container_bytes);
     let mut options = crate::shader_cache::runtime_options();
     options.per_vertex_center = per_vertex_center;
-    match victory_shader::emit::translate_linked(
-        &mesh_bytes,
-        pixel_bytes.as_deref(),
-        options,
-    ) {
+    match victory_shader::emit::translate_linked(&mesh_bytes, pixel_bytes.as_deref(), options) {
         Ok((ms_host, ps_host)) => {
             let ms_bytes = metal_mesh_output_bytes(&ms_host.dxil);
             let ms_t = ms.translated()?;
@@ -982,8 +984,7 @@ pub(crate) fn translate_pixel_center(ps: &Shader) -> Option<Arc<Shader>> {
             Ok(host) => {
                 let ps_t = ps.translated()?;
                 let used = ps_t.used.clone();
-                let (used_written, write_unknown) =
-                    (ps_t.used_written.clone(), ps_t.write_unknown);
+                let (used_written, write_unknown) = (ps_t.used_written.clone(), ps_t.write_unknown);
                 tracing::info!(
                     pixel = %ps.hash,
                     "pixel shader re-translated with center-interpolated per-vertex fallback for mesh pipeline"
@@ -1074,7 +1075,9 @@ pub(crate) fn set_on_a_list(this: This) {
         return;
     }
     // (One a policy filters out is "made" from its creation: nothing starts.)
-    make::ahead(&pipeline(this).host);
+    if make::ahead_on() {
+        make::ahead(&pipeline(this).host);
+    }
 }
 
 /// The host pipeline of a title pipeline; `None` if it is skipped, one of its
@@ -1118,7 +1121,9 @@ pub(crate) fn no_draws() -> bool {
     *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_NO_DRAWS");
         if on {
-            tracing::warn!("VICTORY_NO_DRAWS=1: no pipelines, no shaders, nothing of the title drawn");
+            tracing::warn!(
+                "VICTORY_NO_DRAWS=1: no pipelines, no shaders, nothing of the title drawn"
+            );
         }
         on
     })
@@ -1176,7 +1181,11 @@ pub(crate) fn ray_pass_left_out(this: This) -> bool {
 /// ([`crate::ambient`]): bits, 0 for nothing.
 #[cfg(windows)]
 pub(crate) fn ambient_role(this: This) -> u8 {
-    if this.is_null() { 0 } else { pipeline(this).ambient }
+    if this.is_null() {
+        0
+    } else {
+        pipeline(this).ambient
+    }
 }
 
 /// A title DLL was mapped at `base`, `size` bytes (the acceleration-
@@ -1284,7 +1293,10 @@ fn note_leave_out(hash: &str, container: &[u8]) {
         .find(|n| container.windows(n.len()).any(|w| w == n.as_bytes()))
     {
         tracing::info!(hash, name = %name, "program left out (VICTORY_LEAVE_OUT)");
-        LEFT_OUT.write().unwrap_or_else(|e| e.into_inner()).push(hash.to_owned());
+        LEFT_OUT
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hash.to_owned());
     }
 }
 
@@ -1294,7 +1306,10 @@ pub(crate) fn left_out(this: This) -> bool {
         return false;
     }
     let left = LEFT_OUT.read().unwrap_or_else(|e| e.into_inner());
-    pipeline(this).shaders.iter().any(|s| left.contains(&s.hash))
+    pipeline(this)
+        .shaders
+        .iter()
+        .any(|s| left.contains(&s.hash))
 }
 
 /// The hash of a shader of `this` that `VICTORY_TRACE_DISPATCH` lists
@@ -1422,7 +1437,11 @@ fn hand_out(
     // Before `make::early`, so that a shader's container is still here: this
     // tree releases containers after translation.
     #[cfg(windows)]
-    known::note(&make::key(&shaders, host.graphics.as_deref()), &shaders, host.graphics.as_deref());
+    known::note(
+        &make::key(&shaders, host.graphics.as_deref()),
+        &shaders,
+        host.graphics.as_deref(),
+    );
     #[cfg(windows)]
     if !no_draws() {
         make::early(&host);
@@ -1604,7 +1623,13 @@ fn read_stream(
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8, which the
             // slice does not promise to be aligned.
-            let code = unsafe { stream.as_ptr().add(at + 8).cast::<Bytecode>().read_unaligned() };
+            let code = unsafe {
+                stream
+                    .as_ptr()
+                    .add(at + 8)
+                    .cast::<Bytecode>()
+                    .read_unaligned()
+            };
             shaders.extend(shader(stage, &code));
         }
         #[cfg(windows)]
@@ -1645,14 +1670,14 @@ mod library;
 #[cfg(windows)]
 mod make;
 // Also built for tests, which run where `host` cannot.
-#[cfg(any(windows, test))]
-mod schedule;
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;
 #[cfg(all(test, windows))]
-mod thread_dispatch_tests;
-#[cfg(all(test, windows))]
 mod prewarm_cache_test;
+#[cfg(any(windows, test))]
+mod schedule;
+#[cfg(all(test, windows))]
+mod thread_dispatch_tests;
 
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
@@ -1672,6 +1697,10 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+    // Emit the final ahead summary even when the library had nothing new to
+    // save: `library::save` returns early in that case, and the last summary
+    // the parser sees must describe the end of the run, not an earlier save.
+    make::log_ahead_summary();
     known::flush();
     write_host_pipeline_archive();
 }
@@ -1691,7 +1720,10 @@ fn write_host_pipeline_archive() {
             return;
         }
         if let Some(f) = GetProcAddress(module, c"VictoryPipelineArchiveWrite".as_ptr().cast()) {
-            let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f);
+            let f = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(),
+            >(f);
             f();
         }
     }
@@ -1746,7 +1778,11 @@ impl Prebuild {
 
     /// Its shaders and state as a diagnostics build logs them.
     pub fn describe(&self) -> String {
-        let state = self.graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+        let state = self
+            .graphics
+            .as_ref()
+            .map(|g| g.describe())
+            .unwrap_or_default();
         format!("{:?}\t{state}", self.shaders)
     }
 
@@ -1771,10 +1807,12 @@ impl Prebuild {
         library::save(false);
         match made {
             Some(_) => Ok(()),
-            None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
-                Some(s) => format!("{} shader does not translate", s.stage),
-                None => "the host refuses it".into(),
-            }),
+            None => Err(
+                match self.shaders.iter().find(|s| s.translated().is_none()) {
+                    Some(s) => format!("{} shader does not translate", s.stage),
+                    None => "the host refuses it".into(),
+                },
+            ),
         }
     }
 }
@@ -1859,14 +1897,16 @@ mod tests {
     fn a_stream_of_any_alignment_is_read() {
         let mut backing = [0u64; 5];
         // SAFETY: the 40 bytes of `backing`, one off its (aligned) start.
-        let stream = unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>().add(1), 32) };
+        let stream =
+            unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>().add(1), 32) };
         stream[..4].copy_from_slice(&1u32.to_le_bytes()); // vertex shader
         stream[8..16].copy_from_slice(&0x1000usize.to_le_bytes());
         stream[16..24].copy_from_slice(&7usize.to_le_bytes());
         assert_ne!(stream.as_ptr() as usize % 8, 0);
         let seen = std::cell::RefCell::new(Vec::new());
         read_stream(stream, |stage, code| {
-            seen.borrow_mut().push((stage, code.code as usize, code.size));
+            seen.borrow_mut()
+                .push((stage, code.code as usize, code.size));
             None
         });
         assert_eq!(*seen.borrow(), [("vertex", 0x1000, 7)]);
@@ -1884,7 +1924,10 @@ mod tests {
         spill_to(dir.path(), &s, &full);
         assert!(s.container.lock().unwrap().is_empty(), "left memory");
         assert_eq!(s.spilled.get(), Some(&full));
-        assert_eq!(crate::read_file(&spill_path(dir.path(), &full)).unwrap(), bytes);
+        assert_eq!(
+            crate::read_file(&spill_path(dir.path(), &full)).unwrap(),
+            bytes
+        );
         let again = Shader::new("pixel", &bytes);
         spill_to(dir.path(), &again, &full);
         assert!(again.container.lock().unwrap().is_empty() && again.spilled.get() == Some(&full));
@@ -2128,10 +2171,16 @@ mod tests {
             element[8 + 4 * i..12 + 4 * i].copy_from_slice(&w.to_le_bytes());
         }
         let mut stream = vec![0u8; 0x2b0];
-        let put = |s: &mut Vec<u8>, at: usize, v: u64| {
-            s[at..at + 8].copy_from_slice(&v.to_le_bytes())
-        };
-        let kinds = [(0x10, 1), (0x28, 2), (0x40, 3), (0x58, 4), (0x70, 5), (0x88, 8)];
+        let put =
+            |s: &mut Vec<u8>, at: usize, v: u64| s[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let kinds = [
+            (0x10, 1),
+            (0x28, 2),
+            (0x40, 3),
+            (0x58, 4),
+            (0x70, 5),
+            (0x88, 8),
+        ];
         for (at, kind) in kinds.into_iter().chain([(0x210, 21), (0x250, 17)]) {
             put(&mut stream, at, kind);
         }
@@ -2155,7 +2204,10 @@ mod tests {
             stream: stream.as_ptr(),
         };
         let mut p = std::ptr::null();
-        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
         // SAFETY: the stream points at live code and elements.
         let pre = unsafe { Prebuild::graphics(&stream) };
         let title = pipeline(p);
@@ -2172,7 +2224,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn table_uav_store_marks_only_its_own_table_entry() {
-        use victory_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+        use victory_shader::{
+            HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
+        };
 
         // Table root parameter at user_data s0 (slot 0) holding two UAVs:
         // u0 at table dword offset 0 (byte offset 0x00) and u1 at dword offset 8 (byte offset 0x20).
@@ -2226,7 +2280,7 @@ mod tests {
         // Note: SGPR s4 does NOT match lower_bound (1), proving we trace through
         // `resource::track` rather than comparing SGPR numbers to register bounds.
         let store_u1 = make_program(&[
-            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBE81_0380,                         // s_mov_b32 s1, 0
             (0x3D << 26) | (2 << 18) | (4 << 6), // s_load_dwordx4 s[4:7], s[0:1], 0x20
             (125 << 25) | 0x20,
             0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
@@ -2239,7 +2293,7 @@ mod tests {
 
         // Load-only shader touching u0 marks neither UAV as written.
         let load_only = make_program(&[
-            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBE81_0380,                         // s_mov_b32 s1, 0
             (0x3D << 26) | (2 << 18) | (4 << 6), // s_load_dwordx4 s[4:7], s[0:1], 0x00
             125 << 25,
             0xE030_0000, // buffer_load_dword v0, off, s[4:7], 0
@@ -2251,11 +2305,7 @@ mod tests {
         assert!(!unknown);
 
         // Untraceable store (s[4:7] never loaded from layout) falls back conservatively.
-        let untraceable = make_program(&[
-            0xE070_0000,
-            0x8001_0000,
-            0xBF81_0000,
-        ]);
+        let untraceable = make_program(&[0xE070_0000, 0x8001_0000, 0xBF81_0000]);
         let (written, unknown) = super::written_used(&untraceable, &untraceable.used);
         assert!(unknown);
         assert_eq!(written, [true, true]);

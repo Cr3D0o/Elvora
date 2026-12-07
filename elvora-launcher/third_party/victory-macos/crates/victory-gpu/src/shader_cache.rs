@@ -204,11 +204,13 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 /// `VICTORY_BIAS_AS_GRADIENTS=0` or `1` overrides.
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_BIAS_AS_GRADIENTS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => under_wine(),
-    })
+    *ON.get_or_init(
+        || match std::env::var("VICTORY_BIAS_AS_GRADIENTS").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => under_wine(),
+        },
+    )
 }
 
 /// Whether translations take wave64 programs to run in 32-lane host waves:
@@ -1599,12 +1601,27 @@ mod tests {
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
         let k = key("0123456789abcdef", b"encoding", 1 << 20, false, true);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, false, true));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, false, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, false, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, false, true));
+        assert_eq!(
+            k,
+            key("0123456789abcdef", b"encoding", 1 << 20, false, true)
+        );
+        assert_ne!(
+            k,
+            key("0123456789abcdee", b"encoding", 1 << 20, false, true)
+        );
+        assert_ne!(
+            k,
+            key("0123456789abcdef", b"encoding.", 1 << 20, false, true)
+        );
+        assert_ne!(
+            k,
+            key("0123456789abcdef", b"encoding", 1 << 19, false, true)
+        );
         assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, true, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, false, false));
+        assert_ne!(
+            k,
+            key("0123456789abcdef", b"encoding", 1 << 20, false, false)
+        );
         assert_eq!(
             *build(),
             key(

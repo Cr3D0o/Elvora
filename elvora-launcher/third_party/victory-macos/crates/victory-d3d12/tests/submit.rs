@@ -527,13 +527,15 @@ fn work_marked_as_the_compute_queues_is_timed_apart() {
     let after = victory_d3d12::queues::totals();
     let on = std::env::var("VICTORY_QUEUE_TIMES").is_ok_and(|v| v == "1");
     if on {
-        assert!(after.0 > before.0, "a command buffer of the compute queue's work");
+        assert!(
+            after.0 > before.0,
+            "a command buffer of the compute queue's work"
+        );
         assert_eq!(after.1 - before.1, 5, "the compute queue's dispatches");
     } else {
         assert_eq!(after, before, "nothing timed apart without the switch");
     }
 }
-
 
 /// Queue B waits for a fence queue A signals: A's signal submitted first,
 /// then B's wait submitted before A's signal (D3D12 holds B's work; ours

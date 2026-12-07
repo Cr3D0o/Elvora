@@ -235,7 +235,11 @@ pub(crate) fn map_pages_for_test(
     pool: u64,
 ) -> HRESULT {
     let range = PageRange { kind, start, count };
-    let batch = PageBatch { destination, count: 1, ranges: &raw const range };
+    let batch = PageBatch {
+        destination,
+        count: 1,
+        ranges: &raw const range,
+    };
     copy_page_mappings(this, 1, &batch, pool, start + count, 0)
 }
 
@@ -381,11 +385,14 @@ impl HeldTick {
 
     fn new() -> Self {
         use windows_sys::Win32::System::Threading::{
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer, TIMER_ALL_ACCESS,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+            TIMER_ALL_ACCESS,
         };
         let make = |flags| {
             // SAFETY: no name, default security; the handle is checked.
-            let t = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), flags, TIMER_ALL_ACCESS) };
+            let t = unsafe {
+                CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), flags, TIMER_ALL_ACCESS)
+            };
             (!t.is_null()).then_some(t)
         };
         let Some(timer) = make(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION).or_else(|| make(0)) else {
@@ -394,7 +401,8 @@ impl HeldTick {
         // First due in one tick (relative, in 100 ns units), then every tick.
         let due: i64 = -(i64::from(Self::MS) * 10_000);
         // SAFETY: a timer handle of ours; no completion routine.
-        let set = unsafe { SetWaitableTimer(timer, &due, Self::MS as i32, None, std::ptr::null(), 0) };
+        let set =
+            unsafe { SetWaitableTimer(timer, &due, Self::MS as i32, None, std::ptr::null(), 0) };
         if set == 0 {
             // SAFETY: the handle made above, closed once.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(timer) };
@@ -492,18 +500,24 @@ fn pump_ready_under_drain(why: Why) -> bool {
                                   wait: &crate::hold::ValueWait| {
                     seg.will_write(wait)
                 };
-                let can_join = |piece: &[(std::sync::Arc<crate::host::HostList>, bool)],
-                                next: &std::sync::Arc<crate::host::HostList>| {
-                    if piece.len() >= max_lists {
-                        return false;
-                    }
-                    let existing = piece
-                        .iter()
-                        .fold(crate::hold::BatchFlags::default(), |acc, (s, _)| {
-                            acc.merge(s.batch_flags())
-                        });
-                    crate::hold::can_join_batch(existing, next.batch_flags(), piece.len(), max_lists)
-                };
+                let can_join =
+                    |piece: &[(std::sync::Arc<crate::host::HostList>, bool)],
+                     next: &std::sync::Arc<crate::host::HostList>| {
+                        if piece.len() >= max_lists {
+                            return false;
+                        }
+                        let existing = piece
+                            .iter()
+                            .fold(crate::hold::BatchFlags::default(), |acc, (s, _)| {
+                                acc.merge(s.batch_flags())
+                            });
+                        crate::hold::can_join_batch(
+                            existing,
+                            next.batch_flags(),
+                            piece.len(),
+                            max_lists,
+                        )
+                    };
                 let item = held.take_ready_with(
                     &read_value,
                     &fence,
@@ -707,7 +721,15 @@ pub(crate) fn log_drains(frames: f64) {
     let sites: Vec<String> = syncs
         .iter()
         .take(6)
-        .map(|(l, n, us)| format!("{}:{} {:.1}x {:.1} ms", l.file(), l.line(), per(*n), *us as f64 / 1e3 / frames))
+        .map(|(l, n, us)| {
+            format!(
+                "{}:{} {:.1}x {:.1} ms",
+                l.file(),
+                l.line(),
+                per(*n),
+                *us as f64 / 1e3 / frames
+            )
+        })
         .collect();
     tracing::info!(
         "queued host work drained per frame: by presents {:.1}; page mappings done at once {:.1}, queued \
@@ -716,7 +738,11 @@ pub(crate) fn log_drains(frames: f64) {
         per(at_once),
         per(queued),
         per(syncs.iter().map(|s| s.1).sum()),
-        if sites.is_empty() { "none".into() } else { sites.join(", ") }
+        if sites.is_empty() {
+            "none".into()
+        } else {
+            sites.join(", ")
+        }
     );
 }
 
@@ -816,7 +842,11 @@ static PRESENT_RETURNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(windows)]
 fn epoch_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+        + 1
 }
 
 /// The title threads' time held in our queue work, all of it ([`BLOCKED_US`]
@@ -852,7 +882,9 @@ fn title_submits() {
     let gap = epoch_us().saturating_sub(returned);
     // `take_blocked` may have cleared the counters meanwhile: then nothing
     // is subtracted.
-    let held = held_total().saturating_sub(PRESENT_RETURNED[1].load(Ordering::Relaxed)).min(gap);
+    let held = held_total()
+        .saturating_sub(PRESENT_RETURNED[1].load(Ordering::Relaxed))
+        .min(gap);
     TITLE_GAP[0].fetch_add(gap, Ordering::Relaxed);
     TITLE_GAP[1].fetch_add(held, Ordering::Relaxed);
     TITLE_GAP[2].fetch_add(1, Ordering::Relaxed);
@@ -994,17 +1026,22 @@ fn pump_work(held: &mut Holding, why: Why) {
     if held.is_empty() {
         return;
     }
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     let read = read_value;
     for (queue, waits) in held.force_older_than(VALVE) {
         account().forced += 1;
-        tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
+        tracing::warn!(
+            queue = kind(queue),
+            ?waits,
+            "held work runs without its waits after {VALVE:?} (safety valve)"
+        );
     }
     let fence = |f: usize| crate::fence::value(f as This);
     let max_lists = join_lists();
-    let will_write = |seg: &std::sync::Arc<crate::host::HostList>, wait: &crate::hold::ValueWait| {
-        seg.will_write(wait)
-    };
+    let will_write = |seg: &std::sync::Arc<crate::host::HostList>,
+                      wait: &crate::hold::ValueWait| { seg.will_write(wait) };
     let can_join = |piece: &[(std::sync::Arc<crate::host::HostList>, bool)],
                     next: &std::sync::Arc<crate::host::HostList>| {
         if piece.len() >= max_lists {
@@ -1022,12 +1059,15 @@ fn pump_work(held: &mut Holding, why: Why) {
     let mut run = |segments| {
         let at = std::time::Instant::now();
         for_each_copy_ordered_part(segments, |part| {
-            let (lists, barriers): (Vec<_>, Vec<_>) =
-                part.iter().map(|(list, barrier)| (&**list, *barrier)).unzip();
+            let (lists, barriers): (Vec<_>, Vec<_>) = part
+                .iter()
+                .map(|(list, barrier)| (&**list, *barrier))
+                .unzip();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
             host.execute_with_barriers(&lists, &barriers);
-            part.into_iter().for_each(|(list, _)| crate::list::recycle(list));
+            part.into_iter()
+                .for_each(|(list, _)| crate::list::recycle(list));
         });
         ran += at.elapsed();
     };
@@ -1068,7 +1108,11 @@ fn pump_work(held: &mut Holding, why: Why) {
 #[cfg(windows)]
 fn read_value(address: u64, bytes: u8) -> Option<u64> {
     let mut value = [0u8; 8];
-    crate::host::read_into(address as *const u8, &mut value[..usize::from(bytes.min(8))]).then(|| u64::from_le_bytes(value))
+    crate::host::read_into(
+        address as *const u8,
+        &mut value[..usize::from(bytes.min(8))],
+    )
+    .then(|| u64::from_le_bytes(value))
 }
 
 /// A queue's type, for logs (0 graphics, 2 compute, 3 copy). Titles do not
@@ -1099,7 +1143,10 @@ struct Account {
 #[cfg(windows)]
 fn account() -> std::sync::MutexGuard<'static, Account> {
     static ACCOUNT: std::sync::OnceLock<std::sync::Mutex<Account>> = std::sync::OnceLock::new();
-    ACCOUNT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    ACCOUNT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// The frame line of held work: what waited, how long and what released it,
@@ -1116,7 +1163,12 @@ fn account_frame(frame: u64, drained: bool) {
     } else {
         Vec::new()
     };
-    if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
+    if a.released.is_empty()
+        && blocked.is_empty()
+        && a.forced == 0
+        && a.unknown == 0
+        && a.mappings == 0
+    {
         return;
     }
     let longest = a.released.iter().map(|r| r.1).max().unwrap_or_default();
@@ -1148,18 +1200,43 @@ fn account_frame(frame: u64, drained: bool) {
     tracing::debug!(
         frame,
         "held work released this frame (queue type, ms, by): {:?}",
-        a.released.iter().map(|(k, d, w)| (k, d.as_secs_f64() * 1e3, w)).collect::<Vec<_>>()
+        a.released
+            .iter()
+            .map(|(k, d, w)| (k, d.as_secs_f64() * 1e3, w))
+            .collect::<Vec<_>>()
     );
     for (queue, items, waited, unmet) in &blocked {
         let level_warn = blocked.len() > 1;
         let unmet: Vec<String> = unmet
             .iter()
-            .map(|w| format!("{:#x} cmp {} {:#x} (is {:?})", w.address, w.comparison, w.reference, read_value(w.address, w.bytes)))
+            .map(|w| {
+                format!(
+                    "{:#x} cmp {} {:#x} (is {:?})",
+                    w.address,
+                    w.comparison,
+                    w.reference,
+                    read_value(w.address, w.bytes)
+                )
+            })
             .collect();
         if level_warn {
-            tracing::warn!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "two or more queues hold work at the present");
+            tracing::warn!(
+                frame,
+                queue = kind(*queue),
+                items,
+                waited_ms = waited.as_millis(),
+                ?unmet,
+                "two or more queues hold work at the present"
+            );
         } else {
-            tracing::info!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "a queue holds work at the present");
+            tracing::info!(
+                frame,
+                queue = kind(*queue),
+                items,
+                waited_ms = waited.as_millis(),
+                ?unmet,
+                "a queue holds work at the present"
+            );
         }
     }
     if a.forced > 0 || a.unknown > 0 || a.mappings > 0 {
@@ -1489,7 +1566,9 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], selected: Option<usi
 fn shown_plane(found: &[Vec<This>], sdr_alternate: bool) -> (usize, Option<PresentSource>) {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let want = *PLANE.get_or_init(|| {
-        std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
+        std::env::var("VICTORY_PRESENT_PLANE")
+            .ok()
+            .and_then(|v| v.parse().ok())
     });
     pick_plane(want, found.len(), sdr_alternate, |i| {
         let &resource = found[i].first()?;
@@ -2179,8 +2258,13 @@ fn show(
             .and_then(crate::resource::host_copy);
         // Keep the overlay copy and its state together as for the picture:
         // eviction can replace the title resource's cached copy at any time.
-        let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
-        let overlay = other.as_ref().zip(overlay_state).map(|(copy, before)| (&copy.texture, before));
+        let overlay_state = other
+            .as_ref()
+            .map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
+        let overlay = other
+            .as_ref()
+            .zip(overlay_state)
+            .map(|(copy, before)| (&copy.texture, before));
         let shown = host.present_with_framegen(&texture, state, overlay, frame, fg_snap);
         black_frame = shown.unwrap_or(false);
         if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
@@ -2443,16 +2527,25 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_title_gap_runs_from_a_present_to_the_next_submission() {
-        let before = super::TITLE_GAP.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+        let before = super::TITLE_GAP
+            .each_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
         drop(super::PresentReturning);
         std::thread::sleep(std::time::Duration::from_millis(5));
         super::title_submits();
         super::title_submits();
-        let after = super::TITLE_GAP.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+        let after = super::TITLE_GAP
+            .each_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
         // Other tests present and submit too, and the frame report takes the
         // counts: only what this one adds at least is checked.
         assert!(after[2] > before[2] || after[2] >= 1, "a frame measured");
-        assert!(after[0] >= before[0] + 5_000 || after[0] >= 5_000, "{} then {} us", before[0], after[0]);
+        assert!(
+            after[0] >= before[0] + 5_000 || after[0] >= 5_000,
+            "{} then {} us",
+            before[0],
+            after[0]
+        );
     }
     use super::*;
     use crate::object::slot;
@@ -2467,7 +2560,8 @@ mod tests {
             for offset in [0x120, 0x128] {
                 // SAFETY: an unwritten slot holds `object::missing`, which
                 // takes no arguments.
-                let f: extern "system" fn() -> HRESULT = unsafe { std::mem::transmute(table.0[offset / 8]) };
+                let f: extern "system" fn() -> HRESULT =
+                    unsafe { std::mem::transmute(table.0[offset / 8]) };
                 assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
             }
         }
@@ -2539,9 +2633,22 @@ mod tests {
             // SAFETY: a non-zero size; leaked, as title memory outlives a test.
             let address = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
             let words: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0x105, 0, 0];
-            let iid = guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+            let iid = guid(
+                0x696442be,
+                0xa72e,
+                0x4059,
+                [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+            );
             let mut out = std::ptr::null();
-            let made = crate::resource::create_at_address(std::ptr::null(), address, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut out);
+            let made = crate::resource::create_at_address(
+                std::ptr::null(),
+                address,
+                words.as_ptr().cast(),
+                0,
+                std::ptr::null(),
+                &iid,
+                &mut out,
+            );
             assert_eq!(made, S_OK);
             out
         };
@@ -2559,7 +2666,10 @@ mod tests {
         // The second plane names a list of something that is not ours.
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
-        assert_eq!(plane_resources(2, planes.as_ptr().cast()), (vec![vec![a]], false));
+        assert_eq!(
+            plane_resources(2, planes.as_ptr().cast()),
+            (vec![vec![a]], false)
+        );
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.

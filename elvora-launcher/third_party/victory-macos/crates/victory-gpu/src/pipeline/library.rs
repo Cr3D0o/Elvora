@@ -804,7 +804,6 @@ pub(crate) fn save(now: bool) {
         });
     let (created, distinct) = created();
     let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
-    super::make::log_ahead_summary();
     match written {
         Ok(()) => tracing::info!(
             // Zero if only the early list was written.

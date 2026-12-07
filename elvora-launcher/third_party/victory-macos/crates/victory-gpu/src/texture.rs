@@ -286,9 +286,16 @@ fn spans(layout: &victory_formats::texture::Layout, count: u32, mips: u32) -> Ve
         .map(|i| {
             let (mip, slice) = (i % mips, i / mips);
             let m = layout.mips.get(mip as usize)?;
-            let (z0, z1) = if d.dimension == Dimension::Tex3d { (0, m.depth.max(1) - 1) } else { (slice, slice) };
+            let (z0, z1) = if d.dimension == Dimension::Tex3d {
+                (0, m.depth.max(1) - 1)
+            } else {
+                (slice, slice)
+            };
             let first = layout.offset(mip, 0, 0, z0).ok()?;
-            let last = layout.offset(mip, m.width.max(1) - 1, m.height.max(1) - 1, z1).ok()? + u64::from(d.element_bytes);
+            let last = layout
+                .offset(mip, m.width.max(1) - 1, m.height.max(1) - 1, z1)
+                .ok()?
+                + u64::from(d.element_bytes);
             let (from, to) = (first / block * block, last.div_ceil(block) * block);
             Some((from as usize, (to.min(layout.size)) as usize))
         })
@@ -349,8 +356,8 @@ pub(crate) fn recycle() {
 /// VRAM stays bounded by `KEPT_BYTES_MAX` / `CHUNKS_KEPT`).
 pub(crate) fn recycle_slot(slot: usize) {
     let slot = slot % crate::host::MAX_FLIGHTS_CAP;
-    let prev = ACTIVE_SLOT.swap(slot, std::sync::atomic::Ordering::AcqRel)
-        % crate::host::MAX_FLIGHTS_CAP;
+    let prev =
+        ACTIVE_SLOT.swap(slot, std::sync::atomic::Ordering::AcqRel) % crate::host::MAX_FLIGHTS_CAP;
     let now = std::time::Instant::now();
     let mut big = SCRATCH_BIG.lock().unwrap_or_else(|e| e.into_inner());
     let freed = big.trim(now);
@@ -388,13 +395,14 @@ pub(crate) fn recycle_slot(slot: usize) {
 /// textures of other sizes too: a new shot's textures came in new sizes and
 /// made buffers 10 % of the submitting thread (run evict5).
 fn staging_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let slot = ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire)
-        % crate::host::MAX_FLIGHTS_CAP;
+    let slot =
+        ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire) % crate::host::MAX_FLIGHTS_CAP;
     let class = size.max(1 << 16).next_power_of_two();
     let taken = {
         let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
         let i = b.free.iter().position(|e| e.0 == class);
-        i.and_then(|i| b.free.remove(i)).inspect(|_| b.free_bytes -= class)
+        i.and_then(|i| b.free.remove(i))
+            .inspect(|_| b.free_bytes -= class)
     };
     // Made without the pool's lock (refreshes run on several threads).
     let e = match taken {
@@ -449,8 +457,8 @@ fn staging_space(size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
     if size > CHUNK {
         return staging_buffer(size).map(|(b, data)| (b, 0, data));
     }
-    let slot = ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire)
-        % crate::host::MAX_FLIGHTS_CAP;
+    let slot =
+        ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire) % crate::host::MAX_FLIGHTS_CAP;
     let mut c = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some((ref buffer, data)) = c.current {
@@ -494,13 +502,24 @@ unsafe impl Sync for Staging {}
 pub(crate) fn host_writes(list: &HostList, resource: This) {
     if let Some(copy) = crate::resource::host_copy(resource) {
         list.defer_host(move || {
-            if copy.host_written.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if copy
+                .host_written
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
                 return;
             }
-            let staging = copy.staging.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let staging = copy
+                .staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(staging) = staging.filter(|s| s.tracked.is_none()) {
                 // Keep the staging object for worker descriptor publication.
-                let last_bytes = staging.last.lock().unwrap_or_else(|e| e.into_inner()).retire_snapshot();
+                let last_bytes = staging
+                    .last
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retire_snapshot();
                 drop(last_bytes);
             }
         });
@@ -574,8 +593,16 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
         let mut total = 0;
         // SAFETY: outputs sized for `n` subresources.
         unsafe {
-            host.device
-                .GetCopyableFootprints(d, 0, n, 0, Some(f.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
+            host.device.GetCopyableFootprints(
+                d,
+                0,
+                n,
+                0,
+                Some(f.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                None,
+                Some(&mut total),
+            );
         }
         (f, rows, total)
     };
@@ -586,18 +613,30 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
     let n = (0..fa.len().min(fb.len()))
         .take_while(|&i| {
             let (x, y) = (fa[i], fb[i]);
-            x.Offset == y.Offset && x.Footprint.RowPitch == y.Footprint.RowPitch && ra[i] == rb[i] && x.Footprint.Depth == y.Footprint.Depth
+            x.Offset == y.Offset
+                && x.Footprint.RowPitch == y.Footprint.RowPitch
+                && ra[i] == rb[i]
+                && x.Footprint.Depth == y.Footprint.Depth
         })
         .count() as u32;
     if n == 0 {
-        once!(?da, ?db, "an aliased texture not copied: its layouts differ on the host");
+        once!(
+            ?da,
+            ?db,
+            "an aliased texture not copied: its layouts differ on the host"
+        );
         return false;
     }
-    let Some(buffer) = host.default_buffer(total) else { return false };
+    let Some(buffer) = host.default_buffer(total) else {
+        return false;
+    };
     list.keep(&buffer);
     crate::texture::host_writes(list, to);
     crate::list::ensure_state(list, to, COPY_DEST);
-    fn place(r: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureCopyLocation<'_, ID3D12Resource> {
+    fn place(
+        r: &ID3D12Resource,
+        f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    ) -> TextureCopyLocation<'_, ID3D12Resource> {
         TextureCopyLocation::PlacedFootprint {
             resource: r,
             footprint: host_footprint(f),
@@ -610,25 +649,11 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
         }
     }
     for i in 0..n {
-        list.copy_texture_region(
-            &place(&buffer, fa[i as usize]),
-            0,
-            0,
-            0,
-            &sub(&a, i),
-            None,
-        );
+        list.copy_texture_region(&place(&buffer, fa[i as usize]), 0, 0, 0, &sub(&a, i), None);
     }
     list.buffer_barrier(&buffer, BufferState::CopyDest, BufferState::CopySource);
     for i in 0..n {
-        list.copy_texture_region(
-            &sub(&b, i),
-            0,
-            0,
-            0,
-            &place(&buffer, fb[i as usize]),
-            None,
-        );
+        list.copy_texture_region(&sub(&b, i), 0, 0, 0, &place(&buffer, fb[i as usize]), None);
     }
     ALIAS_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static LOGGED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -654,11 +679,21 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         #[cfg(feature = "diagnostics")]
         {
             static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(resource as usize) {
+            if SEEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_default()
+                .insert(resource as usize)
+            {
                 let memory = crate::resource::texture_memory(resource).map(|(m, _)| m);
                 // SAFETY: a live resource.
                 let desc = unsafe { texture.GetDesc() };
-                tracing::debug!(?resource, ?memory, ?desc, "a sampled texture keeps what the host copied into it: not uploaded from title memory");
+                tracing::debug!(
+                    ?resource,
+                    ?memory,
+                    ?desc,
+                    "a sampled texture keeps what the host copied into it: not uploaded from title memory"
+                );
             }
         }
         return;
@@ -666,7 +701,10 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     if !list.first_use(texture.as_raw() as usize) {
         return;
     }
-    let (Some(staging), Some(copy)) = (staging(resource, texture), crate::resource::host_copy(resource)) else {
+    let (Some(staging), Some(copy)) = (
+        staging(resource, texture),
+        crate::resource::host_copy(resource),
+    ) else {
         return;
     };
     // Each list recorded the copy before (run perf7: 149 textures uploaded
@@ -691,8 +729,13 @@ pub(crate) fn record_upload(
     }
     copies(list, &copy.texture, staging, (buffer, *at), subresources);
     list.keep(buffer);
-    staging.uploads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    staging.copied.fetch_add(subresources.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    staging
+        .uploads
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    staging.copied.fetch_add(
+        subresources.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     list.move_texture_states(copy, TextureState::SHADER_RESOURCE)
         .map(|(before, after)| (copy.texture.clone(), before, after))
 }
@@ -714,17 +757,18 @@ fn host_footprint(footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureFootp
 /// meanwhile).
 #[cfg(test)]
 pub(crate) fn uploads(resource: This) -> u64 {
-    let staging = crate::resource::host_copy(resource).and_then(|c| c.staging.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let staging = crate::resource::host_copy(resource)
+        .and_then(|c| c.staging.lock().unwrap_or_else(|e| e.into_inner()).clone());
     staging.map_or(0, |s| s.uploads.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The subresources those uploads copied (tests, as [`uploads`]).
 #[cfg(test)]
 pub(crate) fn copied(resource: This) -> u64 {
-    let staging = crate::resource::host_copy(resource).and_then(|c| c.staging.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let staging = crate::resource::host_copy(resource)
+        .and_then(|c| c.staging.lock().unwrap_or_else(|e| e.into_inner()).clone());
     staging.map_or(0, |s| s.copied.load(std::sync::atomic::Ordering::Relaxed))
 }
-
 
 /// Records the copy of `subresources` of `buffer` (laid out as `staging`
 /// says) into `texture` (in the copy destination state).
@@ -915,10 +959,14 @@ pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
 /// [`Staging::refresh`] of each of `work`, those whose memory may have
 /// changed on several threads at once (reading title memory and detiling
 /// cost ~6 ms of frame a MB on one thread in a new shot, run evict5).
-pub(crate) fn refresh_all(work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)]) -> Vec<Option<Upload>> {
+pub(crate) fn refresh_all(
+    work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)],
+) -> Vec<Option<Upload>> {
     // Most find nothing changed (their trackers' clean bits say so): those
     // are not handed to threads.
-    let changed: Vec<usize> = (0..work.len()).filter(|&i| work[i].0.maybe_changed()).collect();
+    let changed: Vec<usize> = (0..work.len())
+        .filter(|&i| work[i].0.maybe_changed())
+        .collect();
     let results: Vec<Mutex<Option<Upload>>> = changed.iter().map(|_| Mutex::new(None)).collect();
     in_parallel(changed.len(), |k| {
         *results[k].lock().unwrap_or_else(|e| e.into_inner()) = work[changed[k]].0.refresh();
@@ -1045,16 +1093,8 @@ impl Staging {
             update_unmapped(&mut last.unmapped, &copy, &zero);
             let n = self.footprints.len();
             let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-            let touched = touched_subresources(
-                n,
-                &self.spans,
-                size,
-                start,
-                &copy,
-                &zero,
-                &untracked,
-                last,
-            );
+            let touched =
+                touched_subresources(n, &self.spans, size, start, &copy, &zero, &untracked, last);
             if touched.is_empty() {
                 return WorkerRefresh::Unchanged;
             }
@@ -1206,16 +1246,8 @@ impl Staging {
             // each cost up to 430 MB a frame, run integ2).
             let n = self.footprints.len();
             let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-            let touched = touched_subresources(
-                n,
-                &self.spans,
-                size,
-                start,
-                &copy,
-                &zero,
-                &untracked,
-                last,
-            );
+            let touched =
+                touched_subresources(n, &self.spans, size, start, &copy, &zero, &untracked, last);
             if touched.is_empty() {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -1543,11 +1575,13 @@ impl Staging {
             // SAFETY: `subresource_len` clamps `len` to `size - footprint.Offset`,
             // keeping the slice strictly inside the mapped staging buffer even when
             // GetCopyableFootprints does not pad the final row of the last subresource.
-            let linear = unsafe { std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len) };
+            let linear =
+                unsafe { std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len) };
             let done = match (&packed, band) {
-                (Some(_), Some(r)) => self
-                    .layout
-                    .detile_packed_rows(tiled, mip, slice, linear, pitch, r.clone()),
+                (Some(_), Some(r)) => {
+                    self.layout
+                        .detile_packed_rows(tiled, mip, slice, linear, pitch, r.clone())
+                }
                 (_, Some(r)) => self.layout.detile_rows(
                     tiled,
                     mip,
@@ -1557,9 +1591,10 @@ impl Staging {
                     pitch * rows as usize,
                     r.clone(),
                 ),
-                (_, None) => self
-                    .layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize),
+                (_, None) => {
+                    self.layout
+                        .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+                }
             };
             if let Err(e) = done {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
@@ -1775,11 +1810,7 @@ fn compare_range(
 
 /// Whether every 64 KiB page overlapping `[a0, b0)` is currently known
 /// unmapped.
-fn all_pages_unmapped(
-    unmapped: &std::collections::BTreeSet<usize>,
-    a0: usize,
-    b0: usize,
-) -> bool {
+fn all_pages_unmapped(unmapped: &std::collections::BTreeSet<usize>, a0: usize, b0: usize) -> bool {
     if a0 >= b0 {
         return true;
     }
@@ -1808,7 +1839,8 @@ fn read_tracked_spans(
 ) -> (usize, usize) {
     let (mut mapped, mut zeroed) = (0, 0);
     let mut read_span = |a, b| {
-        let (bytes, zeros) = read_span_skipping_unmapped(read, start, a, b, unmapped, &mut read_mapped);
+        let (bytes, zeros) =
+            read_span_skipping_unmapped(read, start, a, b, unmapped, &mut read_mapped);
         mapped += bytes;
         zeroed += zeros;
     };
@@ -1910,8 +1942,7 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        let unreadable = info.Protect == 0
-            || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0;
+        let unreadable = info.Protect == 0 || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0;
         if n == 0 || info.State != MEM_COMMIT || unreadable {
             return false;
         }
@@ -1975,8 +2006,8 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
     let tracked = crate::watch::track(memory as usize, layout_size, true);
     // Use the staging lock from `host_writes` to cover a first stage made
     // after host ownership changed, including worker-only publication.
-    let snapshot_retired = tracked.is_none()
-        && copy.host_written.load(std::sync::atomic::Ordering::Relaxed);
+    let snapshot_retired =
+        tracked.is_none() && copy.host_written.load(std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         size: total,
         footprints,
@@ -1989,7 +2020,10 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         force_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         checked_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
         spans,
-        last: Mutex::new(Last { snapshot_retired, ..Last::default() }),
+        last: Mutex::new(Last {
+            snapshot_retired,
+            ..Last::default()
+        }),
         uploads: Default::default(),
         copied: Default::default(),
     });
@@ -2139,7 +2173,10 @@ pub(crate) mod tests {
 
         // Clean up tracker reference.
         if let Some(copy) = crate::resource::host_copy(out) {
-            copy.staging.lock().unwrap_or_else(|e| e.into_inner()).take();
+            copy.staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             crate::resource::GIVE_UPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         drop(s);
@@ -2463,7 +2500,10 @@ pub(crate) mod tests {
             read_changed(&mut last, 3 * PAGE, &mut scratch, read),
             Some(vec![(0, 3 * PAGE)])
         );
-        assert_eq!(read_changed(&mut last, 3 * PAGE, &mut scratch, read), Some(Vec::new()));
+        assert_eq!(
+            read_changed(&mut last, 3 * PAGE, &mut scratch, read),
+            Some(Vec::new())
+        );
         // Out of reach again: unchanged as far as can be told.
         protect(PAGE_NOACCESS);
         assert_eq!(read_changed(&mut last, 3 * PAGE, &mut scratch, read), None);
@@ -2480,8 +2520,14 @@ pub(crate) mod tests {
         };
         assert!(!committed(usize::MAX as *const u8, 16));
         // SAFETY: reserving and committing one private page for the test, freed below.
-        let noaccess =
-            unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) };
+        let noaccess = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_NOACCESS,
+            )
+        };
         assert!(!noaccess.is_null());
         assert!(!committed(noaccess.cast::<u8>(), 4096));
         // SAFETY: freeing the allocation above.
@@ -2489,8 +2535,14 @@ pub(crate) mod tests {
 
         // Negative control: a readable committed page still passes.
         // SAFETY: reserving and committing one private page for the test, freed below.
-        let rw =
-            unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let rw = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
         assert!(!rw.is_null());
         assert!(committed(rw.cast::<u8>(), 4096));
         // SAFETY: freeing the allocation above.
@@ -2533,21 +2585,29 @@ pub(crate) mod tests {
         let read = |coalesce| {
             let mut out = vec![0xee; backing.len()];
             let mut calls = Vec::new();
-            let bytes = read_tracked_spans(&mut out, base, spans, &unmapped, coalesce, |off, dst| {
-                calls.push((off, dst.len()));
-                dst.copy_from_slice(&backing[off..off + dst.len()]);
-            });
+            let bytes =
+                read_tracked_spans(&mut out, base, spans, &unmapped, coalesce, |off, dst| {
+                    calls.push((off, dst.len()));
+                    dst.copy_from_slice(&backing[off..off + dst.len()]);
+                });
             (out, calls, bytes)
         };
         let (separate, separate_calls, separate_bytes) = read(false);
         let (merged, merged_calls, merged_bytes) = read(true);
         assert_eq!(merged, separate);
         assert_eq!(separate_calls.len(), 5);
-        assert_eq!(merged_calls, [(page - 32, 32), (2 * page, 16), (2 * page + 64, 16)]);
+        assert_eq!(
+            merged_calls,
+            [(page - 32, 32), (2 * page, 16), (2 * page + 64, 16)]
+        );
         assert_eq!(separate_bytes, (72, page));
         assert_eq!(merged_bytes, (64, page));
         assert!(merged[page..2 * page].iter().all(|&b| b == 0));
-        assert!(merged[2 * page + 16..2 * page + 64].iter().all(|&b| b == 0xee));
+        assert!(
+            merged[2 * page + 16..2 * page + 64]
+                .iter()
+                .all(|&b| b == 0xee)
+        );
     }
 
     #[test]
@@ -2624,20 +2684,18 @@ pub(crate) mod tests {
         let start = base + page / 2;
         let end = 3 * page + 500;
         let unmapped = [99, 100, 102, 103, 105].into_iter().collect();
-        assert!(all_pages_unmapped(&unmapped, base + 2 * page + 1, base + 4 * page));
+        assert!(all_pages_unmapped(
+            &unmapped,
+            base + 2 * page + 1,
+            base + 4 * page
+        ));
         assert!(!all_pages_unmapped(&unmapped, start + 1000, start + end));
         out.fill(0xee);
-        let (mapped, zeroed) = read_span_skipping_unmapped(
-            &mut out,
-            start,
-            1000,
-            end,
-            &unmapped,
-            |off, dst| {
+        let (mapped, zeroed) =
+            read_span_skipping_unmapped(&mut out, start, 1000, end, &unmapped, |off, dst| {
                 calls.push((off, dst.len()));
                 dst.copy_from_slice(&backing[off..off + dst.len()]);
-            },
-        );
+            });
         let (first, last) = (page / 2, 3 * page / 2);
         assert_eq!(calls, [(first, page)]);
         assert_eq!((mapped, zeroed), (page, end - 1000 - page));
@@ -2756,7 +2814,9 @@ pub(crate) mod tests {
             let ok = unsafe {
                 UnmapViewOfFile2(
                     GetCurrentProcess(),
-                    MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ },
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut _,
+                    },
                     MEM_PRESERVE_PLACEHOLDER,
                 )
             };
@@ -2780,7 +2840,9 @@ pub(crate) mod tests {
                     unsafe {
                         UnmapViewOfFile2(
                             GetCurrentProcess(),
-                            MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ },
+                            MEMORY_MAPPED_VIEW_ADDRESS {
+                                Value: at as *mut _,
+                            },
                             0,
                         );
                     }
@@ -2851,7 +2913,10 @@ pub(crate) mod tests {
 
     fn release_staging(object: This, s: Arc<Staging>) {
         if let Some(copy) = crate::resource::host_copy(object) {
-            copy.staging.lock().unwrap_or_else(|e| e.into_inner()).take();
+            copy.staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             crate::resource::GIVE_UPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         drop(s);
@@ -2861,13 +2926,20 @@ pub(crate) mod tests {
         let (buffer, at, subresources) = upload;
         let mut ptr = std::ptr::null_mut();
         // SAFETY: persistently mappable upload buffer owned by `upload`.
-        unsafe { buffer.Map(0, None, Some(&mut ptr)).expect("map upload buffer") };
+        unsafe {
+            buffer
+                .Map(0, None, Some(&mut ptr))
+                .expect("map upload buffer")
+        };
         let packed = staging.packed_band(subresources);
         let byte_off = match packed {
             Some(band) => {
                 let first = band.top / staging.layout.desc.block.max(1);
                 let first = first as usize * band.footprint.Footprint.RowPitch as usize;
-                *at as usize + offset.checked_sub(first).expect("row is in the packed band")
+                *at as usize
+                    + offset
+                        .checked_sub(first)
+                        .expect("row is in the packed band")
             }
             None => (*at + staging.footprints[sub].Offset) as usize + offset,
         };
@@ -2897,7 +2969,11 @@ pub(crate) mod tests {
         // First refresh: slice 0 is mapped (0x42), slice 1 is unmapped (zeros).
         let fb0 = crate::host::copy_mapped_fallbacks();
         let (bytes, upload) = s.refresh_now(Staging::detile);
-        assert_eq!(crate::host::copy_mapped_fallbacks(), fb0, "no copy_mapped fallback on unmapped slice");
+        assert_eq!(
+            crate::host::copy_mapped_fallbacks(),
+            fb0,
+            "no copy_mapped fallback on unmapped slice"
+        );
         assert_eq!(bytes, page, "only mapped slice read via copy_mapped");
         let upload = upload.expect("first upload initializes both slices");
         assert_eq!(upload.2.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 1]);
@@ -2910,14 +2986,20 @@ pub(crate) mod tests {
         let (bytes, upload) = s.refresh_now(Staging::detile);
         assert_eq!(crate::host::copy_mapped_fallbacks(), fb1);
         assert_eq!(bytes, 0);
-        assert!(upload.is_none(), "already-zero unmapped slice must not re-upload");
+        assert!(
+            upload.is_none(),
+            "already-zero unmapped slice must not re-upload"
+        );
 
         // Unmap previously non-zero slice 0: must upload zeros once without fallback.
         mem.unmap(0);
         let fb2 = crate::host::copy_mapped_fallbacks();
         let (bytes, upload) = s.refresh_now(Staging::detile);
         assert_eq!(crate::host::copy_mapped_fallbacks(), fb2);
-        assert_eq!(bytes, 0, "unmapped slice zeroed directly without copy_mapped");
+        assert_eq!(
+            bytes, 0,
+            "unmapped slice zeroed directly without copy_mapped"
+        );
         let upload = upload.expect("unmapping non-zero slice must clear host texture");
         assert_eq!(upload.2.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0]);
         assert_eq!(staging_byte(&upload, &s, 0, 0), 0x00);
@@ -3133,7 +3215,11 @@ pub(crate) mod tests {
         assert_eq!(a0, a2);
         assert_ne!(a0, TrackedSubresource::AllZero);
         assert_eq!(a0, b0);
-        assert_eq!(after - before, 2, "two unique non-zero spans hash exactly twice");
+        assert_eq!(
+            after - before,
+            2,
+            "two unique non-zero spans hash exactly twice"
+        );
     }
 
     /// Mips sharing one memory span in a tracked texture are hashed once on
@@ -3193,7 +3279,10 @@ pub(crate) mod tests {
         let (_, upload) = s.refresh_now(Staging::detile);
         let after_sync = SPAN_HASHES.with(std::cell::Cell::get);
         let upload = upload.expect("initial mipped upload");
-        assert_eq!(upload.2.iter().map(|u| u.0).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            upload.2.iter().map(|u| u.0).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
         assert_eq!(
             after_sync - before_sync,
             1,

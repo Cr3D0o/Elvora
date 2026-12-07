@@ -329,10 +329,8 @@ impl Readback {
     /// a fresh 64 KiB-aligned readback buffer on a pool miss.
     fn acquire(host: &crate::host::Host, bytes: u64) -> Option<Self> {
         let aligned = align_readback_bytes(bytes)?;
-        if let Some((resource, capacity)) = IDLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take(aligned)
+        if let Some((resource, capacity)) =
+            IDLE.lock().unwrap_or_else(|e| e.into_inner()).take(aligned)
         {
             return Some(Self {
                 resource,
@@ -546,7 +544,13 @@ pub(crate) fn land(back: &Back) {
     let mut data = std::ptr::null_mut();
     // SAFETY: our readback buffer written by the completed GPU submission.
     unsafe {
-        if back.buffer.resource().Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if back
+            .buffer
+            .resource()
+            .Map(0, None, Some(&mut data))
+            .is_err()
+            || data.is_null()
+        {
             return;
         }
     }
@@ -559,10 +563,14 @@ pub(crate) fn land(back: &Back) {
         let linear = unsafe {
             std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len)
         };
-        if let Err(e) = back
-            .layout
-            .tile(&mut tiled, mip, slice, linear, pitch, pitch * row_count as usize)
-        {
+        if let Err(e) = back.layout.tile(
+            &mut tiled,
+            mip,
+            slice,
+            linear,
+            pitch,
+            pitch * row_count as usize,
+        ) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(?e, mip, slice, "texture readback could not be retiled")
@@ -764,12 +772,7 @@ mod tests {
         assert!(parse_kinds("0").is_empty());
         assert_eq!(
             parse_kinds("1"),
-            vec![
-                (256, 256, 41),
-                (256, 256, 16),
-                (64, 64, 16),
-                (128, 128, 36),
-            ]
+            vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36),]
         );
         assert_eq!(
             parse_kinds(" 64x64f41 , bad , 128x32f16 "),
@@ -818,21 +821,26 @@ mod tests {
         assert!(fresh.valid.load(Ordering::Acquire));
         let pending_after = pending_ranges();
         assert!(pending_after.contains(&(0x10_1000, 0x10_2000)));
-        assert!(!pending_after.iter().any(|&(a, b)| a <= 0x10_8000 && 0x10_9000 <= b));
+        assert!(
+            !pending_after
+                .iter()
+                .any(|&(a, b)| a <= 0x10_8000 && 0x10_9000 <= b)
+        );
     }
 
     #[cfg(windows)]
     fn make_placed_2d_r32f(width: u64, height: u32, backing: *mut u8) -> This {
         let mut out: This = std::ptr::null();
         let hr = crate::resource::create_placed_2d_for_test(
-            backing,
-            width,
-            height,
-            41,  // DXGI_FORMAT_R32_FLOAT
+            backing, width, height, 41,  // DXGI_FORMAT_R32_FLOAT
             0x4, // ALLOW_UNORDERED_ACCESS
             &mut out,
         );
-        assert_eq!(hr, crate::object::S_OK, "create placed 2D R32_FLOAT texture");
+        assert_eq!(
+            hr,
+            crate::object::S_OK,
+            "create placed 2D R32_FLOAT texture"
+        );
         out
     }
 
@@ -916,7 +924,11 @@ mod tests {
 
         assert!(list.has_texture_backs());
         assert_eq!(list.texture_back_ranges(), vec![(at, at + size)]);
-        assert!(pending_ranges().iter().any(|&(a, b)| a <= at && at + size <= b));
+        assert!(
+            pending_ranges()
+                .iter()
+                .any(|&(a, b)| a <= at && at + size <= b)
+        );
 
         host.execute(&[&list]);
 
@@ -987,7 +999,14 @@ mod tests {
 
         let mut detiled = vec![0u8; 64 * 64 * 4];
         layout_live
-            .detile(&buf_live[..size_live], 0, 0, &mut detiled, 64 * 4, 64 * 64 * 4)
+            .detile(
+                &buf_live[..size_live],
+                0,
+                0,
+                &mut detiled,
+                64 * 4,
+                64 * 64 * 4,
+            )
             .expect("detile live texture");
         let got: Vec<f32> = detiled
             .as_chunks::<4>()
@@ -1166,7 +1185,10 @@ mod tests {
 
         let small = Readback::acquire(host, 64 << 10).expect("64 KiB readback");
         let small_ptr = windows::core::Interface::as_raw(small.resource()) as usize;
-        assert_ne!(small_ptr, big_ptr, "64 KiB request must not hijack 4 MiB buffer");
+        assert_ne!(
+            small_ptr, big_ptr,
+            "64 KiB request must not hijack 4 MiB buffer"
+        );
         assert_eq!(small.bytes, 64 << 10);
         assert_eq!(idle_stats(), (1, 4 << 20));
 

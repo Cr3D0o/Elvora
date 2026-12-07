@@ -246,10 +246,10 @@
 //!   console never exports them).
 
 mod bitcode;
-#[cfg(test)]
-mod census_tests;
 #[cfg(all(test, windows))]
 mod bvh_tests;
+#[cfg(test)]
+mod census_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
@@ -265,6 +265,7 @@ mod flow_tests;
 mod halves_tests;
 pub mod heap_sources;
 pub use heap_sources::{BufferBinding, HeapIndexSource, ScalarSource};
+mod deltas;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
@@ -275,13 +276,14 @@ mod mark_tests;
 #[cfg(test)]
 mod mesh_index_tests;
 mod mesh_size;
-mod deltas;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod msc_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
@@ -290,13 +292,11 @@ mod shader;
 mod stride_tests;
 #[cfg(all(test, windows))]
 mod synthetic_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod msc_tests;
 #[cfg(test)]
 mod typed_buffer_tests;
+pub mod typed_raw;
 #[cfg(all(test, windows))]
 mod typed_raw_tests;
-pub mod typed_raw;
 pub use typed_raw::{TypedRawView, typed_as_raw, typed_raw_format, typed_raw_view};
 #[cfg(windows)]
 pub mod validator;
@@ -330,9 +330,7 @@ pub fn thread_ticket() -> bool {
         return enabled;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        thread_ticket_value(std::env::var_os("VICTORY_THREAD_TICKET").as_deref())
-    })
+    *ON.get_or_init(|| thread_ticket_value(std::env::var_os("VICTORY_THREAD_TICKET").as_deref()))
 }
 
 fn thread_ticket_value(value: Option<&std::ffi::OsStr>) -> bool {
@@ -3094,9 +3092,9 @@ mod tests {
             // VGPRs 0-1 hold the first enabled mode's I/J, 2-3 the second's.
             for [first, second] in [[0u32, 2], [2, 0]] {
                 let words = [
-                    0xC810_0000 | first,       // v_interp_p1_f32 v4, i, attr0.x
-                    0xC811_0000 | (first + 1), // v_interp_p2_f32 v4, j, attr0.x
-                    0xC814_0000 | second,      // v_interp_p1_f32 v5, i, attr0.x
+                    0xC810_0000 | first,        // v_interp_p1_f32 v4, i, attr0.x
+                    0xC811_0000 | (first + 1),  // v_interp_p2_f32 v4, j, attr0.x
+                    0xC814_0000 | second,       // v_interp_p1_f32 v5, i, attr0.x
                     0xC815_0000 | (second + 1), // v_interp_p2_f32 v5, j, attr0.x
                     0xF800_180F,
                     0x0504_0504, // exp mrt0, v4, v5, v4, v5 done vm
@@ -3314,7 +3312,8 @@ mod tests {
         // One file per call: tests that dump run on parallel threads.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let file = std::env::temp_dir().join(format!("victory-interp-{}-{n}.dxil", std::process::id()));
+        let file =
+            std::env::temp_dir().join(format!("victory-interp-{}-{n}.dxil", std::process::id()));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")

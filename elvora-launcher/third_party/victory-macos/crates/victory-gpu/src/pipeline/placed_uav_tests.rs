@@ -169,7 +169,13 @@ fn check_placed_store(
 
     let mut pipeline = std::ptr::null();
     assert_eq!(
-        hand_out(vec![store_shader()], None, &[], &PIPELINE_IIDS[0], &mut pipeline),
+        hand_out(
+            vec![store_shader()],
+            None,
+            &[],
+            &PIPELINE_IIDS[0],
+            &mut pipeline
+        ),
         S_OK
     );
     let pipeline = Guest(pipeline);
@@ -237,8 +243,7 @@ fn check_placed_store(
         "dispatch did not record"
     );
     crate::list::ensure_state(&list, placed, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
-    let (readback, footprint) =
-        crate::capture::read_back(&host.device, &list, &texture).unwrap();
+    let (readback, footprint) = crate::capture::read_back(&host.device, &list, &texture).unwrap();
     list.close();
     host.execute(&[&list]);
 

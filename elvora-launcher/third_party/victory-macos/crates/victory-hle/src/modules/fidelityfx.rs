@@ -283,7 +283,9 @@ pub fn use_host_dir(dir: Option<&Path>) {
             return;
         };
         let Some(fx) = MetalFx::get() else {
-            tracing::warn!("MetalFX requested, but winemetal MetalFX exports are unavailable; title DLLs run");
+            tracing::warn!(
+                "MetalFX requested, but winemetal MetalFX exports are unavailable; title DLLs run"
+            );
             return;
         };
         tracing::info!(
@@ -674,18 +676,10 @@ struct MetalDispatchWork {
     props: TemporalScalerProps,
     /// Optional FrameGen depth+motion snapshot packing to run in the same
     /// command buffer before/with the upscaler.
-    fg_pack: Option<(
-        &'static Kernels,
-        Arc<Owned>,
-        Pack,
-    )>,
+    fg_pack: Option<(&'static Kernels, Arc<Owned>, Pack)>,
 }
 
-unsafe extern "system" fn run_metal_dispatch(
-    ctx: *mut c_void,
-    cmdbuf: Handle,
-    fence: Handle,
-) {
+unsafe extern "system" fn run_metal_dispatch(ctx: *mut c_void, cmdbuf: Handle, fence: Handle) {
     // SAFETY: `ctx` is a live `Box<MetalDispatchWork>` until `release_metal_dispatch`.
     let w = unsafe { &*ctx.cast::<MetalDispatchWork>() };
 
@@ -707,15 +701,7 @@ unsafe extern "system" fn run_metal_dispatch(
             // SAFETY: live command buffer (no open encoder), scaler, textures, fence.
             unsafe {
                 (w.fx.MTLCommandBuffer_encodeTemporalScale)(
-                    cmdbuf,
-                    scaler.0,
-                    w.color,
-                    dst,
-                    w.depth,
-                    w.motion,
-                    w.exposure,
-                    fence,
-                    &w.props,
+                    cmdbuf, scaler.0, w.color, dst, w.depth, w.motion, w.exposure, fence, &w.props,
                 );
             }
             if let Some(scratch) = scratch_out {
@@ -758,10 +744,15 @@ unsafe extern "system" fn run_metal_dispatch(
             }
         }
         CachedScaler::BlitFallback => {
-            let size = [w.render[0].min(w.out_size[0]), w.render[1].min(w.out_size[1])];
+            let size = [
+                w.render[0].min(w.out_size[0]),
+                w.render[1].min(w.out_size[1]),
+            ];
             // SAFETY: fallback copy when neither temporal nor spatial scaler built.
             unsafe {
-                victory_gpu::external::encode_blit_copy(w.wm, cmdbuf, fence, w.color, w.output, size);
+                victory_gpu::external::encode_blit_copy(
+                    w.wm, cmdbuf, fence, w.color, w.output, size,
+                );
             }
         }
     }
@@ -901,9 +892,11 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
     {
         match Kernels::get(mctx.wm, color_mt.device) {
             Ok(kernels) => {
-                if let Some(snap_owned) =
-                    victory_gpu::external::acquire_framegen_snapshot(mctx.wm, color_mt.device, render)
-                {
+                if let Some(snap_owned) = victory_gpu::external::acquire_framegen_snapshot(
+                    mctx.wm,
+                    color_mt.device,
+                    render,
+                ) {
                     let mut fg_args = FgArgs::new(render, out_size);
                     fg_args.motion_scale = [
                         motion_scale[0] / render[0].max(1) as f32,

@@ -12,7 +12,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 
-use victory_metal::framegen::{self, Args as FgArgs, DEPTH_INVERTED, Kernels, Owned, Scratch, format};
+use victory_metal::framegen::{
+    self, Args as FgArgs, DEPTH_INVERTED, Kernels, Owned, Scratch, format,
+};
 use victory_metal::interpolator::{Client, Create, Encode};
 use victory_metal::{Handle, Winemetal, texture_usage};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -289,15 +291,24 @@ impl FrameGenPresenter {
         });
         if need_rebuild {
             let Some(scratch) = Scratch::new(self.wm, self.device, render, out_size) else {
-                tracing::warn!(?render, ?out_size, "FrameGen: failed to allocate scratch textures");
+                tracing::warn!(
+                    ?render,
+                    ?out_size,
+                    "FrameGen: failed to allocate scratch textures"
+                );
                 return false;
             };
             let rw_rt = texture_usage::SHADER_READ
                 | texture_usage::SHADER_WRITE
                 | texture_usage::RENDER_TARGET;
-            let Some(made) = framegen::new_texture(self.wm, self.device, color_fmt, out_size, rw_rt)
+            let Some(made) =
+                framegen::new_texture(self.wm, self.device, color_fmt, out_size, rw_rt)
             else {
-                tracing::warn!(?out_size, color_fmt, "FrameGen: failed to allocate made texture");
+                tracing::warn!(
+                    ?out_size,
+                    color_fmt,
+                    "FrameGen: failed to allocate made texture"
+                );
                 return false;
             };
             let mut create = Create {
@@ -354,15 +365,12 @@ impl FrameGenPresenter {
         } else {
             self.pacer.median_work_secs().clamp(1.0 / 240.0, 0.5) as f32
         };
-        let (near, far) = if snap.near.is_finite()
-            && snap.far.is_finite()
-            && snap.near > 0.0
-            && snap.far > 0.0
-        {
-            (snap.near.min(snap.far), snap.near.max(snap.far))
-        } else {
-            (0.1, 1000.0)
-        };
+        let (near, far) =
+            if snap.near.is_finite() && snap.far.is_finite() && snap.near > 0.0 && snap.far > 0.0 {
+                (snap.near.min(snap.far), snap.near.max(snap.far))
+            } else {
+                (0.1, 1000.0)
+            };
         let fov_degrees = if snap.fov_radians.is_finite() && snap.fov_radians > 0.05 {
             snap.fov_radians.to_degrees().clamp(15.0, 150.0)
         } else {
@@ -370,7 +378,11 @@ impl FrameGenPresenter {
         };
 
         let mut args = FgArgs::new(render, out_size);
-        args.flags = if snap.depth_reversed { DEPTH_INVERTED } else { 0 };
+        args.flags = if snap.depth_reversed {
+            DEPTH_INVERTED
+        } else {
+            0
+        };
 
         let work_box = Box::new(FrameGenWork {
             wm: self.wm,
@@ -467,7 +479,10 @@ unsafe extern "system" fn run_framegen(ctx: *mut c_void, cmdbuf: Handle, fence: 
         if status != 0 {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                tracing::warn!(status = format_args!("{status:#x}"), "FrameGen: interpolator encode failed");
+                tracing::warn!(
+                    status = format_args!("{status:#x}"),
+                    "FrameGen: interpolator encode failed"
+                );
             });
             external::encode_blit_copy(w.wm, cmdbuf, fence, w.curr_mtl, w.out_mtl, w.args.out_size);
             return;

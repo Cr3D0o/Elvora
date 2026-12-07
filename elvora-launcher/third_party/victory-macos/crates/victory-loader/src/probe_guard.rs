@@ -74,8 +74,8 @@ fn jump(site: u64, at: u64) -> Option<[u8; 7]> {
 pub fn patch(base: u64) -> Result<(), &'static str> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
-        VirtualProtect,
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+        VirtualAlloc, VirtualProtect,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let at = |rva: u32| (base + u64::from(rva)) as *const u8;
@@ -92,9 +92,18 @@ pub fn patch(base: u64) -> Result<(), &'static str> {
     const PAGE: usize = 0x1000;
     let mut pool = std::ptr::null_mut();
     for step in 1..2048u64 {
-        let Some(want) = base.checked_sub(step << 20) else { break };
+        let Some(want) = base.checked_sub(step << 20) else {
+            break;
+        };
         // SAFETY: a plain reservation at a hint; failure returns null.
-        pool = unsafe { VirtualAlloc(want as *const _, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        pool = unsafe {
+            VirtualAlloc(
+                want as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
         if !pool.is_null() {
             break;
         }
@@ -114,7 +123,13 @@ pub fn patch(base: u64) -> Result<(), &'static str> {
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), code_at as *mut u8, code.len());
         VirtualProtect(pool, PAGE, PAGE_EXECUTE_READ, &mut old);
-        if VirtualProtect(site as *const _, jump.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if VirtualProtect(
+            site as *const _,
+            jump.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
             return Err("the title's code could not be made writable");
         }
         std::ptr::copy_nonoverlapping(jump.as_ptr(), site as *mut u8, jump.len());
@@ -129,7 +144,8 @@ pub fn patch(base: u64) -> Result<(), &'static str> {
 /// second at most, with the total so far).
 #[cfg(windows)]
 pub fn watch() {
-    let at = COUNTER.load(std::sync::atomic::Ordering::Relaxed) as *const std::sync::atomic::AtomicU32;
+    let at =
+        COUNTER.load(std::sync::atomic::Ordering::Relaxed) as *const std::sync::atomic::AtomicU32;
     if at.is_null() {
         return;
     }
@@ -159,10 +175,18 @@ mod tests {
 
     #[test]
     fn the_trampoline_jumps_back_into_the_image() {
-        let (base, at, counter) = (0x6fff_ed55_0000u64, 0x6fff_ed45_0000u64, 0x6fff_ed45_1000u64);
+        let (base, at, counter) = (
+            0x6fff_ed55_0000u64,
+            0x6fff_ed45_0000u64,
+            0x6fff_ed45_1000u64,
+        );
         let code = trampoline(base, at, counter).unwrap();
         assert_eq!(code.len(), 38);
-        assert_eq!(&code[..2], &SITE_BYTES[..2], "the replaced inc eax comes first");
+        assert_eq!(
+            &code[..2],
+            &SITE_BYTES[..2],
+            "the replaced inc eax comes first"
+        );
         let target = |end: usize| {
             let delta = i32::from_le_bytes(code[end - 4..end].try_into().unwrap());
             (at + end as u64).wrapping_add(delta as i64 as u64)
@@ -180,7 +204,10 @@ mod tests {
         let delta = i32::from_le_bytes(j[1..5].try_into().unwrap());
         assert_eq!((site + 5).wrapping_add(delta as i64 as u64), at);
         assert_eq!(&j[5..], &[0x90, 0x90]);
-        assert!(jump(site, site + (1 << 40)).is_none(), "out of reach is refused");
+        assert!(
+            jump(site, site + (1 << 40)).is_none(),
+            "out of reach is refused"
+        );
     }
 
     /// The replaced jump's own target is the loop head we return to.
