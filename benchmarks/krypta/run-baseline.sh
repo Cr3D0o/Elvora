@@ -1,0 +1,278 @@
+#!/bin/sh
+# Reproducible KRYPTA baseline harness.
+#
+# Light mode (default) measures the existing RPF scanner and, when a KRYPTA binary exists,
+# its first scan row. Full mode also extracts the real RPF and runs both PS5 relink cases.
+# All outputs live under a private temporary directory; game inputs are only opened read-only.
+#
+#     benchmarks/krypta/run-baseline.sh --light
+#     benchmarks/krypta/run-baseline.sh --full --json --out /tmp/krypta.json
+#
+# Environment:
+#   DATASET_ROOT  default /Volumes/T7 Shield/PS5
+#   TOOLKIT       default ~/Library/Application Support/Elvora/Toolkits/0.2.42-...
+#   XBOX_SCAN     default elvora-launcher/rust/target/release/xbox-scan
+#   XBOX_EXTRACT  default elvora-launcher/rust/target/release/xbox-extract
+#   ELVORA_BACKEND default elvora-launcher/rust/target/release/elvora-backend
+#   KRYPTA        default elvora-launcher/rust/target/release/krypta
+set -eu
+
+root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+dataset_root="${DATASET_ROOT:-/Volumes/T7 Shield/PS5}"
+toolkit="${TOOLKIT:-$HOME/Library/Application Support/Elvora/Toolkits/0.2.42-arm-nightly.20261123.1-d035bffef36c}"
+xbox_scan="${XBOX_SCAN:-$root/elvora-launcher/rust/target/release/xbox-scan}"
+xbox_extract="${XBOX_EXTRACT:-$root/elvora-launcher/rust/target/release/xbox-extract}"
+backend="${ELVORA_BACKEND:-$root/elvora-launcher/rust/target/release/elvora-backend}"
+krypta="${KRYPTA:-$root/elvora-launcher/rust/target/release/krypta}"
+
+mode="light"
+json=0
+out=""
+usage() {
+    cat >&2 <<'EOF'
+usage: benchmarks/krypta/run-baseline.sh [--light|--full] [--json] [--out FILE]
+
+  --light   scan data.rpf, plus KRYPTA scan when its binary exists (default)
+  --full    also extract data.rpf and run both PS5 relink cases
+  --json    emit JSON instead of tab-separated measurements
+  --out     save the result to FILE; otherwise print it
+
+Environment: DATASET_ROOT, TOOLKIT, XBOX_SCAN, XBOX_EXTRACT, ELVORA_BACKEND, KRYPTA
+EOF
+    exit 2
+}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --light) mode="light"; shift ;;
+        --full) mode="full"; shift ;;
+        --json) json=1; shift ;;
+        --out)
+            [ $# -ge 2 ] || usage
+            out="$2"
+            shift 2
+            ;;
+        --help|-h) usage ;;
+        *) usage ;;
+    esac
+done
+
+die() {
+    echo "krypta baseline: $*" >&2
+    exit 1
+}
+need_file() {
+    [ -f "$1" ] || die "missing input file: $1"
+}
+need_dir() {
+    [ -d "$1" ] || die "missing input directory: $1"
+}
+need_exec() {
+    [ -x "$1" ] || die "missing executable: $1"
+}
+
+data="$dataset_root/GTA6/Game/data.rpf"
+gta5_app="$dataset_root/GTA5/PPSA04264-app"
+pvz_app="$dataset_root/Plants Vs. Zombies/PPSA29802-app"
+
+need_file "$data"
+need_exec "$xbox_scan"
+if [ "$mode" = "full" ]; then
+    need_dir "$gta5_app"
+    need_dir "$pvz_app"
+    need_file "$gta5_app/eboot.bin"
+    need_file "$pvz_app/eboot.bin"
+    need_exec "$xbox_extract"
+    need_exec "$backend"
+    need_exec "$toolkit/relinker"
+    [ -d "$pvz_app/Media/Modules" ] || die "missing PvZ Media/Modules"
+    [ -d "$pvz_app/Media/Plugins" ] || die "missing PvZ Media/Plugins"
+    [ -d "$pvz_app/sce_module" ] || die "missing PvZ sce_module"
+fi
+
+krypta_available=0
+if [ -x "$krypta" ]; then
+    krypta_available=1
+elif [ "$mode" = "full" ]; then
+    die "KRYPTA binary not found or not executable: $krypta"
+else
+    echo "krypta baseline: KRYPTA binary not built; skipping its row ($krypta)" >&2
+fi
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/krypta-baseline.XXXXXX")"
+cleanup() {
+    rm -rf "$tmp"
+}
+trap cleanup EXIT HUP INT TERM
+measurements="$tmp/measurements.tsv"
+printf 'label\twall_seconds\tuser_seconds\tsys_seconds\tmax_rss_bytes\texit_code\n' > "$measurements"
+last_exit=0
+
+# Run one command under /usr/bin/time -l. Failure is recorded, not fatal: the GTA V case is
+# expected to exit 2 and must not abort the harness.
+measure() {
+    label="$1"
+    shift
+    stdout_file="$tmp/$label.stdout"
+    time_file="$tmp/$label.time"
+    status=0
+    if /usr/bin/time -l "$@" >"$stdout_file" 2>"$time_file"; then
+        status=0
+    else
+        status=$?
+    fi
+    wall="$(awk '$2 == "real" { print $1; exit }' "$time_file")"
+    user="$(awk '$2 == "user" { print $1; exit }' "$time_file")"
+    sys="$(awk '$2 == "sys" { print $1; exit }' "$time_file")"
+    rss="$(awk '$2 == "maximum" && $3 == "resident" { print $1; exit }' "$time_file")"
+    [ -n "$wall" ] || die "$label produced no wall time; see $time_file"
+    [ -n "$user" ] || user=0
+    [ -n "$sys" ] || sys=0
+    [ -n "$rss" ] || rss=0
+    last_exit="$status"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$wall" "$user" "$sys" "$rss" "$status" >> "$measurements"
+    printf '  %-22s %8ss  rss=%s  exit=%s\n' "$label" "$wall" "$rss" "$status" >&2
+}
+
+echo "krypta baseline: mode=$mode dataset_root=$dataset_root" >&2
+echo "  toolkit=$toolkit" >&2
+echo "  KRYPTA=$krypta available=$krypta_available" >&2
+echo "measured commands (stderr is captured per run):" >&2
+
+# Light: two sequential scans, first (cold) then second (warm).
+measure scan_cold "$xbox_scan" --archives --carve 0 "$data"
+measure scan_warm "$xbox_scan" --archives --carve 0 "$data"
+scan_streams="$(sed -n 's/.*: \([0-9][0-9]*\) zlib streams.*/\1/p' "$tmp/scan_cold.stdout" | head -n 1)"
+[ -n "$scan_streams" ] || scan_streams=0
+
+if [ "$krypta_available" -eq 1 ]; then
+    measure krypta_scan_file "$krypta" scan "$data" --json
+    [ "$last_exit" -eq 0 ] || die "krypta_scan_file exited $last_exit"
+    if [ -d "$pvz_app" ]; then
+        measure xbox_scan_pvz "$xbox_scan" --files "$pvz_app"
+        [ "$last_exit" -eq 0 ] || die "xbox_scan_pvz exited $last_exit"
+        measure krypta_scan_pvz_jobs_1 "$krypta" scan "$pvz_app" --jobs 1 --json
+        [ "$last_exit" -eq 0 ] || die "krypta_scan_pvz_jobs_1 exited $last_exit"
+        measure krypta_scan_pvz_jobs_8 "$krypta" scan "$pvz_app" --jobs 8 --json
+        [ "$last_exit" -eq 0 ] || die "krypta_scan_pvz_jobs_8 exited $last_exit"
+    fi
+fi
+
+if [ "$mode" = "full" ]; then
+    # Extraction. The decoded count excludes manifest.tsv.
+    mkdir -p "$tmp/extract"
+    measure extract "$xbox_extract" "$data" --out "$tmp/extract"
+    decoded_files="$(find "$tmp/extract" -type f ! -name manifest.tsv | wc -l | tr -d ' ')"
+    if [ -f "$tmp/extract/manifest.tsv" ]; then
+        manifest_sha256="$(shasum -a 256 "$tmp/extract/manifest.tsv" | cut -d' ' -f1)"
+    else
+        manifest_sha256=""
+    fi
+
+    # PvZ full module relink: unwrap eboot and every non-AppleDouble PRX, then relink with
+    # relative module directories exactly as the launcher does.
+    pvz="$tmp/pvz"
+    mkdir -p "$pvz/source/sce_module" "$pvz/source/Media/Modules" \
+        "$pvz/source/Media/Plugins" "$pvz/out"
+    "$backend" unwrap-self "$pvz_app/eboot.bin" "$pvz/source/eboot.bin" >/dev/null
+    find "$pvz_app/sce_module" "$pvz_app/Media/Modules" "$pvz_app/Media/Plugins" \
+        -maxdepth 1 -type f \( -name '*.prx' -o -name '*.sprx' \) -print \
+        > "$tmp/pvz-modules.txt"
+    while IFS= read -r file; do
+        case "$(basename "$file")" in ._*) continue ;; esac
+        relative="${file#"$pvz_app"/}"
+        target="$pvz/source/$relative"
+        mkdir -p "$(dirname "$target")"
+        if ! "$backend" unwrap-self "$file" "$target" >/dev/null; then
+            cp "$file" "$target"
+        fi
+    done < "$tmp/pvz-modules.txt"
+    old_pwd="$PWD"
+    cd "$pvz/source"
+    measure pvz_relink "$toolkit/relinker" --macos --to-rosetta \
+        --module-dir Media/Modules --module-dir Media/Plugins \
+        eboot.bin "$pvz/out/eboot"
+    cd "$old_pwd"
+    pvz_outputs="$(find "$pvz/out" -type f | wc -l | tr -d ' ')"
+    pvz_eboot_bytes="$(stat -f '%z' "$pvz/out/eboot" 2>/dev/null || echo 0)"
+
+    # GTA V has no sce_module; --skip-sce-module reaches the known instruction failure.
+    gta5="$tmp/gta5"
+    mkdir -p "$gta5/source" "$gta5/out"
+    "$backend" unwrap-self "$gta5_app/eboot.bin" "$gta5/source/eboot.bin" >/dev/null
+    cd "$gta5/source"
+    measure gta5_relink_skip "$toolkit/relinker" --macos --to-rosetta --skip-sce-module \
+        eboot.bin "$gta5/out/eboot"
+    cd "$old_pwd"
+else
+    decoded_files=0
+    manifest_sha256=""
+    pvz_outputs=0
+    pvz_eboot_bytes=0
+fi
+
+if [ "$json" -eq 1 ]; then
+    command -v python3 >/dev/null 2>&1 || die "--json needs python3"
+    if [ -n "$out" ]; then
+        mkdir -p "$(dirname "$out")"
+    fi
+    python3 - "$measurements" "$out" "$mode" "$data" "$toolkit" "$dataset_root" \
+        "$scan_streams" "$decoded_files" "$manifest_sha256" "$pvz_outputs" \
+        "$pvz_eboot_bytes" <<'PY'
+import json
+import sys
+
+(tsv, out, mode, data, toolkit, dataset_root, scan_streams,
+ decoded_files, manifest_sha256, pvz_outputs, pvz_eboot_bytes) = sys.argv[1:]
+
+runs = []
+with open(tsv, encoding="utf-8") as handle:
+    header = handle.readline()
+    for line in handle:
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) != 6:
+            continue
+        label, wall, user, sys_time, rss, status = fields
+        runs.append({
+            "label": label,
+            "wall_seconds": float(wall),
+            "user_seconds": float(user),
+            "sys_seconds": float(sys_time),
+            "max_rss_bytes": int(rss),
+            "exit_code": int(status),
+        })
+
+document = {
+    "schema": 1,
+    "mode": mode,
+    "dataset_root": dataset_root,
+    "data_rpf": data,
+    "toolkit": toolkit,
+    "scan": {"zlib_streams": int(scan_streams)},
+    "extraction": {
+        "decoded_files": int(decoded_files),
+        "manifest_sha256": manifest_sha256 or None,
+    },
+    "pvz_relink": {
+        "outputs": int(pvz_outputs),
+        "eboot_bytes": int(pvz_eboot_bytes),
+    },
+    "runs": runs,
+    "note": "One-machine observations. See benchmarks/krypta/README.md for methodology and limits.",
+}
+text = json.dumps(document, indent=2, sort_keys=True) + "\n"
+if out:
+    with open(out, "w", encoding="utf-8") as handle:
+        handle.write(text)
+else:
+    sys.stdout.write(text)
+PY
+else
+    if [ -n "$out" ]; then
+        mkdir -p "$(dirname "$out")"
+        cp "$measurements" "$out"
+    else
+        cat "$measurements"
+    fi
+fi
+
+echo "krypta baseline: complete (mode=$mode)" >&2

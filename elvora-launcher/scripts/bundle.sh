@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds Elvora.app: the SwiftUI launcher, its fonts, texts and phone page, the WebRTC
 # frameworks, and the Rust programs built into the launcher: the unlock helper, the conversion
-# backend, the ARCANE engine and the Xbox preflight. No engine toolkit is required to boot; set
+# backend, the ARCANE engine, the Xbox preflight and the KRYPTA CLI. No engine toolkit is required to boot; set
 # ELVORA_TOOLKIT (or CONCORDIA_TOOLKIT) to a toolkit folder to carry one inside the app for unlocking games.
 #
 #     scripts/bundle.sh [output/Elvora.app]
@@ -46,6 +46,8 @@ engine="$root/rust/target/release/arcane"
 [ -x "$engine" ] || { echo "the ARCANE engine was not built" >&2; exit 1; }
 xbox="$root/rust/target/release/xbox-compat"
 [ -x "$xbox" ] || { echo "the Xbox preflight was not built" >&2; exit 1; }
+krypta="$root/rust/target/release/krypta"
+[ -x "$krypta" ] || { echo "the KRYPTA CLI was not built" >&2; exit 1; }
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
@@ -73,8 +75,16 @@ cp "$helper" "$app/Contents/Resources/elvora-unlocker"
 cp "$backend" "$app/Contents/Resources/elvora-backend"
 cp "$engine" "$app/Contents/Resources/arcane"
 cp "$xbox" "$app/Contents/Resources/xbox-compat"
+cp "$krypta" "$app/Contents/Resources/krypta"
 chmod +x "$app/Contents/Resources/elvora-unlocker" "$app/Contents/Resources/elvora-backend" \
-    "$app/Contents/Resources/arcane" "$app/Contents/Resources/xbox-compat"
+    "$app/Contents/Resources/arcane" "$app/Contents/Resources/xbox-compat" \
+    "$app/Contents/Resources/krypta"
+cat > "$app/Contents/Resources/cli/bin/krypta" <<'CLI'
+#!/bin/sh
+app="$(cd "$(dirname "$0")/../../../.." && pwd)"
+exec "$app/Contents/Resources/krypta" "$@"
+CLI
+chmod +x "$app/Contents/Resources/cli/bin/krypta"
 
 # WebRTC for party voice and LiveKit's renamed WebRTC + Rust helper for the optional media
 # server. They sit beside the executable in the build; the app carries them in Frameworks.

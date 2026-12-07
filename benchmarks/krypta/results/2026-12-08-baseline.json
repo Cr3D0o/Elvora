@@ -1,0 +1,235 @@
+{
+  "schema": 1,
+  "captured_at": "2026-12-08",
+  "provenance": "Observed on the machine below using the installed Toolkit and repository release binaries. One-machine measurements, not universal claims. No game data is committed.",
+  "machine": {
+    "model": "Mac15,3",
+    "chip": "Apple M3",
+    "memory_gib": 8,
+    "os": "macOS 27.2.1",
+    "os_build": "26B131",
+    "architecture": "arm64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "swift": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)"
+  },
+  "toolkit": {
+    "path": "~/Library/Application Support/Elvora/Toolkits/0.2.42-arm-nightly.20261123.1-d035bffef36c",
+    "version": "0.2.42-arm-nightly.20261123.1-d035bffef36c",
+    "relinker_version": "relinker v0.2.42-arm-nightly.20261123.1",
+    "relinker_architecture": "x86_64 Mach-O, run through Rosetta 2",
+    "manifest_files": 419,
+    "lib_files": 413,
+    "source_available_in_repository": false
+  },
+  "datasets": {
+    "xbox_gta6_data_rpf": {
+      "path": "/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf",
+      "bytes": 481544304,
+      "sha256": "e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c"
+    },
+    "xbox_gta6_executable": {
+      "path": "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe",
+      "bytes": 120181760,
+      "sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
+    },
+    "ps5_gta5_eboot": {
+      "path": "/Volumes/T7 Shield/PS5/GTA5/PPSA04264-app/eboot.bin",
+      "bytes": 70874174,
+      "sha256": "3d8227862aa7b931c5eb4f30760ba4b9437c6a03abe5f5bec50df7d1a6f1582c",
+      "app_folder_files": 60,
+      "app_folder_kib": 163968,
+      "unwrapped_eboot": {
+        "bytes": 70773934,
+        "sha256": "e4adfddae1d11cbaf7ef56fa21edb6dcfe88f0cff8821ba4140e845966769151"
+      }
+    },
+    "ps5_pvz_eboot": {
+      "path": "/Volumes/T7 Shield/PS5/Plants Vs. Zombies/PPSA29802-app/eboot.bin",
+      "bytes": 37339513,
+      "sha256": "0c4c978fdf9681271d980d720b3eaee650d7f2a225fa128a55fce76916743dfc",
+      "app_folder_files": 349,
+      "app_folder_kib": 1990272,
+      "unwrapped_eboot": {
+        "bytes": 37329513,
+        "sha256": "0008ab43f95ea730c316bbc03ee4ecd0aaf403daa3d31f54e826691516d1f82c"
+      },
+      "relink_source_bytes": 145040444
+    }
+  },
+  "runs": {
+    "xbox_scan": {
+      "command": "./target/release/xbox-scan --archives --carve 0 '/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf'",
+      "runs": [
+        {
+          "label": "cold",
+          "wall_seconds": 4.14,
+          "user_seconds": 2.48,
+          "sys_seconds": 0.34,
+          "max_rss_bytes": 4440064,
+          "exit_code": 0
+        },
+        {
+          "label": "warm",
+          "wall_seconds": 2.89,
+          "user_seconds": 2.51,
+          "sys_seconds": 0.25,
+          "max_rss_bytes": 4161536,
+          "exit_code": 0
+        }
+      ],
+      "output": {
+        "header_checks_passed": 8,
+        "zlib_streams": 28358,
+        "payload_mib": 459.1,
+        "stored_mib": 402.7,
+        "inflated_gib": 1.3,
+        "zero_padding_mib": 36.1,
+        "unread_mib": 20.3,
+        "unread_ranges": 351,
+        "bink2_signatures": 0,
+        "nested_rpf9_headers": 41,
+        "stream_index_sha256": null,
+        "stream_index_note": "No --index file was written, so there is no index hash."
+      }
+    },
+    "xbox_extract": {
+      "command": "./target/release/xbox-extract '/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf' --out /tmp/elvora-extract-1",
+      "runs": [
+        {
+          "label": "single_run",
+          "wall_seconds": 9.87,
+          "user_seconds": 6.68,
+          "sys_seconds": 1.69,
+          "max_rss_bytes": 305971200,
+          "exit_code": 0
+        }
+      ],
+      "output": {
+        "decoded_files": 21918,
+        "decoded_mib": 289.4,
+        "manifest_data_rows": 21918,
+        "output_files_including_manifest": 21919,
+        "manifest_sha256": "165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338",
+        "kind_counts": {
+          "mesh": 2672,
+          "meta": 15767,
+          "psi": 2217,
+          "rbf0": 1262
+        },
+        "named_meshes": 2664,
+        "blank_streams_skipped": 0,
+        "secondary_run": false,
+        "secondary_run_note": "Only one full extraction was run in this session; repeatability was not tested."
+      }
+    },
+    "ps5_pvz_relink": {
+      "command": "TOOLKIT/relinker --macos --to-rosetta --module-dir Media/Modules --module-dir Media/Plugins eboot.bin /tmp/elvora-pvz-relink/out/eboot",
+      "working_directory": "/tmp/elvora-pvz-relink/source",
+      "runs": [
+        {
+          "label": "run_1",
+          "wall_seconds": 19.11,
+          "user_seconds": 18.19,
+          "sys_seconds": 0.71,
+          "max_rss_bytes": 1355165696,
+          "exit_code": 0
+        },
+        {
+          "label": "run_2",
+          "wall_seconds": 20.46,
+          "user_seconds": 18.96,
+          "sys_seconds": 0.94,
+          "max_rss_bytes": 1100668928,
+          "exit_code": 0
+        }
+      ],
+      "output": {
+        "files": 10,
+        "total_bytes": 158528208,
+        "eboot_bytes": 41197520,
+        "identical_across_runs": true,
+        "comparison": "Every relative path had the same SHA-256 in both runs; no differences were printed.",
+        "sha256": {
+          "eboot": "d331f79ea4096981b96aa4e6de2a81adbac534caa6677ec69b50b7cbb378d6c4",
+          "app0/sce_module/libSceNpCppWebApi.prx.guest.prx": "1e4aaef549dd97f9adc46734dc876db4d5c94e6b37523f25d61163ddc108283b",
+          "app0/sce_module/libc.prx.guest.prx": "527aa6eeaf6322144d12a4e66f58cc03d197757d314430b72e694f8c4b3ac586",
+          "app0/Media/Plugins/lib_burst_generated.prx.guest.prx": "6547be9f16e976aad189030bae8289b46c67d6c2e020d6aedd3c7dfa687fbd1c",
+          "app0/Media/Plugins/SaveData.prx.guest.prx": "64f64e661460fa839ea57351cefcce70f64a45b25fde738b7a297896f7f7b93e",
+          "app0/Media/Plugins/PSN.prx.guest.prx": "fdd8a41ead574ec6b2f1c36e1574cd86236d9a8a6978b89ca4da9b52bc9e6081",
+          "app0/Media/Plugins/sentry.prx.guest.prx": "3edc02f8d2e945d9b1ca2d154c2f9a65dfd908ae12b1fe5b46d3744e64be11b5",
+          "app0/Media/Plugins/CommonDialog.prx.guest.prx": "050a56ed1617e49672daf3c8a57f070d1ffae2403ac445af136422d07ea2a578",
+          "app0/Media/Modules/PS5Util.prx.guest.prx": "daffd084c57f024d46b5020c2ba85246f92ffda01d672fd51e08efafd3a88667",
+          "app0/Media/Modules/Il2cppUserAssemblies.prx.guest.prx": "d6009322c18fecfbd4819a61b40a0291ab943f6d4996b34643f6076d9ca215bb"
+        }
+      }
+    },
+    "ps5_gta5_relink": {
+      "with_skip_sce_module": {
+        "command": "TOOLKIT/relinker --macos --to-rosetta --skip-sce-module eboot.bin /tmp/elvora-gta5-relink/out/eboot",
+        "working_directory": "/tmp/elvora-gta5-relink/source",
+        "wall_seconds": 12.41,
+        "user_seconds": 11.49,
+        "sys_seconds": 0.59,
+        "max_rss_bytes": 750350336,
+        "exit_code": 2,
+        "failure": "AMD-only instruction is also a guest TLS access (offset 0xb0d542)"
+      },
+      "without_skip_sce_module": {
+        "command": "TOOLKIT/relinker --macos --to-rosetta eboot.bin /tmp/elvora-gta5-relink/out/eboot",
+        "working_directory": "/tmp/elvora-gta5-relink/source",
+        "wall_seconds": 1.25,
+        "user_seconds": 0.02,
+        "sys_seconds": 0.41,
+        "max_rss_bytes": 74493952,
+        "exit_code": 2,
+        "failure": "sce_module/*.prx was not found in: /private/tmp/elvora-gta5-relink/source. Use --skip-sce-module to disable guest module processing."
+      }
+    }
+  },
+  "krypta": {
+    "status": "first increment measured",
+    "version": "0.1.0",
+    "scope": "read-only file/folder identification only; no RPF9 carving, extraction, PS5 conversion or GUI integration",
+    "measurement_method": "benchmarks/krypta/scan-medians.py: randomized command order, one warmup and 21 direct timed runs per command, time.perf_counter around the child process, median wall time; separate /usr/bin/time -l sample for peak RSS, 2026-12-08",
+    "raw_scan_medians": "results/2026-12-08-scan-medians.json",
+    "scan_pvz": {
+      "files": 157,
+      "sidecars": 191,
+      "other_skipped": 1,
+      "xbox_scan_median_ms": 15.43,
+      "krypta_jobs_1_median_ms": 13.80,
+      "krypta_jobs_8_median_ms": 13.94,
+      "krypta_jobs_8_q25_q75_ms": [13.21, 15.62],
+      "best_speedup": 1.11,
+      "observed_speedup_range": [0.99, 1.11],
+      "target_met": false
+    },
+    "scan_gta6_game": {
+      "files": 108,
+      "xbox_scan_median_ms": 14.24,
+      "krypta_jobs_8_median_ms": 15.03,
+      "krypta_jobs_8_q25_q75_ms": [13.67, 15.30],
+      "best_speedup": 0.95,
+      "observed_speedup_range": [0.95, 1.07],
+      "target_met": false
+    },
+    "single_file_scan": {
+      "path": "/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf",
+      "bytes": 481544304,
+      "format": "Rockstar RPF9 archive (GTA VI)",
+      "confidence": "high",
+      "note": "Identification only; the archive is not carved by this increment."
+    },
+    "reason": "No 2x target was met. Repeated 21-run batches ranged from 0.95x to 1.11x, within process-startup noise; these identification-only measurements must not be presented as archive-processing speedups."
+  },
+  "limitations": [
+    "Only one machine and a small number of runs; results are not universal.",
+    "No disk-I/O counter: /usr/bin/time -l reported zero block input/output operations on this setup.",
+    "No PS5 .pkg, .ffpfsc, .ucas or .utoc fixture; the PS5 datasets are unpacked app folders.",
+    "The installed Toolkit's relinker source is absent, so its internals cannot be reproduced or compared at source level.",
+    "GTA V is unsupported by the installed Toolkit: it fails on an AMD-only instruction that is also a guest TLS access.",
+    "No GUI launch or gameplay session was measured.",
+    "The extraction manifest hash identifies one observed output; a second extraction was not run.",
+    "KRYPTA archive extraction and conversion performance has not yet been measured; only its identification scan was measured and it did not meet the 2x target."
+  ]
+}

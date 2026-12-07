@@ -1,0 +1,15 @@
+[package]
+name = "krypta-core"
+description = "Shared bounded I/O, hashing and ordered parallel work for KRYPTA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+binary-reader.workspace = true
+sha2.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
