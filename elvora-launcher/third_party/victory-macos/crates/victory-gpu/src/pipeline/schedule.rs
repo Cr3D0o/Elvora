@@ -169,6 +169,15 @@ impl<T> PriorityQueue<T> {
             .iter_mut()
             .find_map(VecDeque::pop_front)
     }
+
+    /// The next pipeline a title thread is waiting for: compute, then
+    /// graphics. Used while ahead work is paused by memory pressure, so
+    /// queued Soon and Early jobs stay parked but requested work continues.
+    pub(crate) fn pop_waited(&mut self) -> Option<T> {
+        self.lanes[..Lane::Soon as usize]
+            .iter_mut()
+            .find_map(VecDeque::pop_front)
+    }
 }
 
 /// Remaining compute wait allowance: the smaller of what remains in the
@@ -332,7 +341,9 @@ impl WaitBudgets {
                 ready,
                 used_compute_budget: use_compute,
                 compute_timed_out: use_compute && !ready,
-                pipeline_timed_out: use_compute && !ready && making_elapsed() >= self.compute_budget,
+                pipeline_timed_out: use_compute
+                    && !ready
+                    && making_elapsed() >= self.compute_budget,
             };
         }
 
@@ -412,6 +423,21 @@ mod tests {
         assert_eq!(q.pop(), Some("soon 2"));
         assert_eq!(q.pop(), Some("early"));
         assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn paused_workers_take_only_pipelines_a_title_waits_for() {
+        let mut q = PriorityQueue::new();
+        q.push(Lane::Early, "early");
+        q.push(Lane::Soon, "soon");
+        q.push(Lane::Graphics, "drawn");
+        q.push(Lane::Compute, "dispatched");
+        assert_eq!(q.pop_waited(), Some("dispatched"));
+        assert_eq!(q.pop_waited(), Some("drawn"));
+        assert_eq!(q.pop_waited(), None);
+        // The parked ahead/early work remains queued for resume.
+        assert_eq!(q.pop(), Some("soon"));
+        assert_eq!(q.pop(), Some("early"));
     }
 
     #[test]
@@ -495,7 +521,8 @@ mod tests {
     /// shares the graphics budget and drops once it is spent.
     #[test]
     fn disabled_compute_wait_uses_graphics_budget() {
-        let budgets = WaitBudgets::with_budgets(Duration::from_millis(20), Duration::from_millis(500));
+        let budgets =
+            WaitBudgets::with_budgets(Duration::from_millis(20), Duration::from_millis(500));
         let done = (Mutex::new(()), Condvar::new());
 
         let first = budgets.wait_for(1, false, || Duration::ZERO, || false, &done);

@@ -12,11 +12,23 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertEqual(tuning.environment["VICTORY_IDLE_RELEASE_S"], "30")
         XCTAssertEqual(tuning.environment["VICTORY_SHADER_ARENA_420MIB"], "1")
         XCTAssertEqual(tuning.environment["VICTORY_WRITTEN_CACHE"], "1")
-        XCTAssertEqual(tuning.environment["VICTORY_PIPELINE_AHEAD"], "1")
+        // Rank 5 is opt-in: the default bundle must not turn it on.
+        XCTAssertNil(tuning.environment["VICTORY_PIPELINE_AHEAD"])
         XCTAssertNil(tuning.environment["VICTORY_RENDER_SCALE"])
         XCTAssertNil(tuning.environment["VICTORY_LEAVE_OUT"])
         XCTAssertTrue(tuning.summary.contains("16 MB texture heaps"))
         XCTAssertTrue(tuning.summary.contains("30 s idle release"))
+    }
+
+    func testPipelineAheadIsOnlyAddedWhenTheUserEnabledIt() {
+        let off = VXTuning.automatic(memoryGB: 8, state: VXTuningState(mode: "optimised"))
+        XCTAssertNil(off.environment["VICTORY_PIPELINE_AHEAD"])
+        XCTAssertFalse(off.pipelineAhead)
+
+        let on = VXTuning.automatic(memoryGB: 8,
+                                    state: VXTuningState(mode: "optimised", pipelineAheadEnabled: true))
+        XCTAssertEqual(on.environment["VICTORY_PIPELINE_AHEAD"], "1")
+        XCTAssertTrue(on.summary.contains("pipelines start when set"))
     }
 
     func testALargerMacKeepsItsMeasuredSetAndOnlyAddsWhatWasPersisted() {
@@ -44,6 +56,94 @@ final class VXPerformanceTests: XCTestCase {
         let tuning = VXTuning(renderScale: 0.5, ramLow: 0.2, ramFree: 0.26)
         XCTAssertEqual(tuning.environment["VICTORY_RAM_LOW"], "0.2")
         XCTAssertEqual(tuning.environment["VICTORY_RAM_FREE"], "0.26")
+    }
+
+    // MARK: Pipeline ahead
+
+    private func aheadInputs() -> (VXManifest, VXWarmResult, VXCacheReport) {
+        let key = String(repeating: "a", count: 32)
+        let manifest = VXManifest(titleID: "TITLE", build: "1", identity: "identity",
+                                  mode: "optimised", sourceRunToken: "run", keys: [key])
+        let warm = VXWarmResult(manifestFingerprint: manifest.fingerprint,
+                                runtimeFingerprint: "runtime",
+                                requestedKeys: 1, made: 1, durationSeconds: 1,
+                                hostLibraryBytesAfter: 100, succeeded: true, completed: true)
+        let report = VXCacheReport(bytes: 100, files: 2, pipelinesBytes: 100,
+                                   libraryBytes: 100, prebuilt: true, libraryMapped: true)
+        return (manifest, warm, report)
+    }
+
+    func testPipelineAheadNeedsEveryPositivePreparedCacheSignal() {
+        let (manifest, warm, report) = aheadInputs()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ahead-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let enabled = VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                   manifest: manifest, warm: warm,
+                                                   cacheReport: report, mode: "optimised",
+                                                   cacheURL: root)
+        XCTAssertTrue(enabled.enabled)
+        XCTAssertEqual(enabled.environment["VICTORY_PIPELINE_AHEAD_MAX"], "2048")
+        XCTAssertTrue(enabled.environment["VICTORY_PIPELINE_AHEAD_PAUSE_FILE"]?.hasPrefix("Z:") == true)
+        XCTAssertEqual(enabled.pauseFile?.lastPathComponent, VXPipelineAheadPolicy.pauseFileName)
+
+        XCTAssertEqual(VXPipelineAheadPolicy.decide(requested: false, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: root).status, .notRequested)
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: false,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: root).enabled)
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: nil, warm: warm,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: root).enabled)
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: report, mode: "checkout",
+                                                    cacheURL: root).enabled)
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: nil,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: root).enabled)
+        var partial = warm
+        partial.completed = false
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: partial,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: root).enabled)
+        var noPrebuild = report
+        noPrebuild.prebuilt = false
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: noPrebuild, mode: "optimised",
+                                                    cacheURL: root).enabled)
+        var stale = report
+        stale.libraryBytes = 0
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: stale, mode: "optimised",
+                                                    cacheURL: root).enabled)
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: root, libraryMapped: false).enabled)
+        XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                    manifest: manifest, warm: warm,
+                                                    cacheReport: report, mode: "optimised",
+                                                    cacheURL: nil).enabled)
+    }
+
+    func testPipelineAheadPauseFileIsAtomicAndStaysInTheCache() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ahead-pause-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try VXPipelineAheadPolicy.setPaused(true, cacheURL: root)
+        XCTAssertTrue(VXPipelineAheadPolicy.isPaused(cacheURL: root))
+        XCTAssertEqual(try Data(contentsOf: VXPipelineAheadPolicy.pauseFile(in: root)).count, 0)
+        try VXPipelineAheadPolicy.setPaused(false, cacheURL: root)
+        XCTAssertFalse(VXPipelineAheadPolicy.isPaused(cacheURL: root))
+        XCTAssertEqual(VXPipelineAheadPolicy.windowsPath(root.appendingPathComponent("cache/ahead.pause")),
+                       VXPipelineAheadPolicy.windowsPath(root) + "\\cache\\ahead.pause")
     }
 
     // MARK: A/B protocol

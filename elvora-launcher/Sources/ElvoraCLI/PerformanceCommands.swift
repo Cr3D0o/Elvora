@@ -309,11 +309,19 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     let session = try VXPlay.start(plan)
     var memory = VXMemorySampler(budgetMB: 8_192)
     var nextMemorySample = Date()
+    var aheadPaused = false
     let deadline = Date().addingTimeInterval(Double(seconds))
     while Date() < deadline, session.process.isRunning {
         if Date() >= nextMemorySample {
             if let snapshot = VXMemoryTelemetry.sample(rootPID: session.process.processIdentifier) {
                 memory.observe(snapshot)
+                // The same control the app's watchdog uses: the first warning or critical notice
+                // pauses ahead work for the rest of this run. It is never resumed in-run, because
+                // a pressure episode is evidence to back off, not a signal to restart compiling.
+                if plan.pipelineAhead.enabled, !aheadPaused, memory.pressureEvents > 0 {
+                    try? VXPipelineAheadPolicy.setPaused(true, cacheURL: cache.cacheURL)
+                    aheadPaused = true
+                }
             }
             nextMemorySample = Date().addingTimeInterval(1)
         }
@@ -329,15 +337,51 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
     let clean = signals.isClean && !stop.forced && stop.exited && status.titleExit == "0"
     let evidence = VXStartupEvidence.read(log: log)
+    // A pause marker belongs to this run only. Clear it after every stop so a crash or a forced
+    // stop cannot make the next prepared launch inherit background work that never resumes.
+    VXPipelineAheadPolicy.clearPause(cacheURL: cache.cacheURL)
     _ = try VXManifestRecorder.attachStartup(plan: plan, log: log,
                                              runToken: plan.runToken, clean: clean)
     let report = VXCache.report(cache: cache.layout.cacheURL, driver: cache.layout.driverCacheURL)
+    let ahead = evidence?.pipelineAhead
+    var pipelineAheadJSON: [String: Any] = [
+        "requested": plan.pipelineAhead.enabled || plan.performance.tuning.pipelineAhead,
+        "status": plan.pipelineAhead.status.rawValue,
+        "reason": plan.pipelineAhead.reason,
+        "queue_limit": plan.pipelineAhead.queueLimit,
+        "pause_file": plan.pipelineAhead.pauseFile.map { $0.path as Any } ?? NSNull(),
+        "paused_for_pressure": aheadPaused,
+        "summary": ahead.map { $0.summary as Any } ?? NSNull(),
+    ]
+    if let ahead {
+        pipelineAheadJSON["admitted"] = ahead.admitted
+        pipelineAheadJSON["started"] = ahead.started
+        pipelineAheadJSON["completed"] = ahead.completed
+        pipelineAheadJSON["failed"] = ahead.failed
+        pipelineAheadJSON["reused"] = ahead.reused
+        pipelineAheadJSON["skipped"] = ahead.skipped
+        pipelineAheadJSON["paused"] = ahead.paused
+        pipelineAheadJSON["pending"] = ahead.pending
+        pipelineAheadJSON["first_use_cold"] = ahead.firstUseCold
+        pipelineAheadJSON["first_use_waits"] = ahead.firstUseWaits
+        pipelineAheadJSON["first_use_wait_ms"] = ahead.firstUseWaitMS
+        pipelineAheadJSON["ahead_ready_first_use"] = ahead.aheadReadyFirstUse
+        pipelineAheadJSON["ahead_waits"] = ahead.aheadWaits
+        pipelineAheadJSON["ahead_wait_ms"] = ahead.aheadWaitMS
+    } else {
+        for key in ["admitted", "started", "completed", "failed", "reused", "skipped",
+                    "paused", "pending", "first_use_cold", "first_use_waits", "first_use_wait_ms",
+                    "ahead_ready_first_use", "ahead_waits", "ahead_wait_ms"] {
+            pipelineAheadJSON[key] = NSNull()
+        }
+    }
     var data: [String: Any] = ["game_id": resolved.game.id, "title_id": resolved.game.titleID,
                                "log": log.path, "clean": clean,
                                "title_exit": status.titleExit ?? NSNull(),
                                "forced_stop": stop.forced,
                                "manifest_fingerprint": manifest?.fingerprint ?? NSNull(),
                                "warm_ready": manifest.map { warmStore.load().result(for: $0)?.state(for: $0) == .warm } ?? false,
+                               "pipeline_ahead": pipelineAheadJSON,
                                "driver_cache_bytes": report.driverBytes ?? NSNull(),
                                "lever": plan.performance.tuning.lever?.rawValue ?? NSNull(),
                                "tuning": plan.performance.tuning.summary,
@@ -356,7 +400,15 @@ func performancePlay(context: Context) throws -> CLIOutcome {
         data["first_frame_times_ms"] = []
     }
     let ttff = evidence.map { String(format: "%.2f", $0.timeToFirstFrameSeconds) } ?? "unavailable"
-    let human = "Prepared VX run: \(ttff) s to first frame; clean \(clean ? "yes" : "no"); driver cache \(byteText(report.driverBytes ?? 0))."
+    let aheadText: String
+    if let ahead {
+        aheadText = "; pipeline ahead \(ahead.summary)"
+    } else if plan.pipelineAhead.enabled {
+        aheadText = "; pipeline ahead enabled but the runtime printed no summary"
+    } else {
+        aheadText = ""
+    }
+    let human = "Prepared VX run: \(ttff) s to first frame; clean \(clean ? "yes" : "no"); driver cache \(byteText(report.driverBytes ?? 0))\(aheadText)."
     return CLIOutcome(data: data, human: human, exit: clean ? 0 : 1)
 }
 

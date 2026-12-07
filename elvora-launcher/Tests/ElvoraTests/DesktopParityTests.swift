@@ -117,12 +117,7 @@ final class DesktopParityTests: XCTestCase {
             .appendingPathComponent("Elvora-performance-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let rows = model.performanceRows(store: PerformanceStore(folder: folder))
-        XCTAssertEqual(rows.map(\.id), ["performance-section", "performance-real", "performance-arcane",
-                                        "performance-vx", "performance-vx-cache", "performance-models",
-                                        "performance-gates", "performance-vx-tuning", "performance-vx-mode",
-                                        "performance-vx-lever", "performance-vx-lowdetail", "performance-vx-ladder",
-                                        "performance-vx-governor", "performance-vx-ceiling",
-                                        "performance-vx-reset", "performance-protocol"])
+                XCTAssertEqual(rows.map(\.id), ["performance-section", "performance-real", "performance-arcane", "performance-vx", "performance-vx-cache", "performance-models", "performance-gates", "performance-vx-tuning", "performance-vx-mode", "performance-vx-lever", "performance-vx-pipeline-ahead", "performance-vx-lowdetail", "performance-vx-ladder", "performance-vx-governor", "performance-vx-ceiling", "performance-vx-reset", "performance-protocol"])
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("None recorded"))
         XCTAssertTrue(try row(rows, "performance-arcane").title.contains("ARCANE"))
         XCTAssertTrue(try row(rows, "performance-vx").title.contains("VX"))

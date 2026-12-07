@@ -68,7 +68,10 @@ final class VXPlayTests: XCTestCase {
                       titleID: String? = nil,
                       build: String? = nil,
                       recordPipelines: Bool = false,
-                      lever: VXMemoryLever? = nil) throws -> VXPlay.Plan {
+                      lever: VXMemoryLever? = nil,
+                      requirePreparedPipelineAhead: Bool = false,
+                      manifestStore: VXManifestStore = VXManifestStore(),
+                      warmStore: VXWarmStore = VXWarmStore()) throws -> VXPlay.Plan {
         try VXPlay.plan(executable: executable ?? game,
                              environment: environment,
                              script: script,
@@ -84,7 +87,91 @@ final class VXPlayTests: XCTestCase {
                              titleID: titleID,
                              build: build,
                              recordPipelines: recordPipelines,
-                             lever: lever)
+                             lever: lever,
+                             requirePreparedPipelineAhead: requirePreparedPipelineAhead,
+                             manifestStore: manifestStore,
+                             warmStore: warmStore)
+    }
+
+    private func seedWarmHostCache(for plan: VXPlay.Plan) throws -> (VXManifestStore, VXWarmStore, VXManifest) {
+        let cache = try XCTUnwrap(plan.cache)
+        let pipelines = cache.layout.cacheURL.appendingPathComponent("pipelines", isDirectory: true)
+        try manager.createDirectory(at: pipelines, withIntermediateDirectories: true)
+        try Data([1]).write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
+        try "tag\n\(String(repeating: "a", count: 32))\n".write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"),
+                                                          atomically: true, encoding: .utf8)
+        let manifest = VXManifest(titleID: cache.identity.titleID, build: "",
+                                  identity: cache.identity.digest, mode: "optimised",
+                                  sourceRunToken: "run",
+                                  keys: [String(repeating: "a", count: 32)])
+        let manifestStore = VXManifestStore(root: root.appendingPathComponent("manifests", isDirectory: true))
+        try manifestStore.save(manifest)
+        let warmStore = VXWarmStore(folder: root.appendingPathComponent("performance", isDirectory: true))
+        try warmStore.record(VXWarmResult(manifestFingerprint: manifest.fingerprint,
+                                          runtimeFingerprint: "runtime",
+                                          requestedKeys: 1, made: 1, durationSeconds: 1,
+                                          hostLibraryBytesAfter: 1, succeeded: true, completed: true))
+        return (manifestStore, warmStore, manifest)
+    }
+
+    func testPreparedPipelineAheadIsEnabledOnlyWithWarmHostEvidence() throws {
+        let environment = ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_PIPELINE_AHEAD": "1"]
+        let base = try plan(environment: environment)
+        let (manifestStore, warmStore, manifest) = try seedWarmHostCache(for: base)
+        let gated = try plan(environment: environment, requirePreparedPipelineAhead: true,
+                             manifestStore: manifestStore, warmStore: warmStore)
+        XCTAssertTrue(gated.pipelineAhead.enabled, gated.pipelineAhead.reason)
+        XCTAssertEqual(gated.environment["VICTORY_PIPELINE_AHEAD"], "1")
+        XCTAssertEqual(gated.environment["VICTORY_PIPELINE_AHEAD_MAX"], "2048")
+        XCTAssertTrue(gated.environment["VICTORY_PIPELINE_AHEAD_PAUSE_FILE"]?.hasPrefix("Z:") == true)
+        XCTAssertTrue(gated.performance.tuning.pipelineAhead)
+        XCTAssertEqual(gated.pipelineAheadEnvironment["VICTORY_PIPELINE_AHEAD_MAX"], "2048")
+        XCTAssertEqual(gated.pipelineAhead.pauseFile?.lastPathComponent, VXPipelineAheadPolicy.pauseFileName)
+        XCTAssertEqual(manifest.mode, "optimised")
+    }
+
+    func testPreparedPipelineAheadIsStrippedWhenTheWarmEvidenceIsAbsent() throws {
+        let environment = ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_PIPELINE_AHEAD": "1"]
+        let gated = try plan(environment: environment, requirePreparedPipelineAhead: true)
+        XCTAssertFalse(gated.pipelineAhead.enabled)
+        XCTAssertTrue(gated.pipelineAhead.reason.contains("manifest"), gated.pipelineAhead.reason)
+        XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD"])
+        XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD_MAX"])
+        XCTAssertFalse(gated.performance.tuning.pipelineAhead)
+    }
+
+    func testPreparePlayClearsAStalePipelineAheadPauseFile() throws {
+        let environment = ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_PIPELINE_AHEAD": "1"]
+        let base = try plan(environment: environment)
+        let (manifestStore, warmStore, _) = try seedWarmHostCache(for: base)
+        let cache = try XCTUnwrap(base.cache)
+        let pause = VXPipelineAheadPolicy.pauseFile(in: cache.layout.cacheURL)
+        try VXPipelineAheadPolicy.setPaused(true, cacheURL: cache.layout.cacheURL)
+        XCTAssertTrue(manager.fileExists(atPath: pause.path))
+
+        let prepared = try VXPlay.preparePlay(executable: game, environment: environment,
+                                             script: script, log: log, lock: lock, quit: quit,
+                                             physicalMemory: 8 << 30, home: root, fileManager: manager,
+                                             driverCacheURL: driverCache,
+                                             manifestStore: manifestStore, warmStore: warmStore)
+        XCTAssertTrue(prepared.pipelineAhead.enabled, prepared.pipelineAhead.reason)
+        XCTAssertFalse(manager.fileExists(atPath: pause.path))
+    }
+
+    func testExplicitPipelineAheadDisableWinsOnThePreparedSide() throws {
+        let environment = ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_PIPELINE_AHEAD": "0"]
+        let gated = try plan(environment: environment, requirePreparedPipelineAhead: true)
+        XCTAssertEqual(gated.environment["VICTORY_PIPELINE_AHEAD"], "0")
+        XCTAssertEqual(gated.pipelineAhead.status, .disabled)
+        XCTAssertFalse(gated.performance.tuning.pipelineAhead)
+    }
+
+    func testCheckoutSideDoesNotApplyThePipelineAheadGate() throws {
+        let environment = ["VX_PERFORMANCE_MODE": "checkout", "VICTORY_PIPELINE_AHEAD": "1"]
+        let gated = try plan(environment: environment, requirePreparedPipelineAhead: true)
+        XCTAssertEqual(gated.pipelineAhead.status, .notApplicable)
+        XCTAssertFalse(gated.performance.tuning.pipelineAhead)
+        XCTAssertNil(gated.environment["VICTORY_PIPELINE_AHEAD_MAX"])
     }
 
     func testASingleLeverPlanForcesTheCandidateSideAndAppliesOnlyThatSwitch() throws {
@@ -303,7 +390,8 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(optimised.environment["VICTORY_IDLE_RELEASE_S"], "30")
         XCTAssertEqual(optimised.environment["VICTORY_SHADER_ARENA_420MIB"], "1")
         XCTAssertEqual(optimised.environment["VICTORY_WRITTEN_CACHE"], "1")
-        XCTAssertEqual(optimised.environment["VICTORY_PIPELINE_AHEAD"], "1")
+        // The pipeline-ahead experiment is opt-in and not part of the automatic bundle.
+        XCTAssertNil(optimised.environment["VICTORY_PIPELINE_AHEAD"])
         XCTAssertEqual(optimised.performance.tuning.textureHeapMB, 16)
         XCTAssertTrue(optimised.performance.summary.contains("16 MB texture heaps"), optimised.performance.summary)
 

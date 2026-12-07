@@ -187,7 +187,7 @@ func commandOutputSchema(_ name: String) -> [String: Any] {
     case "performance import": keys = ["run_id", "profile", "source", "samples", "schema_version"]
     case "performance record": keys = ["game_id", "title_id", "clean", "manifest_path", "fingerprint", "keys", "truncated", "log", "cache", "seconds"]
     case "performance warm": keys = ["game_id", "title_id", "manifest_fingerprint", "runtime_fingerprint", "requested", "known", "skipped", "made", "bad", "refused", "crashed", "succeeded", "completed", "duration_seconds", "driver_cache_before", "driver_cache_after", "driver_cache_growth", "host_library_before", "host_library_after", "host_pipeline_built", "log"]
-    case "performance play": keys = ["game_id", "title_id", "log", "clean", "title_exit", "forced_stop", "time_to_first_frame_seconds", "first_frame_times_ms", "manifest_fingerprint", "warm_ready", "driver_cache_bytes", "cache"]
+    case "performance play": keys = ["game_id", "title_id", "log", "clean", "title_exit", "forced_stop", "time_to_first_frame_seconds", "first_frame_times_ms", "manifest_fingerprint", "warm_ready", "pipeline_ahead", "driver_cache_bytes", "cache"]
     case "library add-directory": keys = ["added", "folders"]
     case "library remove-directory": keys = ["removed", "folders", "files_deleted", "would_remove"]
     case "library scan", "library refresh": keys = ["games", "discovered", "installed", "duplicates", "incomplete", "folders", "duration_ms", "games_detail"]

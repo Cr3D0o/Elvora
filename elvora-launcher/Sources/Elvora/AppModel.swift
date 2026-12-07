@@ -4314,6 +4314,11 @@ final class AppModel: ObservableObject {
             // One parse of the runtime's frame report, reused by the summary and the governor.
             let samples = VXFrameLog.samples(in: text)
             let summary = VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames)
+            // Rank 5 evidence is parsed from the runtime's own summary line, never inferred from
+            // the switch being on: a missing line means the runtime did no ahead work.
+            let pipelineAhead = VXPipelineAheadEvidence.read(logText: text)
+            let aheadRequested = plan.pipelineAhead.enabled
+                || plan.performance.tuning.pipelineAhead
             let run = summary.map {
                 VXABRun(mode: mode, profile: profile, build: build, titleID: id,
                         durationSeconds: duration, summary: $0,
@@ -4323,7 +4328,10 @@ final class AppModel: ObservableObject {
                         cacheIdentity: plan.cache?.identity.digest,
                         peakResidentMB: capturePeakResidentMB,
                         peakSwapUsedMB: capturePeakSwapMB,
-                        pressureEvents: capturePressureEvents)
+                        pressureEvents: capturePressureEvents,
+                        pipelineAheadRequested: aheadRequested,
+                        pipelineAheadStatus: plan.pipelineAhead.status.rawValue,
+                        pipelineAhead: pipelineAhead)
             }
             let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
             // The recording run is the only run allowed to archive a manifest. A forced stop,
@@ -4374,7 +4382,8 @@ final class AppModel: ObservableObject {
                                    ladderRequested: ladderRequested)
             }
             let state = updated ?? store.load()
-            let note = Self.vxRunNote(state: state, summary: summary, titleID: id)
+            let note = Self.vxRunNote(state: state, summary: summary, titleID: id,
+                                      pipelineAhead: pipelineAhead)
             await MainActor.run { [weak self] in
                 guard let self, self.xboxVX?.gameID == id else { return }
                 self.xboxVX?.tuning = note
@@ -4402,12 +4411,16 @@ final class AppModel: ObservableObject {
     /// The one paragraph the panel keeps after a run: the measured frame report, the tuning that
     /// survives, and what the A/B still needs.
     nonisolated static func vxRunNote(state: VXTuningState, summary: VXFrameSummary?,
-                                      titleID: String) -> String {
+                                      titleID: String,
+                                      pipelineAhead: VXPipelineAheadEvidence? = nil) -> String {
         var parts: [String] = []
         if let summary {
             parts.append(String(format: "This run: %d report lines, p50 %.1f ms (%.1f fps), p95 %.1f ms, %d draws.",
                                 summary.frames, summary.medianFrameTimeMS, summary.medianFPS,
                                 summary.p95FrameTimeMS, summary.medianDrawsPerFrame))
+        }
+        if let pipelineAhead {
+            parts.append("Pipeline ahead: \(pipelineAhead.summary).")
         }
         parts.append(state.summary(titleID: titleID) + ".")
         parts.append(state.abEvaluation(titleID: titleID).summary)
@@ -4426,7 +4439,12 @@ final class AppModel: ObservableObject {
             guard let self, self.xboxVX?.isLive == true else { return }
             let store = VXTuningStore()
             let state = (try? store.update { $0.recordPressure() }) ?? store.load()
-            self.show("Memory pressure: the next VX launch keeps more memory free.", symbol: "memorychip")
+            // Pause the runtime's ahead workers at the first warning or critical notice. The
+            // marker is cleared before the next launch, so a run cannot inherit a stale pause.
+            if self.xboxVX?.cacheApplied == true, let cacheURL = self.xboxVX?.cache?.cacheURL {
+                try? VXPipelineAheadPolicy.setPaused(true, cacheURL: cacheURL)
+            }
+            self.show("Memory pressure: pipeline-ahead work paused for this run; the next VX launch keeps more memory free.", symbol: "memorychip")
             self.xboxVX?.tuning = state.summary(titleID: self.xboxVX?.gameID)
         }
         source.resume()
@@ -4434,6 +4452,9 @@ final class AppModel: ObservableObject {
     }
 
     private func stopVXPressureWatch() {
+        if xboxVX?.cacheApplied == true, let cacheURL = xboxVX?.cache?.cacheURL {
+            VXPipelineAheadPolicy.clearPause(cacheURL: cacheURL)
+        }
         vxPressure?.cancel()
         vxPressure = nil
     }

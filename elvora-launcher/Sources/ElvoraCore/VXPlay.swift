@@ -58,6 +58,12 @@ public enum VXPlay {
         public let runtimePrebuilt: Bool
         /// The verified-build state for diagnostics and for callers that show the runtime build.
         public let runtimeDetail: String
+        /// Whether in-run pipeline-ahead work was requested and, if so, whether the prepared
+        /// cache gate allowed it. It is evidence for the panel, not a separate launch plan.
+        public let pipelineAhead: VXPipelineAheadDecision
+
+        /// The effective pipeline-ahead environment actually handed to the runtime.
+        public var pipelineAheadEnvironment: [String: String] { pipelineAhead.environment }
     }
 
     /// Which side of the VX A/B a run is on: the checkout's own defaults, or the candidate profile.
@@ -85,7 +91,17 @@ public enum VXPlay {
         /// Whether this launch is the one-run no-draws CPU ceiling diagnostic.
         public let ceilingProbe: Bool
         /// The extra documented switches applied for this Mac, empty on the checkout side.
-        public let tuning: VXTuning
+        public var tuning: VXTuning
+
+        /// A copy with only the effective pipeline-ahead tuning changed. Every other measured
+        /// switch is preserved exactly.
+        public func withPipelineAhead(_ enabled: Bool) -> Performance {
+            var copy = tuning
+            copy.pipelineAhead = enabled
+            return Performance(memoryGB: memoryGB, profile: profile, console: console, host: host,
+                               gpuBudgetMB: gpuBudgetMB, memorySaver: memorySaver, mode: mode,
+                               ceilingProbe: ceilingProbe, tuning: copy)
+        }
 
         public var summary: String {
             let gpu = host == "metal" ? "VIctory Metal host" : "D3DMetal"
@@ -496,7 +512,10 @@ public enum VXPlay {
                             build: String? = nil,
                             cacheContext: VXCacheState? = nil,
                             recordPipelines: Bool = false,
-                            lever: VXMemoryLever? = nil) throws -> Plan {
+                            lever: VXMemoryLever? = nil,
+                            requirePreparedPipelineAhead: Bool = false,
+                            manifestStore: VXManifestStore = VXManifestStore(),
+                            warmStore: VXWarmStore = VXWarmStore()) throws -> Plan {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
         let root = try resolveRoot(environment: environment, explicitScript: script, fileManager: manager)
@@ -564,7 +583,7 @@ public enum VXPlay {
             // checkout. The candidate is opt-in, not an assumed improvement.
             mode = .checkout
         }
-        let performance = try applyPerformance(profile: profile, console: console, memory: memory,
+        var performance = try applyPerformance(profile: profile, console: console, memory: memory,
                                                wine: wine, environment: &environment, mode: mode,
                                                state: tuning, fileManager: manager, lever: lever)
         // The runtime build is host-specific. Check the record against the host this launch
@@ -630,6 +649,47 @@ public enum VXPlay {
             environment.removeValue(forKey: "VICTORY_CACHE_DIR")
         }
         try VXLaunchEnvironment.validate(cache, environment: environment)
+
+        // Pipeline-ahead is only a prepared launch feature. The plan used by unit tests and by
+        // a caller that only needs a summary keeps its old environment; the real Play path opts
+        // into this gate. A stale switch is never left behind when the warm evidence is absent.
+        var pipelineAhead = VXPipelineAheadDecision.notRequested()
+        let aheadRequested = environment["VICTORY_PIPELINE_AHEAD"] == "1"
+        if aheadRequested && mode == .optimised && requirePreparedPipelineAhead {
+            let modeString = mode.rawValue + (performance.tuning.lowDetail ? "-lowdetail" : "")
+            let manifest = try? manifestStore.load(titleID: cache.identity.titleID,
+                                                   identity: cache.identity.digest,
+                                                   mode: modeString)
+            let warm = manifest.flatMap { warmStore.load().result(for: $0) }
+            let mapped = VXCache.libraryMapped(log: log)
+            let report = VXCache.report(cache: cache.layout.cacheURL,
+                                        driver: cache.layout.driverCacheURL,
+                                        libraryMapped: mapped)
+            pipelineAhead = VXPipelineAheadPolicy.decide(requested: true,
+                                                         cacheApplied: cacheApplied,
+                                                         manifest: manifest,
+                                                         warm: warm,
+                                                         cacheReport: report,
+                                                         mode: modeString,
+                                                         cacheURL: cacheApplied ? cache.layout.cacheURL : nil,
+                                                         libraryMapped: mapped)
+            if pipelineAhead.enabled {
+                for (key, value) in pipelineAhead.environment { environment[key] = value }
+                performance = performance.withPipelineAhead(true)
+            } else {
+                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD")
+                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_MAX")
+                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_PAUSE_FILE")
+                performance = performance.withPipelineAhead(false)
+            }
+        } else if aheadRequested && mode == .checkout {
+            pipelineAhead = .notApplicable("the checkout side leaves the runtime profile untouched")
+        } else if environment["VICTORY_PIPELINE_AHEAD"] == "0" {
+            pipelineAhead = .disabled("explicitly disabled by VICTORY_PIPELINE_AHEAD=0")
+            performance = performance.withPipelineAhead(false)
+        } else if aheadRequested {
+            pipelineAhead = .notApplicable("this plan did not require a prepared cache")
+        }
         let quit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
         environment["VICTORY_QUIT_FILE"] = quit.path
         // The runtime writes its pipeline book only when this is exactly "1". An inherited value
@@ -665,7 +725,8 @@ public enum VXPlay {
                     cacheApplied: cacheApplied,
                     recordPipelines: recordPipelines,
                     runtimePrebuilt: runtimeStatus.isReady,
-                    runtimeDetail: runtimeStatus.detail)
+                    runtimeDetail: runtimeStatus.detail,
+                    pipelineAhead: pipelineAhead)
     }
 
     /// The only way to prepare a Play: the dump is staged, then readiness and the plan are built
@@ -688,7 +749,9 @@ public enum VXPlay {
                                    build: String? = nil,
                                    driverCacheURL: URL? = nil,
                                    recordPipelines: Bool = false,
-                                   lever: VXMemoryLever? = nil) throws -> Plan {
+                                   lever: VXMemoryLever? = nil,
+                                   manifestStore: VXManifestStore = VXManifestStore(),
+                                   warmStore: VXWarmStore = VXWarmStore()) throws -> Plan {
         let staged = try stageGameFiles(for: executable, home: home, fileManager: fileManager)
         let readiness = readiness(executable: staged, source: executable,
                                   titleID: titleID, build: build,
@@ -699,12 +762,17 @@ public enum VXPlay {
         guard readiness.blocksPlay else {
             throw Failure("VX is not ready", readiness.summary)
         }
-        return try plan(executable: staged, environment: environment, script: script, log: log,
-                        lock: lock, quit: quit, profile: profile, console: console,
-                        physicalMemory: physicalMemory, home: home, fileManager: fileManager,
-                        tuning: tuning, titleID: titleID, source: executable, build: build,
-                        cacheContext: readiness.cache, recordPipelines: recordPipelines,
-                        lever: lever)
+        let prepared = try plan(executable: staged, environment: environment, script: script, log: log,
+                                lock: lock, quit: quit, profile: profile, console: console,
+                                physicalMemory: physicalMemory, home: home, fileManager: fileManager,
+                                tuning: tuning, titleID: titleID, source: executable, build: build,
+                                cacheContext: readiness.cache, recordPipelines: recordPipelines,
+                                lever: lever, requirePreparedPipelineAhead: true,
+                                manifestStore: manifestStore, warmStore: warmStore)
+        if let cache = prepared.cache {
+            VXPipelineAheadPolicy.clearPause(cacheURL: cache.layout.cacheURL, fileManager: fileManager)
+        }
+        return prepared
     }
 
     /// Starts the plan's script with its output appended to the run log. The lock is taken here,

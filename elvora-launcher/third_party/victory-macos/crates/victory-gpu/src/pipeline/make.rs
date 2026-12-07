@@ -43,7 +43,18 @@
 //! Started at the record, the list's pipelines are made side by side
 //! before and while it is translated; no draw or dispatch is dropped that
 //! was not before.
+//!
+//! The ahead queue is bounded by `VICTORY_PIPELINE_AHEAD_MAX` (2048 by
+//! default, 1 to 8192): when it is full, a title-set pipeline is skipped
+//! rather than delaying the draw that later waits for it. A pipeline the
+//! pre-build already put in the host library is not queued at all. While a
+//! `VICTORY_PIPELINE_AHEAD_PAUSE_FILE` exists, no new ahead job is admitted
+//! and workers take only requested work; Elvora writes that file when macOS
+//! reports memory pressure. `pipeline ahead summary` reports what actually
+//! started, completed, failed, was reused or skipped, and what first uses
+//! waited for.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -71,8 +82,14 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     /// Whether it went into the lane of pipelines the title set on a list
-    /// ([`ahead`]).
+    /// ([`ahead`]), and whether it was admitted once for that lane. The
+    /// admitted flag is what the bounded queue counts; duplicate queue
+    /// entries never reserve or release a second slot.
     soon: AtomicBool,
+    ahead_admitted: AtomicBool,
+    ahead_started: AtomicBool,
+    ahead_counted: AtomicBool,
+    ahead_reused: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// A runtime policy that permanently omits this title pipeline before
     /// any early or first-use queue can start it.
@@ -107,7 +124,10 @@ fn log_compile_omission(omission: CompileOmission) {
         CompileOmission::RayPassSkipped => 2,
     };
     if LOGGED_COMPILE_OMISSION.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        tracing::info!(reason = omission.label(), "runtime pipeline compile omission enabled");
+        tracing::info!(
+            reason = omission.label(),
+            "runtime pipeline compile omission enabled"
+        );
     }
 }
 
@@ -193,6 +213,10 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             soon: AtomicBool::new(false),
+            ahead_admitted: AtomicBool::new(false),
+            ahead_started: AtomicBool::new(false),
+            ahead_counted: AtomicBool::new(false),
+            ahead_reused: AtomicBool::new(false),
             made,
             compile_omission: None,
             refusal: OnceLock::new(),
@@ -212,12 +236,21 @@ impl Pending {
     }
 
     fn make(&self) {
+        // A promised ahead slot is released when work actually starts, not
+        // when it was queued; a queued job that never starts must not leak a
+        // slot. Counters are one-shot even if another lane calls `make` too.
+        let ahead = self.ahead_admitted.load(Ordering::Relaxed);
+        if ahead && !self.ahead_started.swap(true, Ordering::Relaxed) {
+            AHEAD_STARTED.fetch_add(1, Ordering::Relaxed);
+            release_ahead_slot();
+        }
         self.making_since.get_or_init(Instant::now);
-        self.made.get_or_init(|| {
+        let made = self.made.get_or_init(|| {
             let (started, cpu) = (Instant::now(), super::thread_cpu());
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), |reason, code| {
-                let _ = self.refusal.set((reason, code));
-            });
+            let made =
+                HostPipeline::new(&self.shaders, self.graphics.as_deref(), |reason, code| {
+                    let _ = self.refusal.set((reason, code));
+                });
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
             let (user, kernel) = super::thread_cpu_since(cpu);
@@ -230,6 +263,13 @@ impl Pending {
             );
             made
         });
+        if ahead && !self.ahead_counted.swap(true, Ordering::Relaxed) {
+            if made.is_some() {
+                AHEAD_COMPLETED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                AHEAD_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -244,7 +284,12 @@ pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> 
         key.update(s.stage.as_bytes());
         key.update(s.hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(
+        graphics
+            .map(|g| g.describe())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -288,7 +333,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn log_built(key: &str) {
     if let Some((name, loaded)) = super::library::LAST.take() {
-        log("built", key, || format!("{name}\t{}", if loaded { "loaded" } else { "made" }));
+        log("built", key, || {
+            format!("{name}\t{}", if loaded { "loaded" } else { "made" })
+        });
     }
 }
 
@@ -308,9 +355,13 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
     };
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.is_none() {
-        *log = std::fs::File::create(path).ok().map(|f| (f, HashSet::new()));
+        *log = std::fs::File::create(path)
+            .ok()
+            .map(|f| (f, HashSet::new()));
     }
-    let Some((file, seen)) = log.as_mut() else { return };
+    let Some((file, seen)) = log.as_mut() else {
+        return;
+    };
     if seen.insert(format!("{what} {key}")) {
         let _ = writeln!(file, "{what}\t{key}\t{}", rest());
     }
@@ -324,6 +375,16 @@ static BUDGETS: std::sync::LazyLock<WaitBudgets> = std::sync::LazyLock::new(Wait
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// A first use that had to queue and wait for its pipeline.
+static FIRST_USE_COLD: AtomicU64 = AtomicU64::new(0);
+static FIRST_USE_WAITS: AtomicU64 = AtomicU64::new(0);
+static FIRST_USE_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+/// First uses of pipelines that had been admitted to the ahead lane: one
+/// already ready (no wait), and one that still had to wait.
+static AHEAD_FIRST_USE_READY: AtomicU64 = AtomicU64::new(0);
+static AHEAD_FIRST_USE_WAITS: AtomicU64 = AtomicU64::new(0);
+static AHEAD_FIRST_USE_WAIT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -340,14 +401,30 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // not: one a run never got made is the one it should start early.
     // Read first: every draw of every title thread asks, and a swap would
     // write the line each time.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    let first = !p.used.swap(true, Ordering::Relaxed);
+    if first {
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
     }
     if p.made.get().is_none() {
+        let started = Instant::now();
         start(p, true);
         wait(p, crate::frame::current());
+        // Only the first use is a cold-use measurement. Later calls from the
+        // same draw must not make one missing pipeline look like many.
+        if first {
+            FIRST_USE_COLD.fetch_add(1, Ordering::Relaxed);
+            FIRST_USE_WAITS.fetch_add(1, Ordering::Relaxed);
+            FIRST_USE_WAIT_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            if p.ahead_admitted.load(Ordering::Relaxed) {
+                AHEAD_FIRST_USE_WAITS.fetch_add(1, Ordering::Relaxed);
+                AHEAD_FIRST_USE_WAIT_MS
+                    .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+        }
+    } else if first && p.ahead_admitted.load(Ordering::Relaxed) {
+        AHEAD_FIRST_USE_READY.fetch_add(1, Ordering::Relaxed);
     }
     p.made.get()?.as_ref()
 }
@@ -416,9 +493,39 @@ pub(crate) fn begin(p: &Arc<Pending>) {
     }
 }
 
-/// Pipelines started when the title set them on a list ([`ahead`]), since
-/// the start.
+/// Pipelines admitted to the ahead lane ([`ahead`]); the old
+/// `started_when_set` counted this. The summary uses [`AHEAD_STARTED`] for
+/// actual compilation starts.
 static AHEAD: AtomicU64 = AtomicU64::new(0);
+static AHEAD_STARTED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_REUSED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_PAUSED: AtomicU64 = AtomicU64::new(0);
+/// Admitted ahead jobs that are queued or being made. A slot is reserved
+/// when the job is admitted and released when a worker starts it.
+static AHEAD_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// The bounded ahead queue's admitted-but-not-started jobs, or a skipped
+/// admission. A pure form of the decision so the safety limits are testable
+/// without touching a device or the filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadAdmission {
+    Admit,
+    Paused,
+    Full,
+}
+
+fn ahead_admission(paused: bool, waiting: u64, limit: u64) -> AheadAdmission {
+    if paused {
+        AheadAdmission::Paused
+    } else if waiting >= limit {
+        AheadAdmission::Full
+    } else {
+        AheadAdmission::Admit
+    }
+}
 
 /// `VICTORY_PIPELINE_AHEAD=1`.
 fn ahead_on() -> bool {
@@ -427,12 +534,119 @@ fn ahead_on() -> bool {
         let on = crate::switch::on("VICTORY_PIPELINE_AHEAD");
         if on {
             tracing::info!(
+                queue_limit = ahead_max(),
                 "VICTORY_PIPELINE_AHEAD: a pipeline is started when the title sets it on a list, \
                  ahead of the early starts, not when the list's translation reaches its first draw"
             );
         }
         on
     })
+}
+
+/// The most ahead jobs that may be queued or in the making, from
+/// `VICTORY_PIPELINE_AHEAD_MAX`; a missing or unreadable value is 2048 and
+/// an explicit value is clamped to 1..=8192.
+fn ahead_max() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_AHEAD_MAX")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(2_048)
+            .clamp(1, 8_192)
+    })
+}
+
+/// An optional Windows-visible marker Elvora creates while macOS reports
+/// memory pressure. It is only a path here; a missing file is normal.
+fn ahead_pause_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("VICTORY_PIPELINE_AHEAD_PAUSE_FILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_ref()
+}
+
+fn ahead_pause_configured() -> bool {
+    ahead_pause_path().is_some()
+}
+
+/// Whether ahead work is paused, cached for 100 ms so a title's
+/// `SetPipelineState` does not stat the marker on every call.
+fn ahead_paused() -> bool {
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let Some(path) = ahead_pause_path() else {
+        return false;
+    };
+    let now = Instant::now();
+    let Ok(mut cache) = CACHE.try_lock() else {
+        return LAST.load(Ordering::Relaxed);
+    };
+    if let Some((at, paused)) = *cache
+        && now.duration_since(at) < Duration::from_millis(100)
+    {
+        return paused;
+    }
+    let paused = path.exists();
+    *cache = Some((now, paused));
+    LAST.store(paused, Ordering::Relaxed);
+    paused
+}
+
+fn reserve_ahead_slot() -> bool {
+    let limit = ahead_max();
+    AHEAD_WAITING
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
+            (waiting < limit).then_some(waiting + 1)
+        })
+        .is_ok()
+}
+
+fn release_ahead_slot() {
+    let previous = AHEAD_WAITING.fetch_sub(1, Ordering::Relaxed);
+    debug_assert!(previous > 0, "an ahead slot was released twice");
+}
+
+/// Claims the one ahead admission `p` may have. A duplicate returns false
+/// without reserving a second queue slot.
+fn reserve_ahead(p: &Pending) -> bool {
+    if p.ahead_admitted.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    if reserve_ahead_slot() {
+        return true;
+    }
+    p.ahead_admitted.store(false, Ordering::Relaxed);
+    false
+}
+
+/// Logs one bounded, parseable summary. Called when the workers drain and
+/// when the library is saved; never per pipeline.
+pub(crate) fn log_ahead_summary() {
+    if !ahead_on() {
+        return;
+    }
+    tracing::info!(
+        admitted = AHEAD.load(Ordering::Relaxed),
+        started = AHEAD_STARTED.load(Ordering::Relaxed),
+        completed = AHEAD_COMPLETED.load(Ordering::Relaxed),
+        failed = AHEAD_FAILED.load(Ordering::Relaxed),
+        reused = AHEAD_REUSED.load(Ordering::Relaxed),
+        skipped = AHEAD_SKIPPED.load(Ordering::Relaxed),
+        paused = AHEAD_PAUSED.load(Ordering::Relaxed),
+        pending = AHEAD_WAITING.load(Ordering::Relaxed),
+        queue_limit = ahead_max(),
+        first_use_cold = FIRST_USE_COLD.load(Ordering::Relaxed),
+        first_use_waits = FIRST_USE_WAITS.load(Ordering::Relaxed),
+        first_use_wait_ms = FIRST_USE_WAIT_MS.load(Ordering::Relaxed),
+        ahead_first_use_ready = AHEAD_FIRST_USE_READY.load(Ordering::Relaxed),
+        ahead_first_use_waits = AHEAD_FIRST_USE_WAITS.load(Ordering::Relaxed),
+        ahead_first_use_wait_ms = AHEAD_FIRST_USE_WAIT_MS.load(Ordering::Relaxed),
+        "pipeline ahead summary"
+    );
 }
 
 /// The title set `p` on a list (`SetPipelineState`): with
@@ -450,10 +664,45 @@ pub(crate) fn ahead(p: &Arc<Pending>) {
     {
         return;
     }
-    if p.compile_omission.is_none() && !p.shaders.is_empty() && enqueue_soon(p) {
-        AHEAD.fetch_add(1, Ordering::Relaxed);
-        queue(p.clone(), Lane::Soon);
+    if p.compile_omission.is_some() || p.shaders.is_empty() {
+        return;
     }
+    // A host-library hit is already prepared: queueing it would only occupy
+    // a worker and a bounded slot. The fast set deliberately never waits on
+    // a library save.
+    if super::library::prebuilt(&p.key) {
+        if !p.ahead_reused.swap(true, Ordering::Relaxed) {
+            AHEAD_REUSED.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    match ahead_admission(
+        ahead_paused(),
+        AHEAD_WAITING.load(Ordering::Relaxed),
+        ahead_max(),
+    ) {
+        AheadAdmission::Paused => {
+            AHEAD_PAUSED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        AheadAdmission::Full => {
+            AHEAD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        AheadAdmission::Admit => {}
+    }
+    if !reserve_ahead(p) {
+        return;
+    }
+    if !enqueue_soon(p) {
+        // Lost a race with another lane: the pipeline did not enter the
+        // ahead queue, so its reserved slot goes back.
+        p.ahead_admitted.store(false, Ordering::Relaxed);
+        release_ahead_slot();
+        return;
+    }
+    AHEAD.fetch_add(1, Ordering::Relaxed);
+    queue(p.clone(), Lane::Soon);
 }
 
 /// Whether `p` goes into [`Lane::Soon`] now: once, unless a worker has
@@ -493,7 +742,10 @@ fn start(p: &Arc<Pending>, now: bool) {
 fn enqueue(p: &Pending, now: bool) -> Option<Lane> {
     let first = !p.queued.swap(true, Ordering::Relaxed);
     if first {
-        PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        PEAK.fetch_max(
+            WAITING.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
     }
     let ahead = now && !p.now.swap(true, Ordering::Relaxed);
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then(|| lane_for(ahead, p.compute))
@@ -525,7 +777,11 @@ fn wait(p: &Pending, frame: u64) {
     let outcome = BUDGETS.wait_for(
         frame,
         p.compute,
-        || p.making_since.get().map_or(Duration::ZERO, Instant::elapsed),
+        || {
+            p.making_since
+                .get()
+                .map_or(Duration::ZERO, Instant::elapsed)
+        },
         || p.made.get().is_some(),
         &DONE,
     );
@@ -759,7 +1015,13 @@ fn work(extra: bool) {
         let p = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                let next = if extra && !loading() {
+                let paused = ahead_paused();
+                let next = if paused {
+                    // Memory pressure parks every unrequested compile. A
+                    // draw or dispatch that is waiting still gets its
+                    // pipeline, so first-use behaviour does not change.
+                    queues.pop_waited()
+                } else if extra && !loading() {
                     queues.pop_requested()
                 } else {
                     queues.pop()
@@ -776,8 +1038,15 @@ fn work(extra: bool) {
                         .0;
                     continue;
                 }
+                let wake = if ahead_pause_configured() {
+                    // The marker can disappear without notifying the
+                    // workers; a one-second look resumes with little CPU.
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(20)
+                };
                 let (held, waited) = work
-                    .wait_timeout(queues, Duration::from_secs(20))
+                    .wait_timeout(queues, wake)
                     .unwrap_or_else(|e| e.into_inner());
                 queues = held;
                 if waited.timed_out() {
@@ -806,12 +1075,16 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// the cache saved (at most every 20 s).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
+    if AHEAD.load(Ordering::Relaxed) > 0 {
+        log_ahead_summary();
+    }
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::info!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            started_when_set = AHEAD.load(Ordering::Relaxed),
+            admitted_when_set = AHEAD.load(Ordering::Relaxed),
+            started_when_set = AHEAD_STARTED.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -1025,12 +1298,17 @@ mod tests {
         );
         static_with
             .refusal
-            .set(("the host GPU has no 64-bit atomics on typed heap resources", None))
+            .set((
+                "the host GPU has no 64-bit atomics on typed heap resources",
+                None,
+            ))
             .unwrap();
         assert!(static_with.made.set(None).is_ok());
         assert_eq!(
             missing(&static_with).as_deref(),
-            Some("the host GPU has no 64-bit atomics on typed heap resources [compute abcdef0123456789]")
+            Some(
+                "the host GPU has no 64-bit atomics on typed heap resources [compute abcdef0123456789]"
+            )
         );
 
         let static_empty = Pending::new(
@@ -1121,8 +1399,7 @@ mod tests {
     #[test]
     fn installed_filter_stops_pending_warm_and_direct_host_pipeline() {
         let full_hash = *blake3::hash(b"pipeline filter synthetic unit-test shader").as_bytes();
-        crate::pipeline_filter::install(vec![(full_hash, "TEST_PIPELINE_FILTER".into())])
-            .unwrap();
+        crate::pipeline_filter::install(vec![(full_hash, "TEST_PIPELINE_FILTER".into())]).unwrap();
         let hash = blake3::Hash::from_bytes(full_hash).to_hex()[..16].to_owned();
         let shader = Arc::new(Shader {
             stage: "compute",
@@ -1146,11 +1423,18 @@ mod tests {
         assert!(!pending.queued.load(Ordering::Relaxed));
         assert!(shader.translated.get().is_none());
         assert!(
-            crate::pipeline::host::HostPipeline::new(std::slice::from_ref(&shader), None, |_, _| {})
-                .is_none()
+            crate::pipeline::host::HostPipeline::new(
+                std::slice::from_ref(&shader),
+                None,
+                |_, _| {}
+            )
+            .is_none()
         );
         assert!(shader.translated.get().is_none());
-        assert_eq!(crate::pipeline_filter::reason(&full_hash), Some("TEST_PIPELINE_FILTER"));
+        assert_eq!(
+            crate::pipeline_filter::reason(&full_hash),
+            Some("TEST_PIPELINE_FILTER")
+        );
     }
 
     #[cfg(windows)]
@@ -1187,5 +1471,48 @@ mod tests {
         assert!(matches!(p.made.get(), Some(None)));
         assert!(p.variant.get().is_none());
         assert!(shader.translated.get().is_none());
+    }
+
+    #[test]
+    fn ahead_admission_pauses_and_stops_at_its_limit() {
+        assert_eq!(ahead_admission(false, 0, 2), AheadAdmission::Admit);
+        assert_eq!(ahead_admission(false, 1, 2), AheadAdmission::Admit);
+        assert_eq!(ahead_admission(false, 2, 2), AheadAdmission::Full);
+        assert_eq!(ahead_admission(true, 0, 2), AheadAdmission::Paused);
+        assert_eq!(ahead_admission(true, 2, 2), AheadAdmission::Paused);
+    }
+
+    #[test]
+    fn duplicate_admission_reserves_one_slot_only() {
+        let p = Pending::new(
+            Vec::new(),
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        );
+        let before = AHEAD_WAITING.load(Ordering::Relaxed);
+        assert!(reserve_ahead(&p));
+        assert_eq!(AHEAD_WAITING.load(Ordering::Relaxed), before + 1);
+        assert!(!reserve_ahead(&p));
+        assert_eq!(AHEAD_WAITING.load(Ordering::Relaxed), before + 1);
+        release_ahead_slot();
+        assert_eq!(AHEAD_WAITING.load(Ordering::Relaxed), before);
+        p.ahead_admitted.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn making_an_ahead_pipeline_twice_releases_one_slot() {
+        let p = Pending::new(
+            Vec::new(),
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        );
+        let before = AHEAD_WAITING.load(Ordering::Relaxed);
+        assert!(reserve_ahead(&p));
+        p.make();
+        p.make();
+        assert_eq!(AHEAD_WAITING.load(Ordering::Relaxed), before);
+        assert!(p.ahead_started.load(Ordering::Relaxed));
     }
 }

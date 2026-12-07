@@ -55,12 +55,17 @@ public struct VXTuning: Equatable, Sendable {
     public static let baseline = VXTuning()
 
     /// The 8 GB ladder: 16 MB heaps with no empty spare, unused host copies given up after 30 s,
-    /// the 420 MiB shader arena, the warm pipeline cache and pipelines started when set. Those are
-    /// the documented levers that lower resident memory or repeat work; the render scale and the
-    /// low-detail set stay off until the governors or the user ask for them.
+    /// the 420 MiB shader arena and the warm pipeline cache. Those are the documented levers that
+    /// lower resident memory or repeat work; the render scale, low-detail set and pipeline-ahead
+    /// experiment stay off until the user asks for them.
     ///
     /// Macs above 8 GB keep their measured sets unchanged: only an explicit governor scale, a
     /// pressure threshold or a low-detail opt-in is added there.
+    ///
+    /// Pipeline-ahead was measured on the reachable GTA VI menu/loading scene with a warm host
+    /// library: both sides held p50 33.10 ms, p95/max 33.30 ms, and the title made no pipeline-set
+    /// calls for the ahead queue to admit (`admitted=0`). It is therefore opt-in, never part of
+    /// the default bundle, until a gameplay A/B shows a first-use stall reduction.
     public static func automatic(memoryGB: Int, state: VXTuningState = .none,
                                  lowDetail: Bool = false, lever: VXMemoryLever? = nil) -> VXTuning {
         // A lever experiment is opt-in. It applies exactly one candidate over the same base CPU
@@ -74,7 +79,8 @@ public struct VXTuning: Equatable, Sendable {
                             ramLow: state.ramLow, ramFree: state.ramFree)
         }
         return VXTuning(textureHeapMB: 16, textureHeapSpare: 0, idleReleaseSeconds: 30,
-                        shaderArena420MiB: true, writtenCache: true, pipelineAhead: true,
+                        shaderArena420MiB: true, writtenCache: true,
+                        pipelineAhead: state.pipelineAheadEnabled,
                         renderScale: state.renderScale, lowDetail: lowDetail,
                         ramLow: state.ramLow, ramFree: state.ramFree)
     }
@@ -133,6 +139,151 @@ public struct VXTuning: Equatable, Sendable {
         if rounded == rounded.rounded() { return String(Int(rounded)) + ".0" }
         return String(format: "%.3f", rounded).replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
             .replacingOccurrences(of: "\\.$", with: "", options: .regularExpression)
+    }
+}
+
+// MARK: - Pipeline ahead
+
+/// Whether the runtime's in-run pipeline-ahead work may be used for this identity.
+///
+/// It is a controlled feature, not a free switch: the candidate side must have a recorded
+/// manifest, a completed warm for that exact manifest, and a non-empty host pipeline library.
+/// Only then does the launcher add the queue bound and the pause-file control the runtime reads.
+public struct VXPipelineAheadDecision: Equatable, Sendable {
+    public enum Status: String, Equatable, Sendable {
+        case enabled
+        case disabled
+        case notRequested
+        case notApplicable
+    }
+
+    public let status: Status
+    public let reason: String
+    public let queueLimit: Int
+    public let pauseFile: URL?
+    /// The extra environment values this decision applies. Empty when it is not enabled.
+    public let environment: [String: String]
+
+    public init(status: Status, reason: String, queueLimit: Int = VXPipelineAheadPolicy.queueLimit,
+                pauseFile: URL? = nil, environment: [String: String] = [:]) {
+        self.status = status
+        self.reason = reason
+        self.queueLimit = queueLimit
+        self.pauseFile = pauseFile
+        self.environment = environment
+    }
+
+    public var enabled: Bool { status == .enabled }
+
+    public var summary: String {
+        switch status {
+        case .enabled:
+            return "Pipeline ahead enabled: at most \(queueLimit) queued, pause file \(pauseFile?.lastPathComponent ?? "none")."
+        case .disabled:
+            return "Pipeline ahead disabled: \(reason)."
+        case .notRequested:
+            return "Pipeline ahead not requested."
+        case .notApplicable:
+            return "Pipeline ahead not applied: \(reason)."
+        }
+    }
+
+    public static func notRequested() -> VXPipelineAheadDecision {
+        VXPipelineAheadDecision(status: .notRequested, reason: "the launch did not ask for it")
+    }
+
+    public static func notApplicable(_ reason: String) -> VXPipelineAheadDecision {
+        VXPipelineAheadDecision(status: .notApplicable, reason: reason)
+    }
+
+    public static func disabled(_ reason: String) -> VXPipelineAheadDecision {
+        VXPipelineAheadDecision(status: .disabled, reason: reason)
+    }
+}
+
+/// The launcher-side gate and the small control surface for the runtime's pipeline-ahead work.
+/// The runtime remains the only compiler; this policy only decides whether to ask for it and
+/// leaves a zero-byte pause file in the identity cache for the pressure watchdog.
+public enum VXPipelineAheadPolicy {
+    public static let queueLimit = 2_048
+    public static let pauseFileName = "pipeline-ahead.pause"
+
+    /// Refuses unless every input is positive evidence for this exact identity and mode.
+    /// `libraryMapped` comes from the runtime's own log; nil means no such line is available.
+    public static func decide(requested: Bool,
+                              cacheApplied: Bool,
+                              manifest: VXManifest?,
+                              warm: VXWarmResult?,
+                              cacheReport: VXCacheReport,
+                              mode: String,
+                              cacheURL: URL? = nil,
+                              libraryMapped: Bool? = nil) -> VXPipelineAheadDecision {
+        guard requested else { return .notRequested() }
+        guard cacheApplied else { return .disabled("the identity cache is not active") }
+        guard let manifest else { return .disabled("no recorded manifest exists for this identity") }
+        guard manifest.mode == mode else {
+            return .disabled("the manifest is for \(manifest.mode), not \(mode)")
+        }
+        guard let warm else { return .disabled("no warm result exists for this manifest") }
+        guard warm.state(for: manifest) == .warm else {
+            return .disabled("the manifest is not completely warmed")
+        }
+        guard cacheReport.prebuilt else { return .disabled("the host pipeline prebuild is missing") }
+        guard cacheReport.libraryBytes > 0 else { return .disabled("the host pipeline library is empty") }
+        let mapped = libraryMapped ?? cacheReport.libraryMapped
+        if mapped == false { return .disabled("the runtime refused the host pipeline library") }
+        if let after = warm.hostLibraryBytesAfter, after > cacheReport.libraryBytes {
+            return .disabled("the host pipeline library is older than the warm result")
+        }
+        guard let cacheURL else { return .disabled("the identity cache path is unavailable") }
+        let pause = pauseFile(in: cacheURL)
+        let environment = [
+            "VICTORY_PIPELINE_AHEAD_MAX": String(queueLimit),
+            "VICTORY_PIPELINE_AHEAD_PAUSE_FILE": windowsPath(pause),
+        ]
+        return VXPipelineAheadDecision(status: .enabled,
+                                       reason: "warm manifest and host pipeline library verified",
+                                       queueLimit: queueLimit,
+                                       pauseFile: pause,
+                                       environment: environment)
+    }
+
+    /// The control file the runtime checks. It lives inside this identity's app-owned cache and
+    /// is never created in a game dump, a save or the Wine prefix.
+    public static func pauseFile(in cacheURL: URL) -> URL {
+        cacheURL.standardizedFileURL.appendingPathComponent(pauseFileName, isDirectory: false)
+    }
+
+    /// A Windows path under Wine's `Z:` drive. The runtime compares the path's existence only.
+    public static func windowsPath(_ url: URL) -> String {
+        "Z:" + url.standardizedFileURL.path.replacingOccurrences(of: "/", with: "\\")
+    }
+
+    public static func isPaused(cacheURL: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: pauseFile(in: cacheURL).path)
+    }
+
+    /// Creates or removes the zero-byte pause marker. Creation is atomic via the file write's
+    /// temporary-file rename, and the path is fixed under `cacheURL`.
+    public static func setPaused(_ paused: Bool, cacheURL: URL,
+                                 fileManager: FileManager = .default) throws {
+        let cache = cacheURL.standardizedFileURL
+        let file = pauseFile(in: cache)
+        let cachePath = cache.path.hasSuffix("/") ? cache.path : cache.path + "/"
+        guard file.standardizedFileURL.path.hasPrefix(cachePath) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        if paused {
+            try fileManager.createDirectory(at: cache, withIntermediateDirectories: true)
+            try Data().write(to: file, options: .atomic)
+        } else if fileManager.fileExists(atPath: file.path) {
+            try fileManager.removeItem(at: file)
+        }
+    }
+
+    /// Clears a marker left by an earlier run before the next title starts.
+    public static func clearPause(cacheURL: URL, fileManager: FileManager = .default) {
+        try? setPaused(false, cacheURL: cacheURL, fileManager: fileManager)
     }
 }
 
@@ -215,6 +366,24 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var peakFootprintMB: Double?
     public var peakSwapUsedMB: Int?
     public var pressureEvents: Int?
+    /// Rank 5 evidence: whether this launch requested the prepared-cache pipeline-ahead gate,
+    /// and the runtime's own counters when it printed a summary. Optional so older evidence
+    /// still decodes and a missing summary is never read as zero work.
+    public var pipelineAheadRequested: Bool?
+    public var pipelineAheadStatus: String?
+    public var pipelineAheadAdmitted: Int?
+    public var pipelineAheadStarted: Int?
+    public var pipelineAheadCompleted: Int?
+    public var pipelineAheadFailed: Int?
+    public var pipelineAheadReused: Int?
+    public var pipelineAheadSkipped: Int?
+    public var pipelineAheadPaused: Int?
+    public var pipelineAheadFirstUseCold: Int?
+    public var pipelineAheadFirstUseWaits: Int?
+    public var pipelineAheadAheadReady: Int?
+    public var pipelineAheadAheadWaits: Int?
+    public var pipelineAheadAheadWaitMS: Double?
+    public var pipelineAheadSummary: String?
 
     public init(id: UUID = UUID(), mode: String, profile: String, build: String,
                 titleID: String? = nil, startedAt: Date = Date(), durationSeconds: Double? = nil,
@@ -222,7 +391,15 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                 maxMS: Double, medianGPUMS: Double, draws: Int,
                 lever: String? = nil, leverSwitches: [String]? = nil, cacheIdentity: String? = nil,
                 peakResidentMB: Double? = nil, peakFootprintMB: Double? = nil,
-                peakSwapUsedMB: Int? = nil, pressureEvents: Int? = nil) {
+                peakSwapUsedMB: Int? = nil, pressureEvents: Int? = nil,
+                pipelineAheadRequested: Bool? = nil, pipelineAheadStatus: String? = nil,
+                pipelineAheadAdmitted: Int? = nil, pipelineAheadStarted: Int? = nil,
+                pipelineAheadCompleted: Int? = nil, pipelineAheadFailed: Int? = nil,
+                pipelineAheadReused: Int? = nil, pipelineAheadSkipped: Int? = nil,
+                pipelineAheadPaused: Int? = nil, pipelineAheadFirstUseCold: Int? = nil,
+                pipelineAheadFirstUseWaits: Int? = nil, pipelineAheadAheadReady: Int? = nil,
+                pipelineAheadAheadWaits: Int? = nil, pipelineAheadAheadWaitMS: Double? = nil,
+                pipelineAheadSummary: String? = nil) {
         self.id = id
         self.mode = mode
         self.profile = profile
@@ -243,6 +420,21 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
         self.peakFootprintMB = peakFootprintMB
         self.peakSwapUsedMB = peakSwapUsedMB
         self.pressureEvents = pressureEvents
+        self.pipelineAheadRequested = pipelineAheadRequested
+        self.pipelineAheadStatus = pipelineAheadStatus
+        self.pipelineAheadAdmitted = pipelineAheadAdmitted
+        self.pipelineAheadStarted = pipelineAheadStarted
+        self.pipelineAheadCompleted = pipelineAheadCompleted
+        self.pipelineAheadFailed = pipelineAheadFailed
+        self.pipelineAheadReused = pipelineAheadReused
+        self.pipelineAheadSkipped = pipelineAheadSkipped
+        self.pipelineAheadPaused = pipelineAheadPaused
+        self.pipelineAheadFirstUseCold = pipelineAheadFirstUseCold
+        self.pipelineAheadFirstUseWaits = pipelineAheadFirstUseWaits
+        self.pipelineAheadAheadReady = pipelineAheadAheadReady
+        self.pipelineAheadAheadWaits = pipelineAheadAheadWaits
+        self.pipelineAheadAheadWaitMS = pipelineAheadAheadWaitMS
+        self.pipelineAheadSummary = pipelineAheadSummary
     }
 
     public init(mode: String, profile: String, build: String, titleID: String? = nil,
@@ -250,7 +442,9 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                 summary: VXFrameSummary, lever: String? = nil,
                 leverSwitches: [String]? = nil, cacheIdentity: String? = nil, peakResidentMB: Double? = nil,
                 peakFootprintMB: Double? = nil, peakSwapUsedMB: Int? = nil,
-                pressureEvents: Int? = nil) {
+                pressureEvents: Int? = nil, pipelineAheadRequested: Bool? = nil,
+                pipelineAheadStatus: String? = nil,
+                pipelineAhead: VXPipelineAheadEvidence? = nil) {
         self.init(mode: mode, profile: profile, build: build, titleID: titleID,
                   startedAt: startedAt, durationSeconds: durationSeconds,
                   frames: summary.frames, p50MS: summary.medianFrameTimeMS,
@@ -258,7 +452,22 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                   medianGPUMS: summary.medianGPUMS, draws: summary.medianDrawsPerFrame,
                   lever: lever, leverSwitches: leverSwitches, cacheIdentity: cacheIdentity,
                   peakResidentMB: peakResidentMB, peakFootprintMB: peakFootprintMB,
-                  peakSwapUsedMB: peakSwapUsedMB, pressureEvents: pressureEvents)
+                  peakSwapUsedMB: peakSwapUsedMB, pressureEvents: pressureEvents,
+                  pipelineAheadRequested: pipelineAheadRequested,
+                  pipelineAheadStatus: pipelineAheadStatus,
+                  pipelineAheadAdmitted: pipelineAhead?.admitted,
+                  pipelineAheadStarted: pipelineAhead?.started,
+                  pipelineAheadCompleted: pipelineAhead?.completed,
+                  pipelineAheadFailed: pipelineAhead?.failed,
+                  pipelineAheadReused: pipelineAhead?.reused,
+                  pipelineAheadSkipped: pipelineAhead?.skipped,
+                  pipelineAheadPaused: pipelineAhead?.paused,
+                  pipelineAheadFirstUseCold: pipelineAhead?.firstUseCold,
+                  pipelineAheadFirstUseWaits: pipelineAhead?.firstUseWaits,
+                  pipelineAheadAheadReady: pipelineAhead?.aheadReadyFirstUse,
+                  pipelineAheadAheadWaits: pipelineAhead?.aheadWaits,
+                  pipelineAheadAheadWaitMS: pipelineAhead?.aheadWaitMS,
+                  pipelineAheadSummary: pipelineAhead?.summary)
     }
 
     /// The optimised side, including its low-detail variant. A no-draws ceiling probe is a
@@ -708,6 +917,10 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     public var resolutionGovernorEnabled: Bool
     /// Whether two clean runs may move the GPU budget up one rung, off by default.
     public var ladderEnabled: Bool
+    /// The opt-in Rank 5 pipeline-ahead experiment. Off by default: its first measured pair
+    /// showed no first-use stall reduction in the reachable scene, so it is never part of the
+    /// automatic bundle until a gameplay A/B justifies it.
+    public var pipelineAheadEnabled: Bool
     /// The opt-in single-memory-lever experiment for the next launch. Nil keeps the bundle.
     public var selectedLever: VXMemoryLever?
     public var runs: [VXABRun]
@@ -719,7 +932,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
                 ramFree: Double? = nil, runs: [VXABRun] = [], lastRunAt: Date? = nil,
                 lowDetail: Bool = false, ladderEnabled: Bool = false, mode: String? = nil,
                 ceilingProbe: Bool = false, resolutionGovernorEnabled: Bool = false,
-                selectedLever: VXMemoryLever? = nil) {
+                pipelineAheadEnabled: Bool = false, selectedLever: VXMemoryLever? = nil) {
         // 2,048 MB is documented to stop this title; an older state or a hand-edited file is
         // raised to the safe floor before it can ever reach a launch.
         self.gpuBudgetMB = gpuBudgetMB.map { max(VXGPUBudgetLadder.floor, $0) }
@@ -737,6 +950,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         self.mode = mode
         self.ceilingProbe = ceilingProbe
         self.resolutionGovernorEnabled = resolutionGovernorEnabled
+        self.pipelineAheadEnabled = pipelineAheadEnabled
         self.selectedLever = selectedLever
     }
 
@@ -746,7 +960,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case gpuBudgetMB, renderScale, renderScaleReferenceP50, resolutionLocked, cleanRuns,
              pressureEvents, ramLow, ramFree, runs, lastRunAt, lowDetail, ladderEnabled, mode,
-             ceilingProbe, resolutionGovernorEnabled, selectedLever
+             ceilingProbe, resolutionGovernorEnabled, pipelineAheadEnabled, selectedLever
     }
 
     // A file written by an older build misses the fields that came later; each missing field
@@ -768,6 +982,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         mode = try values.decodeIfPresent(String.self, forKey: .mode)
         ceilingProbe = try values.decodeIfPresent(Bool.self, forKey: .ceilingProbe) ?? false
         resolutionGovernorEnabled = try values.decodeIfPresent(Bool.self, forKey: .resolutionGovernorEnabled) ?? false
+        pipelineAheadEnabled = try values.decodeIfPresent(Bool.self, forKey: .pipelineAheadEnabled) ?? false
         selectedLever = try values.decodeIfPresent(VXMemoryLever.self, forKey: .selectedLever)
         if let budget = gpuBudgetMB, budget < VXGPUBudgetLadder.floor {
             gpuBudgetMB = VXGPUBudgetLadder.floor
@@ -878,6 +1093,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         if ceilingProbe { parts.append("CPU ceiling probe armed") }
         if resolutionGovernorEnabled { parts.append("render-scale governor on") }
         if ladderEnabled { parts.append("GPU budget ladder on") }
+        if pipelineAheadEnabled { parts.append("pipeline ahead on (experimental)") }
         let relevant = titleID.map { id in runs.filter { $0.titleID == id } } ?? runs
         let checkout = relevant.filter(\.isBaseline).count
         let candidate = relevant.filter(\.isCandidate).count

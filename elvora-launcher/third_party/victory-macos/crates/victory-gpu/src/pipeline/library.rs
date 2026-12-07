@@ -44,7 +44,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -66,6 +66,25 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// The pre-build's keys in a form `make::ahead` can read without taking the
+/// library state lock. Saves serialise the whole library while holding that
+/// lock, and a title thread must not wait on a save just to decide whether to
+/// queue an early compile. The set is replaced, never mutated through a
+/// reader's reference.
+static PREBUILT_KEYS: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
+
+fn publish_prebuilt(keys: &HashSet<String>) {
+    if let Ok(mut published) = PREBUILT_KEYS.write() {
+        *published = Some(Arc::new(keys.clone()));
+    }
+}
+
+fn forget_prebuilt() {
+    if let Ok(mut published) = PREBUILT_KEYS.write() {
+        *published = Some(Arc::new(HashSet::new()));
+    }
+}
 
 struct Library {
     library: ID3D12PipelineLibrary1,
@@ -196,6 +215,11 @@ fn library() -> Option<&'static Shared> {
             }
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
+            }
+            if let Some(l) = library.as_ref() {
+                publish_prebuilt(&l.prebuilt);
+            } else {
+                forget_prebuilt();
             }
             library.map(|l| Shared::new(device, l))
         })
@@ -534,21 +558,29 @@ fn listed(list: &[u8], tag: &str) -> HashSet<String> {
 }
 
 /// Whether the pre-build has the title pipeline `key` in the library.
+///
+/// This reads a published set and never takes `Library.state`: a save holds
+/// that lock while serialising the library and can take seconds. Before the
+/// library is opened there is no pre-build information, so the answer is
+/// `false` and the pipeline follows the ordinary first-use path.
 pub(crate) fn prebuilt(key: &str) -> bool {
-    library().is_some_and(|l| {
-        l.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prebuilt
-            .contains(key)
-    })
+    PREBUILT_KEYS
+        .read()
+        .ok()
+        .and_then(|published| published.as_ref().map(|keys| keys.contains(key)))
+        .unwrap_or(false)
 }
 
 /// The pre-build has the title pipeline `key` in the library now.
 pub(crate) fn note_prebuilt(key: String) {
     if let Some(l) = library() {
         let mut l = l.state.lock().unwrap_or_else(|e| e.into_inner());
-        l.prebuilt_changed |= l.prebuilt.insert(key);
+        l.prebuilt_changed |= l.prebuilt.insert(key.clone());
+        drop(l);
+    }
+    if let Ok(mut published) = PREBUILT_KEYS.write() {
+        let keys = published.get_or_insert_with(|| Arc::new(HashSet::new()));
+        Arc::make_mut(keys).insert(key);
     }
 }
 
@@ -668,6 +700,7 @@ impl Shared {
         // The pre-build's list holds for the bytes of the library as opened.
         l.prebuilt.clear();
         l.prebuilt_changed = false;
+        forget_prebuilt();
         // SAFETY: a live pipeline, in a library that holds none yet.
         if unsafe { l.library.StorePipeline(name, pso) }.is_ok() {
             l.added += 1;
@@ -771,6 +804,7 @@ pub(crate) fn save(now: bool) {
         });
     let (created, distinct) = created();
     let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
+    super::make::log_ahead_summary();
     match written {
         Ok(()) => tracing::info!(
             // Zero if only the early list was written.
@@ -1741,7 +1775,8 @@ mod tests {
             // SAFETY: a live pipeline.
             unsafe { first.library.StorePipeline(&HSTRING::from(name(i)), &pso) }.unwrap();
         }
-        let opened = open(&device, Blob::Held(serialized(&first.library))).expect("the library again");
+        let opened =
+            open(&device, Blob::Held(serialized(&first.library))).expect("the library again");
         let shared = Shared::new(device.clone(), opened);
         let get = |i: usize, code: &[u8], made: bool| {
             let desc = desc(code);

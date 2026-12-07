@@ -48,7 +48,8 @@ extension AppModel {
         rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VX tuning and A/B evidence",
                              detail: tuning.summary(titleID: titleID) + ". "
                                  + tuning.abEvaluation(titleID: titleID).summary
-                                 + leverScreening(tuning.runs),
+                                 + leverScreening(tuning.runs)
+                                 + latestPipelineAheadEvidence(tuning.runs, titleID: titleID),
                              symbol: "memorychip", kind: .info("\(runCount) run(s)"), wraps: true))
         let sides: [(name: String, mode: VXPlay.PerformanceMode)] = [("Checkout default", .checkout),
                                                                      ("Optimised 8 GB ladder", .optimised)]
@@ -66,6 +67,12 @@ extension AppModel {
                              kind: .choice(options: leverOptions,
                                            selected: tuning.selectedLever.flatMap { VXMemoryLever.allCases.firstIndex(of: $0).map { $0 + 1 } } ?? 0) { [weak self] index in
                                  self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.allCases[index - 1])
+                             }, wraps: true))
+        rows.append(PanelRow(id: "performance-vx-pipeline-ahead", title: "VX pipeline ahead (experimental)",
+                             detail: "Off by default. When the title sets a pipeline, the runtime may start it before the first draw, bounded to 2,048 queued jobs and paused by the memory-pressure watchdog. It requires a recorded manifest, a completed warm and a host prebuild for this exact cache identity. The measured menu/loading pair admitted 0 pipelines and held p50 33.10 ms both sides, so it is not part of the automatic bundle until gameplay evidence shows fewer first-use stalls.",
+                             symbol: "clock.arrow.circlepath",
+                             kind: .toggle(tuning.pipelineAheadEnabled) { [weak self] value in
+                                 self?.setVXPipelineAhead(value)
                              }, wraps: true))
         rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VX low-detail draw experiment",
                              detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. On an M5 Air that cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is an experiment to compare, not a promised gain.",
@@ -246,6 +253,15 @@ extension AppModel {
         }
     }
 
+    /// The Rank 5 ahead experiment is off unless the user chooses it, and the prepared-cache
+    /// gate still has to pass at launch; the toggle alone does not bypass a missing warm.
+    func setVXPipelineAhead(_ on: Bool) {
+        _ = try? VXTuningStore().update { $0.pipelineAheadEnabled = on }
+        show(on ? "VX pipeline ahead is on for the next prepared launch; the warm gate still applies."
+                : "VX pipeline ahead is off.",
+             symbol: "clock.arrow.circlepath")
+    }
+
     /// The low-detail experiment is a persisted choice, applied at the next launch; changing it
     /// now cannot alter a title that is already running.
     func setVXLowDetail(_ on: Bool) {
@@ -278,6 +294,14 @@ extension AppModel {
     func resetVXTuning() {
         VXTuningStore().reset()
         show("VX tuning reset; the next launch is the checkout default.", symbol: "arrow.counterclockwise")
+    }
+
+    /// The newest run's runtime counters, when it printed a pipeline-ahead summary. A switch that
+    /// was on but admitted nothing is shown as zero, not as a success.
+    private func latestPipelineAheadEvidence(_ runs: [VXABRun], titleID: String?) -> String {
+        let relevant = titleID.map { id in runs.filter { $0.titleID == id } } ?? runs
+        guard let latest = relevant.last, let summary = latest.pipelineAheadSummary else { return "" }
+        return " Last run pipeline ahead: \(summary)."
     }
 
     private func leverScreening(_ runs: [VXABRun]) -> String {
