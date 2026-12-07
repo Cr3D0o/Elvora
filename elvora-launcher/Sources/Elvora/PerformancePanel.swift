@@ -58,6 +58,14 @@ extension AppModel {
                                            selected: tuning.mode == "optimised" ? 1 : 0) { [weak self] index in
                                  self?.setVXPerformanceMode(sides[index].mode)
                              }, wraps: true))
+        let leverOptions = ["Automatic 8 GB bundle"] + VXMemoryLever.allCases.map(\.title)
+        rows.append(PanelRow(id: "performance-vx-lever", title: "VX single memory lever (next launch)",
+                             detail: "Opt in to exactly one documented memory switch over the checkout base. A candidate is kept only after comparable runs show lower RSS or pressure without a p50 regression; the automatic bundle remains the default. The next launch switches to the optimised side.",
+                             symbol: "slider.horizontal.3",
+                             kind: .choice(options: leverOptions,
+                                           selected: tuning.selectedLever.flatMap { VXMemoryLever.allCases.firstIndex(of: $0).map { $0 + 1 } } ?? 0) { [weak self] index in
+                                 self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.allCases[index - 1])
+                             }, wraps: true))
         rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VX low-detail draw experiment",
                              detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. On an M5 Air that cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is an experiment to compare, not a promised gain.",
                              symbol: "scissors", kind: .toggle(tuning.lowDetail) { [weak self] value in
@@ -173,7 +181,10 @@ extension AppModel {
                 : "host pipeline library unchanged"
             let ttff = result.timeToFirstFrameSeconds.map { String(format: "%.2f s to first frame", $0) } ?? "no prepared-launch first frame attached"
             let refused = result.refused > 0 ? ", \(result.refused) refused (no host pipeline)" : ""
-            warmDetail = "\(warmDetail) \(result.made) made, \(result.selectedKnownKeys) selected known, \(result.bad) bad\(refused) in \(String(format: "%.1f", result.durationSeconds)) s; driver cache \(growth); \(host); \(ttff)."
+            let memory = result.peakResidentMB.map { String(format: "; peak RSS %.0f MB", $0) } ?? ""
+            let footprint = result.peakFootprintMB.map { String(format: "; footprint %.0f MB", $0) } ?? ""
+            let pressure = result.pressureEvents.map { $0 > 0 ? "; \($0) pressure event(s)" : "; no pressure event" } ?? ""
+            warmDetail = "\(warmDetail) \(result.made) made, \(result.selectedKnownKeys) selected known, \(result.bad) bad\(refused) in \(String(format: "%.1f", result.durationSeconds)) s; driver cache \(growth); \(host); \(ttff)\(memory)\(footprint)\(pressure)."
         }
         rows.append(PanelRow(id: "performance-vx-warm",
                              title: warming ? "VX driver-cache warm running" : "Warm VX pipeline selection",
@@ -192,6 +203,20 @@ extension AppModel {
         show(mode == .optimised ? "Next VX launch: optimised 8 GB ladder."
                                 : "Next VX launch: checkout default.",
              symbol: "arrow.left.arrow.right")
+    }
+
+    /// Selects one documented memory lever for the next launch, or restores the automatic bundle.
+    /// A live title is untouched; the optimised side is selected so the lever can actually apply.
+    func setVXMemoryLever(_ lever: VXMemoryLever?) {
+        _ = try? VXTuningStore().update {
+            $0.selectedLever = lever
+            if lever != nil { $0.mode = VXPlay.PerformanceMode.optimised.rawValue }
+        }
+        if let lever {
+            show("Next VX launch: single lever \(lever.title).", symbol: "slider.horizontal.3")
+        } else {
+            show("Next VX launch: automatic 8 GB bundle.", symbol: "slider.horizontal.3")
+        }
     }
 
     /// The low-detail experiment is a persisted choice, applied at the next launch; changing it

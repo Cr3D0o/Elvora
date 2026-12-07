@@ -172,7 +172,7 @@ struct ParsedArguments {
     var timeout: TimeInterval? { double("timeout") }
 
     private func valueFlag(_ name: String) -> Bool {
-        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code", "warmup", "seconds", "jobs"].contains(name)
+        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code", "warmup", "seconds", "jobs", "lever", "memory-limit"].contains(name)
     }
 
     private func boolFlag(_ name: String) -> Bool {
@@ -307,18 +307,20 @@ struct CLICommandSpec: Sendable {
               options: [.init(name: "seconds", takesValue: true, description: "seconds to keep the title alive after launch (default 35)"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
-        .init(name: "performance warm", summary: "Warm only the recorded VX pipeline selection, bounded to 2,000 keys and two workers.",
-              usage: "performance warm <game-id> [--limit <n>] [--jobs <n>] [--again] --yes",
+        .init(name: "performance warm", summary: "Warm only the recorded VX pipeline selection, bounded to 2,000 keys, two workers and a 4,096 MB RSS budget.",
+              usage: "performance warm <game-id> [--limit <n>] [--jobs <n>] [--memory-limit <mb>] [--again] --yes",
               arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title with a recorded manifest")],
               options: [.init(name: "limit", takesValue: true, description: "selected keys to make (maximum 2,000)"),
-                        .init(name: "jobs", takesValue: true, description: "warm workers (maximum 2)"),
+                        .init(name: "jobs", takesValue: true, description: "warm workers (pressure-capped at one)"),
+                        .init(name: "memory-limit", takesValue: true, description: "warm process-tree budget in MB (512-8,192; default 4,096)"),
                         .init(name: "again", takesValue: false, description: "remake keys already recorded as done"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
         .init(name: "performance play", summary: "Launch a VX title without recording, then read its first-frame and warm evidence.",
-              usage: "performance play <game-id> [--seconds <n>] --yes",
+              usage: "performance play <game-id> [--seconds <n>] [--lever <name>] --yes",
               arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title")],
               options: [.init(name: "seconds", takesValue: true, description: "seconds to keep the title alive (default 30)"),
+                        .init(name: "lever", takesValue: true, description: "one memory lever: written-cache, texture-heap, idle-release, shader-arena, pipeline-ahead, render-scale, low-detail"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
 

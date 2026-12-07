@@ -120,7 +120,7 @@ final class DesktopParityTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), ["performance-section", "performance-real", "performance-arcane",
                                         "performance-vx", "performance-vx-cache", "performance-models",
                                         "performance-gates", "performance-vx-tuning", "performance-vx-mode",
-                                        "performance-vx-lowdetail", "performance-vx-ladder",
+                                        "performance-vx-lever", "performance-vx-lowdetail", "performance-vx-ladder",
                                         "performance-vx-governor", "performance-vx-ceiling",
                                         "performance-vx-reset", "performance-protocol"])
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("None recorded"))

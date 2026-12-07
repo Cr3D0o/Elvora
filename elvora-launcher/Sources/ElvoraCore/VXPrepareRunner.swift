@@ -72,11 +72,13 @@ public enum VXPrepareRunner {
                            jobs: Int = VXWarmPolicy.maximumWorkers,
                            limit: Int? = nil,
                            again: Bool = false,
+                           memoryLimitMB: Int = VXWarmPolicy.maximumWarmResidentMB,
                            timeout: TimeInterval = VXPrepareRunner.defaultTimeout,
                            shouldCancel: @escaping () -> Bool = { false }) throws -> VXWarmResult {
         try VXWarmPolicy.validate(manifest)
         guard let cacheURL = activeCacheURL(plan) else { throw VXManifestError.cacheNotActive }
         let jobs = jobs.clamped(to: 1...VXWarmPolicy.maximumWorkers)
+        let memoryLimitMB = memoryLimitMB.clamped(to: 512...8_192)
         let limit = min(limit ?? VXWarmPolicy.limit(for: manifest), VXWarmPolicy.firstPassKeyLimit)
         let driver = driverCacheURL ?? plan.cache?.layout.driverCacheURL
 
@@ -90,6 +92,9 @@ public enum VXPrepareRunner {
 
         let folder = logFolder ?? plan.log.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Bound the warm-log history by the same two-week age policy as run logs. This removes
+        // old text logs only; it never touches a cache, a host pipeline library or a game file.
+        VXSessionHygiene.pruneWarmLogs(in: folder)
         let stamp = ISO8601DateFormatter().string(from: started)
             .replacingOccurrences(of: ":", with: "-")
         let log = folder.appendingPathComponent("warm-\(stamp)-\(UUID().uuidString.prefix(8)).log")
@@ -105,6 +110,8 @@ public enum VXPrepareRunner {
         process.standardOutput = handle
         process.standardError = handle
         var failure: String?
+        let startedUnderPressure = VXMemoryTelemetry.pressureLevel() >= VXMemoryTelemetry.defaultPressureEventLevel
+        var memory = VXMemorySampler(budgetMB: memoryLimitMB)
         do {
             try process.run()
         } catch {
@@ -113,7 +120,27 @@ public enum VXPrepareRunner {
 
         if failure == nil {
             let deadline = started.addingTimeInterval(max(1, timeout))
+            var nextMemorySample = Date()
             while process.isRunning {
+                if Date() >= nextMemorySample {
+                    if let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
+                        memory.observe(snapshot)
+                    }
+                    nextMemorySample = Date().addingTimeInterval(1)
+                    if let stop = VXMemoryControl.shouldStop(memory,
+                                                              pressureLevel: VXMemoryTelemetry.pressureLevel(),
+                                                              startedUnderPressure: startedUnderPressure) {
+                        failure = stop
+                        let survivor = terminateTree(process)
+                        process.waitUntilExit()
+                        if let survivor {
+                            VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                            releaseLock = false
+                            failure = stop + " Process \(survivor) is still alive; the lock was retained."
+                        }
+                        break
+                    }
+                }
                 if shouldCancel() {
                     failure = "The warm was cancelled."
                     let survivor = terminateTree(process)
@@ -141,6 +168,9 @@ public enum VXPrepareRunner {
                 Thread.sleep(forTimeInterval: 0.25)
             }
             if failure == nil { process.waitUntilExit() }
+        }
+        if let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
+            memory.observe(snapshot)
         }
         let finished = Date()
         // Make sure the log is flushed before parsing it.
@@ -172,7 +202,14 @@ public enum VXPrepareRunner {
             finishedAt: finished,
             succeeded: succeeded,
             completed: parsed?.completed == true,
-            failure: failure ?? (status == 0 ? nil : "warm exited with status \(status)")
+            failure: failure ?? (status == 0 ? nil : "warm exited with status \(status)"),
+            peakResidentMB: memory.sampleCount > 0 ? memory.peakResidentMB : nil,
+            peakFootprintMB: memory.sampleCount > 0 ? memory.peakFootprintMB : nil,
+            peakSwapUsedMB: memory.sampleCount > 0 ? memory.peakSwapUsedMB : nil,
+            pressureEvents: memory.sampleCount > 0 ? memory.pressureEvents : nil,
+            memorySamples: memory.sampleCount > 0 ? memory.sampleCount : nil,
+            memoryBudgetMB: memory.budgetMB,
+            workerLimit: jobs
         )
         return result
     }

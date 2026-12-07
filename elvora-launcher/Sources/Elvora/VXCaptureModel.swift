@@ -30,6 +30,8 @@ extension AppModel {
                                        source: .realOther, provenance: provenance)
         vxCaptureStarted = Date()
         vxCaptureSampling = false
+        vxCapturePeakResidentMB = nil
+        vxCapturePeakSwapMB = nil
     }
 
     func sampleVXCapture(processIdentifier: Int32) {
@@ -37,19 +39,28 @@ extension AppModel {
         vxCaptureSampling = true
         Task { [weak self] in
             let sample = await Task.detached(priority: .utility) {
-                PerformanceProcessTree.sample(rootPID: processIdentifier)
+                VXMemoryTelemetry.sample(rootPID: processIdentifier)
             }.value
             guard let self else { return }
             self.vxCaptureSampling = false
             guard let sample, var capture = self.vxCapture, let start = self.vxCaptureStarted else { return }
             capture.record(atSeconds: Date().timeIntervalSince(start),
-                           cpuPercent: sample.cpuPercent, residentMB: sample.residentMB)
+                           cpuPercent: sample.cpuPercent, residentMB: sample.residentMB,
+                           swapMB: Double(sample.swapUsedMB ?? 0))
             self.vxCapture = capture
+            self.vxCapturePeakResidentMB = max(self.vxCapturePeakResidentMB ?? 0, sample.residentMB)
+            if let swap = sample.swapUsedMB {
+                self.vxCapturePeakSwapMB = max(self.vxCapturePeakSwapMB ?? 0, swap)
+            }
         }
     }
 
     func finishVXCapture() {
         guard let capture = vxCapture else { return }
+        let peakResident = capture.samples.map(\.residentMB).max()
+        let peakSwap = capture.samples.map(\.swapMB).max().map { Int($0) }
+        if let peakResident { vxCapturePeakResidentMB = max(vxCapturePeakResidentMB ?? 0, peakResident) }
+        if let peakSwap { vxCapturePeakSwapMB = max(vxCapturePeakSwapMB ?? 0, peakSwap) }
         vxCapture = nil
         vxCaptureStarted = nil
         vxCaptureSampling = false

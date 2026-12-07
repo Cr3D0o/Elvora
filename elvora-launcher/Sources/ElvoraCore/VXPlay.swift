@@ -487,7 +487,8 @@ public enum VXPlay {
                             source: URL? = nil,
                             build: String? = nil,
                             cacheContext: VXCacheState? = nil,
-                            recordPipelines: Bool = false) throws -> Plan {
+                            recordPipelines: Bool = false,
+                            lever: VXMemoryLever? = nil) throws -> Plan {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
         let root = try resolveRoot(environment: environment, explicitScript: script, fileManager: manager)
@@ -535,7 +536,11 @@ public enum VXPlay {
         environment["VICTORY_SET"] = profile
         let console = console ?? (memory < UInt64(32) * 1024 * 1024 * 1024 ? "series-s" : "series-x")
         let mode: PerformanceMode
-        if let raw = environment["VX_PERFORMANCE_MODE"], !raw.isEmpty {
+        if lever != nil {
+            // A single-lever run is a candidate-side experiment; the caller cannot accidentally
+            // launch the checkout side and believe the lever was applied.
+            mode = .optimised
+        } else if let raw = environment["VX_PERFORMANCE_MODE"], !raw.isEmpty {
             guard let parsed = PerformanceMode(rawValue: raw) else {
                 throw Failure("No such VX performance mode",
                               "VX_PERFORMANCE_MODE is optimised or checkout, not \(raw).")
@@ -552,7 +557,7 @@ public enum VXPlay {
         }
         let performance = try applyPerformance(profile: profile, console: console, memory: memory,
                                                wine: wine, environment: &environment, mode: mode,
-                                               state: tuning, fileManager: manager)
+                                               state: tuning, fileManager: manager, lever: lever)
         let sourceURL = source ?? executable
         let cache: VXCacheState
         if let cacheContext {
@@ -661,7 +666,8 @@ public enum VXPlay {
                                    titleID: String? = nil,
                                    build: String? = nil,
                                    driverCacheURL: URL? = nil,
-                                   recordPipelines: Bool = false) throws -> Plan {
+                                   recordPipelines: Bool = false,
+                                   lever: VXMemoryLever? = nil) throws -> Plan {
         let staged = try stageGameFiles(for: executable, home: home, fileManager: fileManager)
         let readiness = readiness(executable: staged, source: executable,
                                   titleID: titleID, build: build,
@@ -676,7 +682,8 @@ public enum VXPlay {
                         lock: lock, quit: quit, profile: profile, console: console,
                         physicalMemory: physicalMemory, home: home, fileManager: fileManager,
                         tuning: tuning, titleID: titleID, source: executable, build: build,
-                        cacheContext: readiness.cache, recordPipelines: recordPipelines)
+                        cacheContext: readiness.cache, recordPipelines: recordPipelines,
+                        lever: lever)
     }
 
     /// Starts the plan's script with its output appended to the run log. The lock is taken here,
@@ -960,7 +967,8 @@ public enum VXPlay {
     private static func applyPerformance(profile: String, console: String, memory: UInt64,
                                          wine: URL, environment: inout [String: String],
                                          mode: PerformanceMode, state: VXTuningState,
-                                         fileManager: FileManager) throws -> Performance {
+                                         fileManager: FileManager,
+                                         lever: VXMemoryLever? = nil) throws -> Performance {
         let memoryGB = max(1, Int(memory / (1 << 30)))
         let host: String
         if let resolved = resolvedHost(wine: wine, environment: environment, fileManager: fileManager) {
@@ -1027,7 +1035,8 @@ public enum VXPlay {
         // host copies given up after 30 s, the 420 MiB shader arena, the written-pipeline cache
         // and pipelines started when set. A value the caller set wins over every one of these.
         let lowDetail = state.lowDetail || environment["VX_LOW_DETAIL"] == "1"
-        let tuning = VXTuning.automatic(memoryGB: memoryGB, state: state, lowDetail: lowDetail)
+        let tuning = VXTuning.automatic(memoryGB: memoryGB, state: state,
+                                        lowDetail: lowDetail, lever: lever)
         for (key, value) in tuning.environment { setIfUnset(key, value) }
         // A one-run diagnostic: no host draws, so the title's own CPU work is the whole frame.
         if state.ceilingProbe { setIfUnset("VICTORY_NO_DRAWS", "1") }

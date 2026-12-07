@@ -41,6 +41,29 @@ final class VXWarmTests: XCTestCase {
         XCTAssertEqual(VXWarmPolicy.workers(memoryPressure: true), 1)
     }
 
+    func testWarmResultKeepsBoundedMemoryEvidenceAndDecodesOlderRecords() throws {
+        let current = manifest()
+        let measured = VXWarmResult(manifestFingerprint: current.fingerprint,
+                                    runtimeFingerprint: "driver-fingerprint", requestedKeys: 200,
+                                    made: 200, durationSeconds: 8, succeeded: true,
+                                    completed: true,
+                                    peakResidentMB: 508, peakFootprintMB: 343,
+                                    peakSwapUsedMB: 2_042, pressureEvents: 0, memorySamples: 12,
+                                    memoryBudgetMB: 4_096, workerLimit: 2)
+        let decoded = try JSONDecoder().decode(VXWarmResult.self,
+                                               from: JSONEncoder().encode(measured))
+        XCTAssertEqual(decoded.peakResidentMB, 508)
+        XCTAssertEqual(decoded.memoryBudgetMB, 4_096)
+        XCTAssertEqual(decoded.workerLimit, 2)
+        XCTAssertEqual(decoded.state(for: current), .warm)
+
+        let old = VXWarmResult(manifestFingerprint: current.fingerprint,
+                               runtimeFingerprint: "driver-fingerprint", requestedKeys: 200,
+                               made: 200, durationSeconds: 8, succeeded: true,
+                               completed: true)
+        XCTAssertNil(old.peakResidentMB)
+    }
+
     func testPolicyRefusesATinyOrEmptyManifestWithoutWarmingEverything() {
         XCTAssertThrowsError(try VXWarmPolicy.validate(manifest(count: 0))) {
             XCTAssertEqual($0 as? VXManifestError, .empty)

@@ -113,13 +113,15 @@ extension AppModel {
                         return .failed("No recorded pipeline manifest for this title, cache identity and performance side. Record a clean run first.")
                     }
                     try VXWarmPolicy.validate(manifest)
+                    let pressure = VXMemoryTelemetry.pressureLevel()
                     let result = try VXPrepareRunner.run(plan: plan,
                                                          manifest: manifest,
                                                          manifestURL: store.textURL(titleID: cache.identity.titleID,
                                                                                     identity: cache.identity.digest,
                                                                                     mode: mode),
                                                          driverCacheURL: cache.layout.driverCacheURL,
-                                                         jobs: VXWarmPolicy.workers(memoryPressure: false),
+                                                         jobs: VXMemoryControl.warmWorkers(pressureLevel: pressure),
+                                                         memoryLimitMB: VXWarmPolicy.maximumWarmResidentMB,
                                                          shouldCancel: { cancellation.isCancelled })
                     try VXWarmStore().record(result)
                     return .warmed(manifest, result)

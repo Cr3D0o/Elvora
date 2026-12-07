@@ -66,7 +66,8 @@ final class VXPlayTests: XCTestCase {
                       tuning: VXTuningState = .none,
                       titleID: String? = nil,
                       build: String? = nil,
-                      recordPipelines: Bool = false) throws -> VXPlay.Plan {
+                      recordPipelines: Bool = false,
+                      lever: VXMemoryLever? = nil) throws -> VXPlay.Plan {
         try VXPlay.plan(executable: executable ?? game,
                              environment: environment,
                              script: script,
@@ -81,7 +82,17 @@ final class VXPlayTests: XCTestCase {
                              tuning: tuning,
                              titleID: titleID,
                              build: build,
-                             recordPipelines: recordPipelines)
+                             recordPipelines: recordPipelines,
+                             lever: lever)
+    }
+
+    func testASingleLeverPlanForcesTheCandidateSideAndAppliesOnlyThatSwitch() throws {
+        let plan = try plan(tuning: VXTuningState(mode: "checkout"), lever: .shaderArena)
+        XCTAssertEqual(plan.performance.mode, .optimised)
+        XCTAssertEqual(plan.performance.tuning.lever, .shaderArena)
+        XCTAssertEqual(plan.environment["VICTORY_SHADER_ARENA_420MIB"], "1")
+        XCTAssertNil(plan.environment["VICTORY_TEXTURE_HEAP_MB"])
+        XCTAssertNil(plan.environment["VICTORY_WRITTEN_CACHE"])
     }
 
     func testPipelineHistoryIsMergedFromThePrefixWithoutChangingThePrefix() throws {

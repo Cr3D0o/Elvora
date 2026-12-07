@@ -142,7 +142,10 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
     }
     try VXWarmPolicy.validate(manifest)
     let limit = context.options.int("limit")
-    let jobs = context.options.int("jobs") ?? VXWarmPolicy.workers(memoryPressure: false)
+    let pressure = VXMemoryTelemetry.pressureLevel()
+    let pressureWorkers = VXMemoryControl.warmWorkers(pressureLevel: pressure)
+    let jobs = min(context.options.int("jobs") ?? pressureWorkers, pressureWorkers)
+    let memoryLimit = context.options.int("memory-limit") ?? VXWarmPolicy.maximumWarmResidentMB
     let result = try VXPrepareRunner.run(plan: plan,
                                          manifest: manifest,
                                          manifestURL: store.textURL(titleID: cache.identity.titleID,
@@ -151,7 +154,8 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
                                          driverCacheURL: cache.layout.driverCacheURL,
                                          jobs: jobs,
                                          limit: limit,
-                                         again: context.options.has("again"))
+                                         again: context.options.has("again"),
+                                         memoryLimitMB: memoryLimit)
     try VXWarmStore().record(result)
     var json = manifestJSON(manifest, path: store.jsonURL(titleID: cache.identity.titleID,
                                                            identity: cache.identity.digest,
@@ -169,10 +173,19 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
                 "host_library_before": result.hostLibraryBytesBefore ?? NSNull(),
                 "host_library_after": result.hostLibraryBytesAfter ?? NSNull(),
                 "host_pipeline_built": result.hostPipelineBuilt,
+                "peak_resident_mb": result.peakResidentMB ?? NSNull(),
+                "peak_footprint_mb": result.peakFootprintMB ?? NSNull(),
+                "peak_swap_used_mb": result.peakSwapUsedMB ?? NSNull(),
+                "pressure_events": result.pressureEvents ?? NSNull(),
+                "memory_samples": result.memorySamples ?? NSNull(),
+                "memory_budget_mb": result.memoryBudgetMB ?? NSNull(),
+                "worker_limit": result.workerLimit ?? NSNull(),
                 "log": result.logPath ?? NSNull()]) { _, new in new }
+    let memory = result.peakResidentMB.map { String(format: "; peak RSS %.0f MB", $0) } ?? ""
     let human = "VX selection warm: \(result.made) made, \(result.bad) bad in \(String(format: "%.1f", result.durationSeconds)) s"
         + (result.driverCacheGrowthBytes.map { "; driver cache \(byteText($0))" } ?? "")
         + (result.hostPipelineBuilt ? "; HOST LIBRARY CHANGED" : "; host library unchanged")
+        + memory
     return CLIOutcome(data: json, human: human, exit: result.succeeded ? 0 : 1)
 }
 
@@ -186,10 +199,20 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     }
     try requireConfirmation(context, "Launch the prepared VX run for \(resolved.game.name)")
     let seconds = min(max(context.options.int("seconds") ?? 30, 5), 300)
+    let lever: VXMemoryLever?
+    if let raw = context.options.value("lever") {
+        guard let parsed = VXMemoryLever(rawValue: raw) else {
+            throw CLIError.invalidArguments("--lever must be one of " + VXMemoryLever.allCases.map(\.rawValue).joined(separator: ", "))
+        }
+        lever = parsed
+    } else {
+        lever = nil
+    }
     let plan = try VXPlay.preparePlay(executable: image.path,
                                       tuning: VXTuningStore().load(),
                                       titleID: resolved.game.titleID,
-                                      build: resolved.game.version)
+                                      build: resolved.game.version,
+                                      lever: lever)
     guard !plan.performance.ceilingProbe else {
         throw CLIError.compatibility("The persisted CPU ceiling probe is armed; a ceiling launch has no representative first frame.")
     }
@@ -225,6 +248,8 @@ func performancePlay(context: Context) throws -> CLIOutcome {
                                "manifest_fingerprint": manifest?.fingerprint ?? NSNull(),
                                "warm_ready": manifest.map { warmStore.load().result(for: $0)?.state(for: $0) == .warm } ?? false,
                                "driver_cache_bytes": report.driverBytes ?? NSNull(),
+                               "lever": plan.performance.tuning.lever?.rawValue ?? NSNull(),
+                               "tuning": plan.performance.tuning.summary,
                                "cache": report.detail]
     if let evidence {
         data["time_to_first_frame_seconds"] = evidence.timeToFirstFrameSeconds

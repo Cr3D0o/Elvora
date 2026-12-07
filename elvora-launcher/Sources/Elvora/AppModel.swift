@@ -692,6 +692,10 @@ final class AppModel: ObservableObject {
     var vxCapture: PerformanceCapture?
     var vxCaptureStarted: Date?
     var vxCaptureSampling = false
+    /// Peaks retained after the host capture is finished, so the settled A/B run can carry the
+    /// same memory evidence the capture already measured.
+    var vxCapturePeakResidentMB: Double?
+    var vxCapturePeakSwapMB: Int?
     /// Settings → Steam (SteamPanel.swift).
     @Published var steam = SteamState()
     /// How this launch came from Steam (set before the app starts, from the arguments).
@@ -4298,6 +4302,8 @@ final class AppModel: ObservableObject {
         let plan = session.plan
         let recording = plan.recordPipelines
         let forcedStop = vxForcedStopToken == token
+        let capturePeakResidentMB = vxCapturePeakResidentMB
+        let capturePeakSwapMB = vxCapturePeakSwapMB
         Task.detached(priority: .utility) { [weak self] in
             let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
             // One parse of the runtime's frame report, reused by the summary and the governor.
@@ -4305,7 +4311,11 @@ final class AppModel: ObservableObject {
             let summary = VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames)
             let run = summary.map {
                 VXABRun(mode: mode, profile: profile, build: build, titleID: id,
-                        durationSeconds: duration, summary: $0)
+                        durationSeconds: duration, summary: $0,
+                        lever: plan.performance.tuning.lever?.rawValue,
+                        cacheIdentity: plan.cache?.identity.digest,
+                        peakResidentMB: capturePeakResidentMB,
+                        peakSwapUsedMB: capturePeakSwapMB)
             }
             let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
             // The recording run is the only run allowed to archive a manifest. A forced stop,

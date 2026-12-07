@@ -30,11 +30,14 @@ public struct VXTuning: Equatable, Sendable {
     /// `VICTORY_RAM_LOW` / `VICTORY_RAM_FREE`, only after the pressure watchdog saw pressure.
     public var ramLow: Double?
     public var ramFree: Double?
+    /// The one measured lever this tuning represents, when it came from the single-lever
+    /// experiment. Nil means the ordinary bundle or the untouched checkout.
+    public var lever: VXMemoryLever?
 
     public init(textureHeapMB: Int? = nil, textureHeapSpare: Int? = nil, idleReleaseSeconds: Int? = nil,
                 shaderArena420MiB: Bool = false, writtenCache: Bool = false, pipelineAhead: Bool = false,
                 renderScale: Double? = nil, lowDetail: Bool = false,
-                ramLow: Double? = nil, ramFree: Double? = nil) {
+                ramLow: Double? = nil, ramFree: Double? = nil, lever: VXMemoryLever? = nil) {
         self.textureHeapMB = textureHeapMB
         self.textureHeapSpare = textureHeapSpare
         self.idleReleaseSeconds = idleReleaseSeconds
@@ -45,6 +48,7 @@ public struct VXTuning: Equatable, Sendable {
         self.lowDetail = lowDetail
         self.ramLow = ramLow
         self.ramFree = ramFree
+        self.lever = lever
     }
 
     /// Nothing beyond the checkout's own profile.
@@ -57,7 +61,14 @@ public struct VXTuning: Equatable, Sendable {
     ///
     /// Macs above 8 GB keep their measured sets unchanged: only an explicit governor scale, a
     /// pressure threshold or a low-detail opt-in is added there.
-    public static func automatic(memoryGB: Int, state: VXTuningState = .none, lowDetail: Bool = false) -> VXTuning {
+    public static func automatic(memoryGB: Int, state: VXTuningState = .none,
+                                 lowDetail: Bool = false, lever: VXMemoryLever? = nil) -> VXTuning {
+        // A lever experiment is opt-in. It applies exactly one candidate over the same base CPU
+        // switches, so a measured difference can be attributed. The existing bundle remains the
+        // default until a lever wins a comparable run.
+        if let selected = lever ?? state.selectedLever {
+            return selected.tuning(state: state, lowDetail: lowDetail)
+        }
         if memoryGB > 8 {
             return VXTuning(renderScale: state.renderScale, lowDetail: lowDetail,
                             ramLow: state.ramLow, ramFree: state.ramFree)
@@ -105,6 +116,7 @@ public struct VXTuning: Equatable, Sendable {
         if lowDetail { parts.append("low-detail draws") }
         if let renderScale { parts.append("render scale \(Self.scaleText(renderScale))") }
         if let ramLow, let ramFree { parts.append("RAM thresholds \(Self.shareText(ramLow))/\(Self.shareText(ramFree))") }
+        if let lever { parts.append("single lever: \(lever.title)") }
         return parts.joined(separator: " · ")
     }
 
@@ -121,6 +133,77 @@ public struct VXTuning: Equatable, Sendable {
         if rounded == rounded.rounded() { return String(Int(rounded)) + ".0" }
         return String(format: "%.3f", rounded).replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
             .replacingOccurrences(of: "\\.$", with: "", options: .regularExpression)
+    }
+}
+
+/// The documented runtime switches that can lower or retain host memory. They are deliberately
+/// one-at-a-time experiments: `VXSingleLeverAB` refuses to pool a run that changed more than one.
+public enum VXMemoryLever: String, Codable, CaseIterable, Sendable, Identifiable {
+    case writtenCache = "written-cache"
+    case textureHeap = "texture-heap"
+    case idleRelease = "idle-release"
+    case shaderArena = "shader-arena"
+    case pipelineAhead = "pipeline-ahead"
+    case renderScale = "render-scale"
+    case lowDetail = "low-detail"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .writtenCache: return "Written-pipeline cache"
+        case .textureHeap: return "Texture heaps"
+        case .idleRelease: return "Idle host-copy release"
+        case .shaderArena: return "Shader arena"
+        case .pipelineAhead: return "Pipeline ahead"
+        case .renderScale: return "Render scale"
+        case .lowDetail: return "Low-detail draws"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .writtenCache: return "Keep the table-UAV write analysis beside each translation instead of rebuilding it."
+        case .textureHeap: return "Use 16 MB texture heaps with no empty spare so whole heaps can be released."
+        case .idleRelease: return "Release an unused host texture copy after 30 seconds."
+        case .shaderArena: return "Use the 420 MiB shader-context arena instead of 900 MiB."
+        case .pipelineAhead: return "Start a pipeline when the title sets it, not at its first draw."
+        case .renderScale: return "Render at 0.5 and let the runtime upscale; a frame-pacing trade-off."
+        case .lowDetail: return "Leave out CascadeShadows, HairStrand and VisHair at 0.5 scale; a visual trade-off."
+        }
+    }
+
+    /// Exactly one lever over the checkout base. Shared render scale and RAM thresholds are copied
+    /// from state only where the lever does not own them; they are configuration, not candidates.
+    public func tuning(state: VXTuningState, lowDetail: Bool = false) -> VXTuning {
+        switch self {
+        case .writtenCache:
+            return VXTuning(writtenCache: true, renderScale: state.renderScale,
+                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
+                            lever: self)
+        case .textureHeap:
+            return VXTuning(textureHeapMB: 16, textureHeapSpare: 0, renderScale: state.renderScale,
+                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
+                            lever: self)
+        case .idleRelease:
+            return VXTuning(idleReleaseSeconds: 30, renderScale: state.renderScale,
+                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
+                            lever: self)
+        case .shaderArena:
+            return VXTuning(shaderArena420MiB: true, renderScale: state.renderScale,
+                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
+                            lever: self)
+        case .pipelineAhead:
+            return VXTuning(pipelineAhead: true, renderScale: state.renderScale,
+                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
+                            lever: self)
+        case .renderScale:
+            return VXTuning(renderScale: state.renderScale ?? 0.5, lowDetail: lowDetail,
+                            ramLow: state.ramLow, ramFree: state.ramFree, lever: self)
+        case .lowDetail:
+            return VXTuning(lowDetail: true, ramLow: state.ramLow, ramFree: state.ramFree,
+                            lever: self)
+        }
     }
 }
 
@@ -148,11 +231,21 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var maxMS: Double
     public var medianGPUMS: Double
     public var draws: Int
+    /// Rank 3 evidence. Optional so old A/B files still decode.
+    public var lever: String?
+    public var cacheIdentity: String?
+    public var peakResidentMB: Double?
+    public var peakFootprintMB: Double?
+    public var peakSwapUsedMB: Int?
+    public var pressureEvents: Int?
 
     public init(id: UUID = UUID(), mode: String, profile: String, build: String,
                 titleID: String? = nil, startedAt: Date = Date(), durationSeconds: Double? = nil,
                 frames: Int, p50MS: Double, p95MS: Double,
-                maxMS: Double, medianGPUMS: Double, draws: Int) {
+                maxMS: Double, medianGPUMS: Double, draws: Int,
+                lever: String? = nil, cacheIdentity: String? = nil,
+                peakResidentMB: Double? = nil, peakFootprintMB: Double? = nil,
+                peakSwapUsedMB: Int? = nil, pressureEvents: Int? = nil) {
         self.id = id
         self.mode = mode
         self.profile = profile
@@ -166,16 +259,28 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
         self.maxMS = maxMS
         self.medianGPUMS = medianGPUMS
         self.draws = draws
+        self.lever = lever
+        self.cacheIdentity = cacheIdentity
+        self.peakResidentMB = peakResidentMB
+        self.peakFootprintMB = peakFootprintMB
+        self.peakSwapUsedMB = peakSwapUsedMB
+        self.pressureEvents = pressureEvents
     }
 
     public init(mode: String, profile: String, build: String, titleID: String? = nil,
                 startedAt: Date = Date(), durationSeconds: Double? = nil,
-                summary: VXFrameSummary) {
+                summary: VXFrameSummary, lever: String? = nil,
+                cacheIdentity: String? = nil, peakResidentMB: Double? = nil,
+                peakFootprintMB: Double? = nil, peakSwapUsedMB: Int? = nil,
+                pressureEvents: Int? = nil) {
         self.init(mode: mode, profile: profile, build: build, titleID: titleID,
                   startedAt: startedAt, durationSeconds: durationSeconds,
                   frames: summary.frames, p50MS: summary.medianFrameTimeMS,
                   p95MS: summary.p95FrameTimeMS, maxMS: summary.maxFrameTimeMS,
-                  medianGPUMS: summary.medianGPUMS, draws: summary.medianDrawsPerFrame)
+                  medianGPUMS: summary.medianGPUMS, draws: summary.medianDrawsPerFrame,
+                  lever: lever, cacheIdentity: cacheIdentity,
+                  peakResidentMB: peakResidentMB, peakFootprintMB: peakFootprintMB,
+                  peakSwapUsedMB: peakSwapUsedMB, pressureEvents: pressureEvents)
     }
 
     /// The optimised side, including its low-detail variant. A no-draws ceiling probe is a
@@ -505,6 +610,84 @@ public enum VXGPUBudgetLadder {
     }
 }
 
+/// A screening gate for one Rank 3 lever. It is stricter about attribution than about run count:
+/// the baseline must be the unchanged checkout and every candidate must name exactly one lever.
+/// A single comparable pair can reject a lever; calling a win still needs three pairs.
+public struct VXSingleLeverEvaluation: Equatable, Sendable {
+    public var verdict: VXABVerdict
+    public var baselineRuns: Int
+    public var candidateRuns: Int
+    public var p50DeltaPercent: Double
+    public var peakRSSDeltaPercent: Double?
+    public var pressureDelta: Int?
+    public var reasons: [String]
+}
+
+public enum VXSingleLeverAB {
+    public static let minimumRuns = 3
+    public static let maximumFrameRegressionPercent = 2.0
+    public static let minimumRSSImprovementPercent = 5.0
+
+    public static func evaluate(baseline: [VXABRun], candidate: [VXABRun]) -> VXSingleLeverEvaluation {
+        var reasons: [String] = []
+        let baselineLevers = Set(baseline.compactMap(\.lever).filter { !$0.isEmpty })
+        let candidateLevers = Set(candidate.compactMap(\.lever).filter { !$0.isEmpty })
+        if baseline.isEmpty || candidate.isEmpty { reasons.append("both sides need a run") }
+        if !baselineLevers.isEmpty { reasons.append("baseline runs name a lever") }
+        if candidateLevers.count != 1 { reasons.append("candidate must name exactly one lever") }
+        if let first = baseline.first {
+            let mismatched = (baseline + candidate).contains { run in
+                run.build != first.build || run.titleID != first.titleID
+                    || (run.cacheIdentity != nil && first.cacheIdentity != nil && run.cacheIdentity != first.cacheIdentity)
+            }
+            if mismatched { reasons.append("build, title or cache identity differs") }
+        }
+        let baselineP50 = median(baseline.map(\.p50MS))
+        let candidateP50 = median(candidate.map(\.p50MS))
+        let p50Delta = baselineP50 > 0 ? (baselineP50 - candidateP50) / baselineP50 * 100 : 0
+        let baselineRSS = baseline.compactMap(\.peakResidentMB).max()
+        let candidateRSS = candidate.compactMap(\.peakResidentMB).max()
+        let rssDelta: Double? = {
+            guard let baselineRSS, baselineRSS > 0, let candidateRSS else { return nil }
+            return (baselineRSS - candidateRSS) / baselineRSS * 100
+        }()
+        let baselinePressure = baseline.compactMap(\.pressureEvents).max()
+        let candidatePressure = candidate.compactMap(\.pressureEvents).max()
+        let pressureDelta: Int? = {
+            guard let baselinePressure, let candidatePressure else { return nil }
+            return baselinePressure - candidatePressure
+        }()
+        if p50Delta < -maximumFrameRegressionPercent {
+            reasons.append("p50 frame time regressed by \(String(format: "%.1f", -p50Delta))%")
+        }
+        let rssImproved = (rssDelta ?? 0) >= minimumRSSImprovementPercent
+        let pressureImproved = (pressureDelta ?? 0) > 0
+        if !rssImproved && !pressureImproved {
+            reasons.append("no measured memory or pressure improvement")
+        }
+        let verdict: VXABVerdict
+        if !reasons.isEmpty {
+            verdict = .invalid
+        } else if baseline.count < minimumRuns || candidate.count < minimumRuns {
+            verdict = .needMoreRuns
+        } else if p50Delta <= maximumFrameRegressionPercent && (rssImproved || pressureImproved) {
+            verdict = .candidateFaster
+        } else {
+            verdict = .noMeasuredDifference
+        }
+        return VXSingleLeverEvaluation(verdict: verdict, baselineRuns: baseline.count,
+                                       candidateRuns: candidate.count, p50DeltaPercent: p50Delta,
+                                       peakRSSDeltaPercent: rssDelta, pressureDelta: pressureDelta,
+                                       reasons: reasons)
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted()
+        guard !sorted.isEmpty else { return 0 }
+        return sorted[sorted.count / 2]
+    }
+}
+
 // MARK: - Persisted state
 
 /// The tuning that survives between runs. It is deliberately small and local: the budget ladder,
@@ -530,6 +713,8 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     public var resolutionGovernorEnabled: Bool
     /// Whether two clean runs may move the GPU budget up one rung, off by default.
     public var ladderEnabled: Bool
+    /// The opt-in single-memory-lever experiment for the next launch. Nil keeps the bundle.
+    public var selectedLever: VXMemoryLever?
     public var runs: [VXABRun]
     public var lastRunAt: Date?
 
@@ -538,7 +723,8 @@ public struct VXTuningState: Codable, Equatable, Sendable {
                 cleanRuns: Int = 0, pressureEvents: Int = 0, ramLow: Double? = nil,
                 ramFree: Double? = nil, runs: [VXABRun] = [], lastRunAt: Date? = nil,
                 lowDetail: Bool = false, ladderEnabled: Bool = false, mode: String? = nil,
-                ceilingProbe: Bool = false, resolutionGovernorEnabled: Bool = false) {
+                ceilingProbe: Bool = false, resolutionGovernorEnabled: Bool = false,
+                selectedLever: VXMemoryLever? = nil) {
         // 2,048 MB is documented to stop this title; an older state or a hand-edited file is
         // raised to the safe floor before it can ever reach a launch.
         self.gpuBudgetMB = gpuBudgetMB.map { max(VXGPUBudgetLadder.floor, $0) }
@@ -556,6 +742,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         self.mode = mode
         self.ceilingProbe = ceilingProbe
         self.resolutionGovernorEnabled = resolutionGovernorEnabled
+        self.selectedLever = selectedLever
     }
 
     public static let none = VXTuningState()
@@ -564,7 +751,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case gpuBudgetMB, renderScale, renderScaleReferenceP50, resolutionLocked, cleanRuns,
              pressureEvents, ramLow, ramFree, runs, lastRunAt, lowDetail, ladderEnabled, mode,
-             ceilingProbe, resolutionGovernorEnabled
+             ceilingProbe, resolutionGovernorEnabled, selectedLever
     }
 
     // A file written by an older build misses the fields that came later; each missing field
@@ -586,6 +773,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         mode = try values.decodeIfPresent(String.self, forKey: .mode)
         ceilingProbe = try values.decodeIfPresent(Bool.self, forKey: .ceilingProbe) ?? false
         resolutionGovernorEnabled = try values.decodeIfPresent(Bool.self, forKey: .resolutionGovernorEnabled) ?? false
+        selectedLever = try values.decodeIfPresent(VXMemoryLever.self, forKey: .selectedLever)
         if let budget = gpuBudgetMB, budget < VXGPUBudgetLadder.floor {
             gpuBudgetMB = VXGPUBudgetLadder.floor
         }
@@ -885,6 +1073,10 @@ public struct VXCacheReport: Equatable, Sendable {
 
     public var isCold: Bool { files == 0 }
 
+    public var isOverRetentionBudget: Bool {
+        bytes > VXCacheRetention.identityBudgetBytes || files >= VXCacheRetention.identityBudgetFiles
+    }
+
     public var cacheState: VXCacheCondition {
         if isCold { return .cold }
         if warmBadCount > 0 { return .partial }
@@ -917,12 +1109,24 @@ public struct VXCacheReport: Equatable, Sendable {
         if let libraryMapped {
             parts.append("host library mapped \(libraryMapped ? "true" : "false")")
         }
+        if isOverRetentionBudget {
+            parts.append("RETENTION BUDGET EXCEEDED (\(VXCacheRetention.identityBudgetBytes / (1 << 20)) MB); quarantine explicitly, no automatic deletion")
+        }
         return parts.joined(separator: " · ")
     }
 }
 
+public enum VXCacheRetention {
+    /// A reported ceiling, not an eviction: the identity cache is app-owned evidence and Rank 3
+    /// never deletes or relocates it. Crossing this line is shown to the user, who can quarantine
+    /// the identity explicitly. On an 8 GB Mac 2 GiB is already three times the measured 675 MB
+    /// driver cache.
+    public static let identityBudgetBytes: Int64 = 2 * 1024 * 1024 * 1024
+    public static let identityBudgetFiles = 50_000
+}
+
 public enum VXCache {
-    public static let maximumFiles = 50_000
+    public static let maximumFiles = VXCacheRetention.identityBudgetFiles
 
     /// Reads the app-owned identity cache. Nothing is created here, and the shared D3DMetal
     /// cache is only measured when a driver URL is supplied.
@@ -1068,6 +1272,22 @@ public enum VXSessionHygiene {
         guard let entries = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey],
                                                                   options: [.skipsHiddenFiles]) else { return [] }
         return entries.filter { $0.lastPathComponent.hasPrefix("run-") && $0.pathExtension == "log" }
+    }
+
+    public static func warmLogs(in folder: URL, fileManager: FileManager = .default) -> [URL] {
+        guard let entries = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey],
+                                                                  options: [.skipsHiddenFiles]) else { return [] }
+        return entries.filter { $0.lastPathComponent.hasPrefix("warm-") && $0.pathExtension == "log" }
+    }
+
+    @discardableResult
+    public static func pruneWarmLogs(in folder: URL, olderThan age: TimeInterval = maximumAge,
+                                     now: Date = Date(), fileManager: FileManager = .default) -> Int {
+        let expired = expired(warmLogs(in: folder, fileManager: fileManager),
+                              olderThan: age, now: now, fileManager: fileManager)
+        var removed = 0
+        for url in expired where (try? fileManager.removeItem(at: url)) != nil { removed += 1 }
+        return removed
     }
 
     /// The logs that may go: anything older than `maximumAge`, except the newest log. A log with

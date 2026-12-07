@@ -8,6 +8,10 @@ public enum VXWarmPolicy {
     public static let maximumWorkers = 2
     public static let workersAfterPressure = 1
     public static let minimumKeys = VXManifest.minimumWarmKeys
+    /// A hard ceiling for the warm tree. The measured Rank 2 warm started around 0.6 GB; this
+    /// leaves ample room for Wine and the host compiler while refusing runaway growth on an
+    /// 8 GB Mac. It is a stop condition, never an eviction or a cache deletion.
+    public static let maximumWarmResidentMB = 4_096
 
     public static func limit(for manifest: VXManifest) -> Int {
         min(firstPassKeyLimit, manifest.keys.count)
@@ -15,6 +19,10 @@ public enum VXWarmPolicy {
 
     public static func workers(memoryPressure: Bool) -> Int {
         memoryPressure ? workersAfterPressure : maximumWorkers
+    }
+
+    public static func workers(pressureLevel: Int) -> Int {
+        VXMemoryControl.warmWorkers(pressureLevel: pressureLevel)
     }
 
     /// A warm is a heavy job: it needs a real selection and it must not silently warm the
@@ -70,6 +78,14 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
     public var firstFrameTimesMS: [Double]
     public var preparedRunToken: String?
     public var failure: String?
+    /// Rank 3 evidence. Optional so old warm records still decode.
+    public var peakResidentMB: Double?
+    public var peakFootprintMB: Double?
+    public var peakSwapUsedMB: Int?
+    public var pressureEvents: Int?
+    public var memorySamples: Int?
+    public var memoryBudgetMB: Int?
+    public var workerLimit: Int?
 
     public init(id: UUID = UUID(),
                 version: Int = VXWarmResult.schemaVersion,
@@ -96,7 +112,14 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
                 timeToFirstFrameSeconds: Double? = nil,
                 firstFrameTimesMS: [Double] = [],
                 preparedRunToken: String? = nil,
-                failure: String? = nil) {
+                failure: String? = nil,
+                peakResidentMB: Double? = nil,
+                peakFootprintMB: Double? = nil,
+                peakSwapUsedMB: Int? = nil,
+                pressureEvents: Int? = nil,
+                memorySamples: Int? = nil,
+                memoryBudgetMB: Int? = nil,
+                workerLimit: Int? = nil) {
         self.id = id
         self.version = version
         self.manifestFingerprint = manifestFingerprint
@@ -123,6 +146,13 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
         self.firstFrameTimesMS = firstFrameTimesMS
         self.preparedRunToken = preparedRunToken
         self.failure = failure
+        self.peakResidentMB = peakResidentMB
+        self.peakFootprintMB = peakFootprintMB
+        self.peakSwapUsedMB = peakSwapUsedMB
+        self.pressureEvents = pressureEvents
+        self.memorySamples = memorySamples
+        self.memoryBudgetMB = memoryBudgetMB
+        self.workerLimit = workerLimit
     }
 
     public var driverCacheGrowthBytes: Int64? {
