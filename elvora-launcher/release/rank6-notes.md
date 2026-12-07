@@ -69,7 +69,7 @@ improvement claim. No five-run gameplay A/B was recorded.
 ## Verification
 
 - Full Swift suite: **1,646 core tests (21 skipped)**, **248 app tests (8 skipped)**, **19 CLI
-  tests**, **11 Vision tests**, **5 SharePlay tests (5 skipped)**, **5 Online tests (3 skipped)**
+  tests**, **11 Vision tests**, **5 SharePlay tests (1 skipped)**, **5 Online tests (3 skipped)**
   and **2 MediaServer tests (2 skipped)**, all with zero failures.
 - Rust workspace: **620 tests**, zero failures; `cargo clippy --all-targets -- -D warnings`
   passed.
