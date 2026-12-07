@@ -47,6 +47,9 @@ public enum VXPlay {
         /// the Wine prefix so the runtime can seed them; the next planning pass migrates them into
         /// the identity cache and enables the placement.
         public let cacheApplied: Bool
+        /// True only for the deliberate clean run that records this title's early pipeline
+        /// selection. Ordinary Play must not leave the runtime's pipeline book switched on.
+        public let recordPipelines: Bool
     }
 
     /// Which side of the VX A/B a run is on: the checkout's own defaults, or the candidate profile.
@@ -483,7 +486,8 @@ public enum VXPlay {
                             titleID: String? = nil,
                             source: URL? = nil,
                             build: String? = nil,
-                            cacheContext: VXCacheState? = nil) throws -> Plan {
+                            cacheContext: VXCacheState? = nil,
+                            recordPipelines: Bool = false) throws -> Plan {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
         let root = try resolveRoot(environment: environment, explicitScript: script, fileManager: manager)
@@ -577,16 +581,23 @@ public enum VXPlay {
         // script can seed the prefix, and try again on the next planning pass.
         var cacheApplied = true
         let profileFile = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
-        if VXLaunchEnvironment.faultTrackingEnabled(profile: profileFile, environment: environment,
-                                                     fileManager: manager),
-           VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL, fileManager: manager) == 0 {
-            if let prefixPath = environment["WINEPREFIX"] {
-                VXLaunchEnvironment.migrateWideLists(prefix: URL(fileURLWithPath: prefixPath),
+        if let prefixPath = environment["WINEPREFIX"] {
+            let prefix = URL(fileURLWithPath: prefixPath)
+            if VXLaunchEnvironment.faultTrackingEnabled(profile: profileFile, environment: environment,
+                                                         fileManager: manager),
+               VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL, fileManager: manager) == 0 {
+                VXLaunchEnvironment.migrateWideLists(prefix: prefix,
                                                      to: cache.layout.cacheURL,
                                                      fileManager: manager)
+                cacheApplied = VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL,
+                                                                 fileManager: manager) > 0
             }
-            cacheApplied = VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL,
-                                                             fileManager: manager) > 0
+            // The prefix's earlier real runs also hold the title's early-pipeline selection.
+            // Copy it once (merging, never replacing the prefix) so a new identity cache does
+            // not start with an empty selection.
+            VXLaunchEnvironment.migratePipelineHistory(prefix: prefix,
+                                                       to: cache.layout.cacheURL,
+                                                       fileManager: manager)
         }
         if cacheApplied {
             VXLaunchEnvironment.apply(cache, to: &environment)
@@ -597,6 +608,13 @@ public enum VXPlay {
         try VXLaunchEnvironment.validate(cache, environment: environment)
         let quit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
         environment["VICTORY_QUIT_FILE"] = quit.path
+        // The runtime writes its pipeline book only when this is exactly "1". An inherited value
+        // from the caller must not turn every ordinary launch into a recording run.
+        if recordPipelines {
+            environment["VICTORY_PIPELINE_BOOK"] = "1"
+        } else {
+            environment.removeValue(forKey: "VICTORY_PIPELINE_BOOK")
+        }
 
         let log = log ?? home
             .appendingPathComponent("Library/Logs/Elvora/Victory/run-\(UUID().uuidString).log")
@@ -620,7 +638,8 @@ public enum VXPlay {
                     titleID: titleID ?? cache.identity.titleID,
                     source: sourceURL,
                     cache: cache,
-                    cacheApplied: cacheApplied)
+                    cacheApplied: cacheApplied,
+                    recordPipelines: recordPipelines)
     }
 
     /// The only way to prepare a Play: the dump is staged, then readiness and the plan are built
@@ -641,7 +660,8 @@ public enum VXPlay {
                                    tuning: VXTuningState = .none,
                                    titleID: String? = nil,
                                    build: String? = nil,
-                                   driverCacheURL: URL? = nil) throws -> Plan {
+                                   driverCacheURL: URL? = nil,
+                                   recordPipelines: Bool = false) throws -> Plan {
         let staged = try stageGameFiles(for: executable, home: home, fileManager: fileManager)
         let readiness = readiness(executable: staged, source: executable,
                                   titleID: titleID, build: build,
@@ -656,7 +676,7 @@ public enum VXPlay {
                         lock: lock, quit: quit, profile: profile, console: console,
                         physicalMemory: physicalMemory, home: home, fileManager: fileManager,
                         tuning: tuning, titleID: titleID, source: executable, build: build,
-                        cacheContext: readiness.cache)
+                        cacheContext: readiness.cache, recordPipelines: recordPipelines)
     }
 
     /// Starts the plan's script with its output appended to the run log. The lock is taken here,
@@ -1079,34 +1099,22 @@ public enum VXPlay {
     // MARK: Lock and log
 
     private static func acquireLock(_ url: URL, token: String, fileManager: FileManager) throws {
-        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = Data("{\"pid\":\(getpid()),\"token\":\"\(token)\"}".utf8)
-        for attempt in 0..<2 {
-            do {
-                try data.write(to: url, options: .withoutOverwriting)
-                return
-            } catch {
-                let pid = lockPID(url)
-                // A lock that cannot be read is a partial write from a crashed run, not a live
-                // owner; a readable but dead PID is stale too.
-                guard attempt == 0, pid == nil || !isAlive(pid!) else {
-                    let text = pid.map { String($0) } ?? "another process"
-                    throw Failure("VIctory is already running",
-                                  "A run is already using this checkout (PID \(text)). Stop it before starting another; "
-                                  + "victory.sh begins with wineserver -k, which would kill the first run.")
-                }
-                try? fileManager.removeItem(at: url)
-            }
+        do {
+            try VXRunLock.acquire(url, token: token, fileManager: fileManager)
+        } catch VXRunLock.Held.held(let pid) {
+            let text = pid.map { String($0) } ?? "another process"
+            throw Failure("VIctory is already running",
+                          "A run is already using this checkout (PID \(text)). Stop it before starting another; "
+                          + "victory.sh begins with wineserver -k, which would kill the first run.")
         }
-        throw Failure("VIctory is already running", "The run lock at \(url.path) is held.")
     }
 
     private static func writeLock(_ url: URL, pid: Int32, token: String) {
-        try? Data("{\"pid\":\(pid),\"token\":\"\(token)\"}".utf8).write(to: url, options: .atomic)
+        VXRunLock.write(url, pid: pid, token: token)
     }
 
     private static func releaseLock(_ plan: Plan) {
-        try? FileManager.default.removeItem(at: plan.lockFile)
+        VXRunLock.release(plan.lockFile)
     }
 
     /// Removes the quit file and the lock only when the lock still names `pid`. An old process's
@@ -1119,14 +1127,7 @@ public enum VXPlay {
     }
 
     private static func lockInfo(_ url: URL) -> (pid: Int32, token: String?)? {
-        guard let data = try? Data(contentsOf: url),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let number = object["pid"] as? NSNumber else { return nil }
-        return (number.int32Value, object["token"] as? String)
-    }
-
-    private static func lockPID(_ url: URL) -> Int32? {
-        lockInfo(url)?.pid
+        VXRunLock.info(url)
     }
 
     private static func isAlive(_ pid: Int32) -> Bool {

@@ -17,6 +17,7 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 #[cfg(any(windows, test))]
 use std::path::Path;
@@ -34,6 +35,43 @@ use clap::{Parser, Subcommand, ValueEnum};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Reads a saved pipeline manifest and maps its keys onto known pipeline numbers. The manifest is
+/// ordered and may contain duplicates, comments or a key from another build; the returned indices
+/// keep first-occurrence order, ignore unknown or malformed keys, and leave the limit to the warm
+/// command after it removes entries already made or known bad. The summary counts non-empty
+/// unique lines before those filters, so a caller can tell how much of its selection this cache
+/// knows.
+#[cfg(any(windows, test))]
+fn selected_indices(keys: &[String], text: &str) -> (Vec<usize>, usize, usize, usize) {
+    let by_key: HashMap<String, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(n, key)| (key.to_ascii_lowercase(), n))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut chosen = Vec::new();
+    let mut requested = 0usize;
+    for line in text.lines() {
+        let raw = line.trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let key = raw.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        requested += 1;
+        if key.len() == 32
+            && key.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Some(&n) = by_key.get(&key)
+        {
+            chosen.push(n);
+        }
+    }
+    let known = chosen.len();
+    (chosen, requested, known, requested - known)
 }
 
 #[derive(Subcommand)]
@@ -164,6 +202,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Only these keys, one per line (a saved manifest), in its order.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["used", "these"])]
+        selection: Option<String>,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -284,7 +325,14 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Replay(options) => replay::run(*options),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            selection,
+            these,
+        } => warm::run(jobs, limit, again, used, selection, these),
         Command::Config => show_config(),
         Command::GpuCheck => gpu_check(),
     }
@@ -398,7 +446,35 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{Cli, check_policy, write_prebuild_keys};
+    use super::{Cli, check_policy, selected_indices, write_prebuild_keys};
+
+    #[test]
+    fn selection_keeps_first_order_and_skips_unknown_or_malformed_keys() {
+        let first = "11".repeat(16);
+        let second = "22".repeat(16);
+        let keys = vec![first.clone(), second.clone()];
+        let text = format!(
+            "# saved by Elvora\n\n{} \n{} \n{} \n{}
+not-a-key\n",
+            first.to_uppercase(),
+            "aa".repeat(16),
+            first,
+            second,
+        );
+        let (chosen, requested, known, skipped) = selected_indices(&keys, &text);
+        assert_eq!(chosen, vec![0, 1]);
+        assert_eq!(requested, 4);
+        assert_eq!(known, 2);
+        assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn an_empty_or_comment_only_selection_is_empty() {
+        let keys = vec!["11".repeat(16)];
+        let (chosen, requested, known, skipped) = selected_indices(&keys, "\n# only a comment\n");
+        assert!(chosen.is_empty());
+        assert_eq!((requested, known, skipped), (0, 0, 0));
+    }
 
     #[test]
     fn pipeline_selection_requires_cache_and_excludes_full_prewarm() {

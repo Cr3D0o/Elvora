@@ -1,0 +1,55 @@
+import Foundation
+
+/// The one policy for turning a clean VX run into a manifest and for attaching a prepared
+/// launch's first frame to the exact warm result. The app and the CLI both call this, so a
+/// ceiling probe or a forced stop cannot be archived as a normal selection in one surface while
+/// the other refuses it.
+public enum VXManifestRecorder {
+    /// A recording run must have the book enabled, an active identity cache, no ceiling probe and
+    /// a clean title exit (the caller passes `clean` from the runtime's own signals).
+    public static func archive(plan: VXPlay.Plan,
+                               titleID: String,
+                               build: String,
+                               runToken: String,
+                               clean: Bool,
+                               store: VXManifestStore = VXManifestStore()) -> VXManifest? {
+        guard clean, plan.recordPipelines, plan.cacheApplied,
+              !plan.performance.ceilingProbe, let cache = plan.cache else { return nil }
+        let early = cache.layout.cacheURL.appendingPathComponent("pipelines/early-pipelines.txt")
+        guard FileManager.default.fileExists(atPath: early.path) else { return nil }
+        return try? store.archive(earlyPipelines: early,
+                                  titleID: titleID,
+                                  build: build,
+                                  identity: cache.identity.digest,
+                                  mode: VXPrepareRunner.mode(plan),
+                                  sourceRunToken: runToken,
+                                  clean: clean)
+    }
+
+    /// Attaches a first-frame measurement only to a clean prepared launch, and only to a warm
+    /// result for the same manifest. A cold run, a ceiling probe or a crashed launch leaves the
+    /// previous result alone.
+    @discardableResult
+    public static func attachStartup(plan: VXPlay.Plan,
+                                     titleID: String,
+                                     log: URL,
+                                     runToken: String,
+                                     clean: Bool,
+                                     manifestStore: VXManifestStore = VXManifestStore(),
+                                     warmStore: VXWarmStore = VXWarmStore()) throws -> VXWarmResult? {
+        guard clean, plan.cacheApplied, !plan.recordPipelines,
+              !plan.performance.ceilingProbe, let cache = plan.cache else { return nil }
+        guard let manifest = try manifestStore.load(titleID: titleID,
+                                                    identity: cache.identity.digest,
+                                                    mode: VXPrepareRunner.mode(plan)) else { return nil }
+        guard var result = warmStore.load().result(for: manifest),
+              result.state(for: manifest).isPrepared else { return nil }
+        guard result.preparedRunToken == nil else { return result }
+        guard let evidence = VXStartupEvidence.read(log: log) else { return result }
+        result.timeToFirstFrameSeconds = evidence.timeToFirstFrameSeconds
+        result.firstFrameTimesMS = evidence.firstFrameTimesMS
+        result.preparedRunToken = runToken
+        try warmStore.record(result)
+        return result
+    }
+}

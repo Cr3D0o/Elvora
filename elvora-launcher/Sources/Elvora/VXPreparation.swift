@@ -1,0 +1,160 @@
+import ElvoraCore
+import Foundation
+
+/// The visible preparation phase for one Xbox title. `warming` is local to the launcher; a
+/// stopped or crashed warm is shown as partial from the persisted result instead.
+struct VXPreparationState: Equatable {
+    enum Phase: String, Equatable {
+        case idle, recording, warming, failed
+    }
+
+    let gameID: String
+    var phase: Phase
+    var message: String?
+    var manifest: VXManifest?
+    var result: VXWarmResult?
+
+    var isBusy: Bool { phase == .warming }
+}
+
+/// A cancellation flag read by the synchronous warm runner. NSLock keeps the main actor's
+/// cancel and the runner's poll on different threads from racing.
+final class VXWarmCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func cancel() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+/// Work done off the main actor for the two preparation phases. Errors cross as words because
+/// `VXPlay.Failure` is not the only error a cache read can throw.
+private enum VXPreparationOutcome: Sendable {
+    case warmed(VXManifest, VXWarmResult)
+    case failed(String)
+}
+
+extension AppModel {
+    /// Starts the one deliberate recording run. The runtime book is only enabled for this plan.
+    func recordVXManifest(_ game: Game) {
+        guard xboxVX?.isLive != true, xboxVXStopTask == nil, xboxVXWarmTask == nil else {
+            show("Finish the current VX run or warm before recording another manifest.",
+                 symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        xboxVXPreparation = VXPreparationState(gameID: game.id, phase: .recording,
+                                               message: "Recording the early pipeline selection; this run is not an A/B measurement.",
+                                               manifest: currentVXManifest(gameID: game.id),
+                                               result: nil)
+        show("Recording VX pipeline selection. A clean title exit is required.", symbol: "record.circle")
+        playViaVX(game, recordPipelines: true)
+    }
+
+    /// Reads the manifest and exact warm result for the title's current cache. This is display
+    /// only; the warm action builds a fresh plan and reloads its own mode.
+    func currentVXManifest(gameID: String) -> VXManifest? {
+        guard let cache = currentVXCache else { return nil }
+        return VXManifestStore().loadLatest(titleID: cache.identity.titleID,
+                                            identity: cache.identity.digest)
+    }
+
+    func currentVXWarmResult(gameID: String) -> VXWarmResult? {
+        guard let manifest = currentVXManifest(gameID: gameID) else { return nil }
+        return VXWarmStore().load().result(for: manifest)
+    }
+
+    /// Warms only the recorded selection, bounded to two workers and 2,000 keys. The plan is
+    /// prepared off the main actor so the cache identity, mode and Windows path are exact.
+    func warmVXSelection(_ game: Game) {
+        guard let image = game.xbox else {
+            show("This title has no Xbox executable to prepare.", symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        guard xboxVX?.isLive != true, xboxVXStopTask == nil else {
+            show("Stop the VX title before warming its pipeline selection.", symbol: "stop.circle")
+            return
+        }
+        guard xboxVXWarmTask == nil else {
+            show("A VX pipeline warm is already running.", symbol: "hourglass")
+            return
+        }
+        let cancellation = VXWarmCancellation()
+        xboxVXWarmCancellation = cancellation
+        xboxVXPreparation = VXPreparationState(gameID: game.id, phase: .warming,
+                                               message: "Warming the recorded selection only; the host pipeline library is not rebuilt.",
+                                               manifest: currentVXManifest(gameID: game.id),
+                                               result: currentVXWarmResult(gameID: game.id))
+        show("Warming VX driver cache from the recorded manifest.", symbol: "flame")
+        let id = game.id
+        xboxVXWarmTask = Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> VXPreparationOutcome in
+                do {
+                    let plan = try VXPlay.preparePlay(executable: image.path,
+                                                      tuning: VXTuningStore().load(),
+                                                      titleID: game.titleID,
+                                                      build: game.version)
+                    guard plan.cacheApplied, let cache = plan.cache else {
+                        return .failed("This identity has no active wide-store lists yet. Run it once, cleanly, so Rank 1 can seed them; then record a manifest.")
+                    }
+                    let store = VXManifestStore()
+                    let mode = VXPrepareRunner.mode(plan)
+                    guard let manifest = try store.load(titleID: cache.identity.titleID,
+                                                        identity: cache.identity.digest,
+                                                        mode: mode) else {
+                        return .failed("No recorded pipeline manifest for this title, cache identity and performance side. Record a clean run first.")
+                    }
+                    try VXWarmPolicy.validate(manifest)
+                    let result = try VXPrepareRunner.run(plan: plan,
+                                                         manifest: manifest,
+                                                         manifestURL: store.textURL(titleID: cache.identity.titleID,
+                                                                                    identity: cache.identity.digest,
+                                                                                    mode: mode),
+                                                         driverCacheURL: cache.layout.driverCacheURL,
+                                                         jobs: VXWarmPolicy.workers(memoryPressure: false),
+                                                         shouldCancel: { cancellation.isCancelled })
+                    try VXWarmStore().record(result)
+                    return .warmed(manifest, result)
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
+            }.value
+            guard let self, self.xboxVXPreparation?.gameID == id else { return }
+            self.xboxVXWarmTask = nil
+            self.xboxVXWarmCancellation = nil
+            switch outcome {
+            case .warmed(let manifest, let result):
+                self.xboxVXPreparation = VXPreparationState(gameID: id,
+                                                            phase: result.succeeded ? .idle : .failed,
+                                                            message: result.failure,
+                                                            manifest: manifest,
+                                                            result: result)
+                if result.succeeded {
+                    let growth = result.driverCacheGrowthBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "unknown"
+                    self.show("VX warmed \(result.made) selected pipeline(s) in \(Int(result.durationSeconds)) s; driver cache grew \(growth).",
+                              symbol: "flame")
+                } else {
+                    self.show("VX warm finished partially: \(result.failure ?? "the runtime did not complete")",
+                              symbol: "exclamationmark.triangle.fill")
+                }
+            case .failed(let message):
+                self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .failed, message: message,
+                                                            manifest: self.currentVXManifest(gameID: id),
+                                                            result: self.currentVXWarmResult(gameID: id))
+                self.show("VX warm did not start: \(message)", symbol: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    func cancelVXWarm() {
+        xboxVXWarmCancellation?.cancel()
+    }
+}

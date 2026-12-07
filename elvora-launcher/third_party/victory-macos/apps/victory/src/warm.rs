@@ -26,7 +26,14 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    selection: Option<String>,
+    these: Option<String>,
+) -> Result<()> {
     crate::far_layers::reject_offline("warm")?;
     let dir = folder()?;
     if let Some(these) = these {
@@ -51,15 +58,33 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
+    let all: Vec<usize> = if let Some(path) = selection {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading pipeline selection {path}"))?;
+        let (mut selected, requested, known, skipped) = crate::selected_indices(&keys, &text);
+        println!("selection {requested} requested, {known} known, {skipped} skipped");
+        // Keep the manifest's order, but never make a pipeline this fingerprint already made
+        // (or one a worker has already failed) unless --again asks for it.
+        selected.retain(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
+            (again || !done.contains(key)) && !bad.contains(key)
+        });
+        selected.truncate(limit.unwrap_or(usize::MAX));
+        selected
+    } else {
+        // Those earlier runs drew with first, the others in no order (by key).
+        let mut all: Vec<usize> = (0..keys.len())
+            .filter(|&n| {
+                let key = keys[n].as_str();
+                (again || !done.contains(key))
+                    && !bad.contains(key)
+                    && (!used || early.contains(key))
+            })
+            .collect();
+        all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+        all.truncate(limit.unwrap_or(usize::MAX));
+        all
+    };
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(

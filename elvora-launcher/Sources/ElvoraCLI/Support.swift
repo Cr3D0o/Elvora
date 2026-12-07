@@ -172,11 +172,11 @@ struct ParsedArguments {
     var timeout: TimeInterval? { double("timeout") }
 
     private func valueFlag(_ name: String) -> Bool {
-        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code", "warmup"].contains(name)
+        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code", "warmup", "seconds", "jobs"].contains(name)
     }
 
     private func boolFlag(_ name: String) -> Bool {
-        ["json", "quiet", "verbose", "no-color", "summary", "detailed", "yes", "dry-run", "follow", "app", "start-app", "background", "installed", "help", "version", "hidden", "allow-all", "run", "download"].contains(name)
+        ["json", "quiet", "verbose", "no-color", "summary", "detailed", "yes", "dry-run", "follow", "app", "start-app", "background", "installed", "help", "version", "hidden", "allow-all", "run", "download", "again"].contains(name)
     }
 }
 
@@ -301,6 +301,26 @@ struct CLICommandSpec: Sendable {
         .init(name: "performance import", summary: "Copy a PerformanceRun JSON file into the local performance store.", usage: "performance import <file> --yes",
               arguments: [.init(name: "file", type: "path", required: true, description: "PerformanceRun JSON document")],
               options: [CLICommandSpec.yesOption], readOnly: false, modifies: true, confirmation: true),
+        .init(name: "performance record", summary: "Run GTA VI once with VX pipeline booking on and archive its early pipeline selection.",
+              usage: "performance record <game-id> [--seconds <n>] --yes",
+              arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title")],
+              options: [.init(name: "seconds", takesValue: true, description: "seconds to keep the title alive after launch (default 35)"),
+                        CLICommandSpec.yesOption],
+              readOnly: false, modifies: true, confirmation: true),
+        .init(name: "performance warm", summary: "Warm only the recorded VX pipeline selection, bounded to 2,000 keys and two workers.",
+              usage: "performance warm <game-id> [--limit <n>] [--jobs <n>] [--again] --yes",
+              arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title with a recorded manifest")],
+              options: [.init(name: "limit", takesValue: true, description: "selected keys to make (maximum 2,000)"),
+                        .init(name: "jobs", takesValue: true, description: "warm workers (maximum 2)"),
+                        .init(name: "again", takesValue: false, description: "remake keys already recorded as done"),
+                        CLICommandSpec.yesOption],
+              readOnly: false, modifies: true, confirmation: true),
+        .init(name: "performance play", summary: "Launch a VX title without recording, then read its first-frame and warm evidence.",
+              usage: "performance play <game-id> [--seconds <n>] --yes",
+              arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title")],
+              options: [.init(name: "seconds", takesValue: true, description: "seconds to keep the title alive (default 30)"),
+                        CLICommandSpec.yesOption],
+              readOnly: false, modifies: true, confirmation: true),
 
         .init(name: "library add-directory", summary: "Add one or more games folders to the shared library settings.", usage: "library add-directory <path> [<path>...] --yes",
               arguments: [.init(name: "path", type: "path", required: true, description: "existing readable folder")],

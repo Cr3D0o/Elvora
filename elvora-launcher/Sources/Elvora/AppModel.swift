@@ -664,13 +664,18 @@ final class AppModel: ObservableObject {
     private var xboxArcaneRun: ArcanePlay.Run?
     /// VX's run of the selected Xbox title.
     @Published var xboxVX: XboxVXState?
+    /// The title's recorded pipeline selection and the bounded warm derived from it. It is a
+    /// separate local phase: it never starts the title and never calls the runtime's host prebuild.
+    @Published var xboxVXPreparation: VXPreparationState?
     /// The runtime prerequisites for that title, read when its panel opens.
     @Published var xboxVXReadiness: VXPlay.Readiness?
     var xboxVXReadinessGameID: String?
     private var xboxVXSession: VXPlay.Session?
     private var xboxVXTask: Task<Void, Never>?
     private var xboxVXStatusTask: Task<Void, Never>?
-    private var xboxVXStopTask: Task<Void, Never>?
+    var xboxVXStopTask: Task<Void, Never>?
+    var xboxVXWarmTask: Task<Void, Never>?
+    var xboxVXWarmCancellation: VXWarmCancellation?
     /// Reads only what the runtime appended since the last poll, so a long run does not make the
     /// launcher re-read a growing log every two seconds.
     private var vxTail: VXLogTail?
@@ -4112,7 +4117,7 @@ final class AppModel: ObservableObject {
     /// Starts an Xbox title on VX: the user's separate VIctory
     /// checkout under Wine, with Metal doing the GPU work. It stages only a flat symlink view when
     /// the dump is nested, keeps one run at a time, and reads the runtime's own log.
-    func playViaVX(_ game: Game) {
+    func playViaVX(_ game: Game, recordPipelines: Bool = false) {
         guard let image = game.xbox else {
             xboxPlayFailure = T.text(.xboxVXNoExecutable)
             xboxPlayFailureGameID = game.id
@@ -4156,7 +4161,8 @@ final class AppModel: ObservableObject {
                     let plan = try VXPlay.preparePlay(executable: executable,
                                                      tuning: VXTuningStore().load(),
                                                      titleID: game.titleID,
-                                                     build: game.version)
+                                                     build: game.version,
+                                                     recordPipelines: recordPipelines)
                     return .started(try VXPlay.start(plan))
                 } catch {
                     return .failed((error as? VXPlay.Failure)?.message ?? error.localizedDescription)
@@ -4206,6 +4212,10 @@ final class AppModel: ObservableObject {
                 self.recordVXFailure(message, game: game)
                 self.xboxVX = XboxVXState(gameID: id, phase: .failed, status: message,
                                                     output: nil, performance: nil, log: nil)
+                if self.xboxVXPreparation?.gameID == id {
+                    self.xboxVXPreparation?.phase = .failed
+                    self.xboxVXPreparation?.message = message
+                }
                 self.show(T.text(.xboxPlayFailed), symbol: "exclamationmark.triangle.fill")
                 self.openXboxReport(game)
             }
@@ -4281,6 +4291,8 @@ final class AppModel: ObservableObject {
         let plannedBudget = session.plan.performance.gpuBudgetMB
         let created = (try? log.resourceValues(forKeys: [.creationDateKey]))?.creationDate
         let duration = max(0, Date().timeIntervalSince(created ?? Date()))
+        let plan = session.plan
+        let recording = plan.recordPipelines
         Task.detached(priority: .utility) { [weak self] in
             let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
             // One parse of the runtime's frame report, reused by the summary and the governor.
@@ -4290,14 +4302,35 @@ final class AppModel: ObservableObject {
                 VXABRun(mode: mode, profile: profile, build: build, titleID: id,
                         durationSeconds: duration, summary: $0)
             }
+            let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
+            // The recording run is the only run allowed to archive a manifest. A forced stop,
+            // OOM or crash leaves the old manifest in place and reports why nothing changed.
+            let archived: VXManifest?
+            var recordingMessage: String?
+            if recording {
+                let clean = signals.isClean && status.titleExit == "0"
+                archived = VXManifestRecorder.archive(plan: plan, titleID: id, build: build,
+                                                      runToken: token, clean: clean)
+                if let archived {
+                    recordingMessage = "Recorded \(archived.keys.count) pipeline key(s) from a clean run (\(archived.shortFingerprint))\(archived.truncated ? "; first-pass cap reached" : "")."
+                } else if clean {
+                    recordingMessage = "The recording run was clean but produced no early-pipeline list; the previous manifest was kept."
+                } else {
+                    recordingMessage = "The recording run was not clean (exit must be 0), so no manifest was archived; the previous manifest was kept."
+                }
+            } else {
+                archived = nil
+            }
+            // A prepared launch gets its first frame attached to the exact warmed manifest. A
+            // cold run or a mismatched identity attaches nothing and leaves the result alone.
+            let prepared = try? VXManifestRecorder.attachStartup(plan: plan, titleID: id, log: log,
+                                                                 runToken: token, clean: signals.isClean && status.titleExit == "0")
             let store = VXTuningStore()
             // One serialized read-modify-write: a pressure notice or a panel toggle made while
             // this run was settling is not overwritten.
             let updated = try? store.update { state in
-                state.recordReport(run, samples: samples,
-                                   signals: VXRunSignals(logText: text, titleExit: status.titleExit),
-                                   optimised: optimised,
-                                   ceilingProbe: session.plan.performance.ceilingProbe,
+                state.recordReport(run, samples: samples, signals: signals, optimised: optimised,
+                                   ceilingProbe: plan.performance.ceilingProbe,
                                    plannedBudget: plannedBudget,
                                    ladderRequested: ladderRequested)
             }
@@ -4306,6 +4339,18 @@ final class AppModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, self.xboxVX?.gameID == id else { return }
                 self.xboxVX?.tuning = note
+                if recording {
+                    self.xboxVXPreparation = VXPreparationState(gameID: id, phase: archived == nil ? .failed : .idle,
+                                                                message: recordingMessage,
+                                                                manifest: archived ?? self.currentVXManifest(gameID: id),
+                                                                result: archived == nil ? nil : self.currentVXWarmResult(gameID: id))
+                } else if let prepared {
+                    let ttff = prepared.timeToFirstFrameSeconds.map { String(format: "%.2f s after start", $0) } ?? "not timestamped in this log"
+                    self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .idle,
+                                                                message: "Prepared launch: first frame \(ttff).",
+                                                                manifest: self.currentVXManifest(gameID: id),
+                                                                result: prepared)
+                }
             }
         }
     }
@@ -4465,6 +4510,10 @@ final class AppModel: ObservableObject {
         vxTail = nil
         xboxVXStatusTask?.cancel()
         xboxVXStatusTask = nil
+        if let warm = xboxVXWarmTask {
+            xboxVXWarmCancellation?.cancel()
+            return Task { @MainActor in _ = await warm.value }
+        }
         if let stopping = xboxVXStopTask {
             return Task { @MainActor in _ = await stopping.value }
         }

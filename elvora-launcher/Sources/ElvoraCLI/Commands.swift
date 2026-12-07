@@ -40,6 +40,12 @@ func dispatch(context: inout Context) throws -> CLIOutcome {
         return try performanceImport(context: context)
     case "performance frames":
         return try performanceFrames(context: context)
+    case "performance record":
+        return try performanceRecord(context: context)
+    case "performance warm":
+        return try performanceWarm(context: context)
+    case "performance play":
+        return try performancePlay(context: context)
     case "game test-runtime":
         throw CLIError.unsupported("Runtime verification is not available: ARCANE does not expose a reliable game-start milestone for this build. Use `game test`, then `game launch` and observe `game status`.")
     case "library add-directory":
@@ -177,6 +183,9 @@ func commandOutputSchema(_ name: String) -> [String: Any] {
     case "performance list": keys = ["runs", "count", "detailed"]
     case "performance compare": keys = ["before_profile", "after_profile", "before_runs", "after_runs", "verdict", "claimable", "reasons", "frame_time_delta_percent", "fps_delta_percent"]
     case "performance import": keys = ["run_id", "profile", "source", "samples", "schema_version"]
+    case "performance record": keys = ["game_id", "title_id", "clean", "manifest_path", "fingerprint", "keys", "truncated", "log", "cache", "seconds"]
+    case "performance warm": keys = ["game_id", "title_id", "manifest_fingerprint", "runtime_fingerprint", "requested", "known", "skipped", "made", "bad", "refused", "crashed", "succeeded", "completed", "duration_seconds", "driver_cache_before", "driver_cache_after", "driver_cache_growth", "host_library_before", "host_library_after", "host_pipeline_built", "log"]
+    case "performance play": keys = ["game_id", "title_id", "log", "clean", "title_exit", "forced_stop", "time_to_first_frame_seconds", "first_frame_times_ms", "manifest_fingerprint", "warm_ready", "driver_cache_bytes", "cache"]
     case "library add-directory": keys = ["added", "folders"]
     case "library remove-directory": keys = ["removed", "folders", "files_deleted", "would_remove"]
     case "library scan", "library refresh": keys = ["games", "discovered", "installed", "duplicates", "incomplete", "folders", "duration_ms", "games_detail"]

@@ -68,6 +68,184 @@ func performanceImport(context: Context) throws -> CLIOutcome {
     return CLIOutcome(data: data, human: "Imported \(run.id.uuidString) · \(run.profile) · \(run.effectiveSamples.count) samples")
 }
 
+/// Runs the one deliberate recording launch. The runtime book is enabled only here, and the
+/// manifest is archived only when the title exited 0 without an OOM, stopped queue or crash.
+func performanceRecord(context: Context) throws -> CLIOutcome {
+    try requireArguments(context, 1, "performance record needs an Xbox game ID or title ID")
+    let resolved = try resolveGame(context.arguments[0])
+    guard let image = resolved.game.xbox else {
+        throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to record.")
+    }
+    try requireConfirmation(context, "Record VX pipeline selection for \(resolved.game.name)")
+    let seconds = min(max(context.options.int("seconds") ?? 35, 5), 300)
+    let plan = try VXPlay.preparePlay(executable: image.path,
+                                      tuning: VXTuningStore().load(),
+                                      titleID: resolved.game.titleID,
+                                      build: resolved.game.version,
+                                      recordPipelines: true)
+    guard !plan.performance.ceilingProbe else {
+        throw CLIError.compatibility("The persisted CPU ceiling probe is armed; turn it off before recording a pipeline manifest.")
+    }
+    let session = try VXPlay.start(plan)
+    let deadline = Date().addingTimeInterval(Double(seconds))
+    while Date() < deadline, session.process.isRunning {
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+    let stop = VXPlay.stop(session, timeout: 20)
+    let status = VXPlay.status(for: session)
+    let log = session.plan.log
+    let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+    let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
+    let clean = signals.isClean && !stop.forced && status.titleExit == "0"
+    guard clean, plan.cacheApplied, let cache = plan.cache else {
+        throw CLIError.compatibility("The recording run was not clean, so no manifest was archived. Verify the title exited 0; the log is \(log.path).")
+    }
+    let manifest = VXManifestRecorder.archive(plan: plan,
+                                              titleID: cache.identity.titleID,
+                                              build: resolved.game.version,
+                                              runToken: plan.runToken,
+                                              clean: true)
+    guard let manifest else {
+        throw CLIError.compatibility("The clean run produced no early-pipeline list; no manifest was archived.")
+    }
+    let json = manifestJSON(manifest, path: VXManifestStore().jsonURL(titleID: cache.identity.titleID,
+                                                                       identity: cache.identity.digest,
+                                                                       mode: manifest.mode).path)
+        .merging(["game_id": resolved.game.id, "title_id": resolved.game.titleID,
+                  "clean": clean, "log": log.path, "cache": cache.layout.cacheURL.path,
+                  "seconds": seconds, "forced_stop": stop.forced]) { _, new in new }
+    return CLIOutcome(data: json,
+                      human: "Recorded \(manifest.keys.count) VX pipeline key(s) from a clean run · \(manifest.shortFingerprint)")
+}
+
+/// Warms only the recorded selection. It never calls the host prebuild or `translate`, and its
+/// result is persisted under the exact manifest fingerprint the runtime printed.
+func performanceWarm(context: Context) throws -> CLIOutcome {
+    try requireArguments(context, 1, "performance warm needs an Xbox game ID or title ID")
+    let resolved = try resolveGame(context.arguments[0])
+    guard let image = resolved.game.xbox else {
+        throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to warm.")
+    }
+    try requireConfirmation(context, "Warm the recorded VX selection for \(resolved.game.name)")
+    let plan = try VXPlay.preparePlay(executable: image.path,
+                                      tuning: VXTuningStore().load(),
+                                      titleID: resolved.game.titleID,
+                                      build: resolved.game.version)
+    guard plan.cacheApplied, let cache = plan.cache else {
+        throw CLIError.compatibility("This identity has no active wide-store lists yet; run it once cleanly before warming.")
+    }
+    let store = VXManifestStore()
+    let mode = VXPrepareRunner.mode(plan)
+    guard let manifest = try store.load(titleID: cache.identity.titleID,
+                                        identity: cache.identity.digest,
+                                        mode: mode) else {
+        throw CLIError.compatibility("No recorded pipeline manifest exists for this exact cache identity and performance side.")
+    }
+    try VXWarmPolicy.validate(manifest)
+    let limit = context.options.int("limit")
+    let jobs = context.options.int("jobs") ?? VXWarmPolicy.workers(memoryPressure: false)
+    let result = try VXPrepareRunner.run(plan: plan,
+                                         manifest: manifest,
+                                         manifestURL: store.textURL(titleID: cache.identity.titleID,
+                                                                    identity: cache.identity.digest,
+                                                                    mode: mode),
+                                         driverCacheURL: cache.layout.driverCacheURL,
+                                         jobs: jobs,
+                                         limit: limit,
+                                         again: context.options.has("again"))
+    try VXWarmStore().record(result)
+    var json = manifestJSON(manifest, path: store.jsonURL(titleID: cache.identity.titleID,
+                                                           identity: cache.identity.digest,
+                                                           mode: mode).path)
+    json.merge(["game_id": resolved.game.id, "title_id": resolved.game.titleID,
+                "runtime_fingerprint": result.runtimeFingerprint ?? NSNull(),
+                "requested": result.requestedKeys, "known": result.selectedKnownKeys,
+                "skipped": result.skippedKeys, "made": result.made, "bad": result.bad,
+                "refused": result.refused, "crashed": result.crashed,
+                "succeeded": result.succeeded, "completed": result.completed,
+                "duration_seconds": result.durationSeconds,
+                "driver_cache_before": result.driverCacheBytesBefore ?? NSNull(),
+                "driver_cache_after": result.driverCacheBytesAfter ?? NSNull(),
+                "driver_cache_growth": result.driverCacheGrowthBytes ?? NSNull(),
+                "host_library_before": result.hostLibraryBytesBefore ?? NSNull(),
+                "host_library_after": result.hostLibraryBytesAfter ?? NSNull(),
+                "host_pipeline_built": result.hostPipelineBuilt,
+                "log": result.logPath ?? NSNull()]) { _, new in new }
+    let human = "VX selection warm: \(result.made) made, \(result.bad) bad in \(String(format: "%.1f", result.durationSeconds)) s"
+        + (result.driverCacheGrowthBytes.map { "; driver cache \(byteText($0))" } ?? "")
+        + (result.hostPipelineBuilt ? "; HOST LIBRARY CHANGED" : "; host library unchanged")
+    return CLIOutcome(data: json, human: human, exit: result.succeeded ? 0 : 1)
+}
+
+/// A prepared launch: no pipeline booking, the same identity cache, and the runtime's own first
+/// frame attached to the exact manifest's warm result.
+func performancePlay(context: Context) throws -> CLIOutcome {
+    try requireArguments(context, 1, "performance play needs an Xbox game ID or title ID")
+    let resolved = try resolveGame(context.arguments[0])
+    guard let image = resolved.game.xbox else {
+        throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to play.")
+    }
+    try requireConfirmation(context, "Launch the prepared VX run for \(resolved.game.name)")
+    let seconds = min(max(context.options.int("seconds") ?? 30, 5), 300)
+    let plan = try VXPlay.preparePlay(executable: image.path,
+                                      tuning: VXTuningStore().load(),
+                                      titleID: resolved.game.titleID,
+                                      build: resolved.game.version)
+    guard !plan.performance.ceilingProbe else {
+        throw CLIError.compatibility("The persisted CPU ceiling probe is armed; a ceiling launch has no representative first frame.")
+    }
+    guard plan.cacheApplied, let cache = plan.cache else {
+        throw CLIError.compatibility("This identity has no active cache; the prepared launch was not started.")
+    }
+    let manifestStore = VXManifestStore()
+    let mode = VXPrepareRunner.mode(plan)
+    let manifest = try manifestStore.load(titleID: cache.identity.titleID,
+                                          identity: cache.identity.digest,
+                                          mode: mode)
+    let warmStore = VXWarmStore()
+    let warm = manifest.flatMap { warmStore.load().result(for: $0) }
+    let session = try VXPlay.start(plan)
+    let deadline = Date().addingTimeInterval(Double(seconds))
+    while Date() < deadline, session.process.isRunning {
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+    let stop = VXPlay.stop(session, timeout: 20)
+    let status = VXPlay.status(for: session)
+    let log = session.plan.log
+    let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+    let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
+    let clean = signals.isClean && !stop.forced && status.titleExit == "0"
+    let evidence = VXStartupEvidence.read(log: log)
+    _ = try VXManifestRecorder.attachStartup(plan: plan, titleID: cache.identity.titleID,
+                                             log: log, runToken: plan.runToken, clean: clean)
+    let report = VXCache.report(cache: cache.layout.cacheURL, driver: cache.layout.driverCacheURL)
+    var data: [String: Any] = ["game_id": resolved.game.id, "title_id": resolved.game.titleID,
+                               "log": log.path, "clean": clean,
+                               "title_exit": status.titleExit ?? NSNull(),
+                               "forced_stop": stop.forced,
+                               "manifest_fingerprint": manifest?.fingerprint ?? NSNull(),
+                               "warm_ready": manifest.map { warmStore.load().result(for: $0)?.state(for: $0) == .warm } ?? false,
+                               "driver_cache_bytes": report.driverBytes ?? NSNull(),
+                               "cache": report.detail]
+    if let evidence {
+        data["time_to_first_frame_seconds"] = evidence.timeToFirstFrameSeconds
+        data["first_frame_times_ms"] = evidence.firstFrameTimesMS
+    } else {
+        data["time_to_first_frame_seconds"] = NSNull()
+        data["first_frame_times_ms"] = []
+    }
+    let ttff = evidence.map { String(format: "%.2f", $0.timeToFirstFrameSeconds) } ?? "unavailable"
+    let human = "Prepared VX run: \(ttff) s to first frame; clean \(clean ? "yes" : "no"); driver cache \(byteText(report.driverBytes ?? 0))."
+    return CLIOutcome(data: data, human: human, exit: clean ? 0 : 1)
+}
+
+private func manifestJSON(_ manifest: VXManifest, path: String) -> [String: Any] {
+    ["manifest_path": path, "fingerprint": manifest.fingerprint,
+     "keys": manifest.keys.count, "truncated": manifest.truncated,
+     "mode": manifest.mode, "recorded_at": ISO8601DateFormatter().string(from: manifest.recordedAt),
+     "source_run_token": manifest.sourceRunToken]
+}
+
 /// Reads the frame lines a finished VX log carries. It records nothing and refuses a log without
 /// the runtime's own frame report instead of summarising frames that were never measured.
 func performanceFrames(context: Context) throws -> CLIOutcome {

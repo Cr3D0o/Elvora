@@ -30,13 +30,16 @@ extension AppModel {
                      detail: "VX drives the separate GPL VIctory process. It starts on the untouched checkout by default; VX_PERFORMANCE_MODE=optimised opts into the candidate profile, which on an 8 GB Mac adds 16 MB texture heaps, no empty heap spare, a 30 s idle release and the 420 MiB shader arena. Its effect is unmeasured until a real A/B run is compared.",
                      symbol: "xbox.logo", kind: .info("external runtime"), wraps: true),
             cacheRow(),
+        ]
+        rows.append(contentsOf: preparationRows())
+        rows.append(contentsOf: [
             PanelRow(id: "performance-models", title: "Mathematical models",
                      detail: "Amdahl, cost/break-even, complexity, workload, dependency graph, frame pacing, memory budget, cache and visibility models are in place.",
                      symbol: "function", kind: .info("\(PerformanceLab.techniques.count) techniques")),
             PanelRow(id: "performance-gates", title: "Evidence gates",
                      detail: "\(PerformanceLab.techniques.count) techniques are catalogued and gated. Models are modelled; engine changes are blocked until real frame data exists; comparisons reject synthetic, mismatched, unproven or under-sampled runs.",
                      symbol: "checkmark.shield", kind: .info("\(real.count) claimable sources"), wraps: true),
-        ]
+        ])
         let tuning = VXTuningStore().load()
         // Scope the tuning row to the title the panel is showing. A stopped run of another title
         // must not lend it its evidence.
@@ -121,6 +124,66 @@ extension AppModel {
                         symbol: "externaldrive",
                         kind: .action(destructive: false) { [weak self] in self?.quarantineVXCache() },
                         wraps: true)
+    }
+
+    /// The Rank 2 recording and bounded warm rows. The manifest is a selection, not a host PSO
+    /// library: the row says so, and the host-library byte count is shown unchanged or flagged.
+    private func preparationRows() -> [PanelRow] {
+        guard let game = selectedGame, game.xbox != nil else { return [] }
+        let preparation = xboxVXPreparation?.gameID == game.id ? xboxVXPreparation : nil
+        let manifest = preparation?.manifest ?? currentVXManifest(gameID: game.id)
+        let result = preparation?.result ?? currentVXWarmResult(gameID: game.id)
+        let state = result?.state(for: manifest) ?? (manifest == nil ? .cold : .recorded)
+        let recording = preparation?.phase == .recording
+        let warming = preparation?.phase == .warming
+        let manifestDetail: String
+        if let manifest {
+            let truncated = manifest.truncated ? " · first-pass cap reached, tail omitted" : ""
+            manifestDetail = "\(manifest.keys.count) key(s) · mode \(manifest.mode) · fingerprint \(manifest.shortFingerprint)\(truncated). The selection is archived only after a clean exit."
+        } else {
+            manifestDetail = "No recorded selection yet. Record one clean VX run; the launcher keeps the runtime's early-pipeline order and never warms the full catalogue."
+        }
+        var rows = [PanelRow(id: "performance-vx-manifest",
+                             title: recording ? "Recording VX pipeline manifest" : "VX pipeline manifest",
+                             detail: manifestDetail + (recording ? " Recording is running now." : ""),
+                             symbol: "list.bullet.rectangle",
+                             kind: .action(destructive: false) { [weak self] in
+                                 guard let self, !warming else { return }
+                                 self.recordVXManifest(game)
+                             }, wraps: true)]
+        var warmDetail: String
+        switch state {
+        case .cold:
+            warmDetail = "No cache identity or manifest is available. Record a clean run first."
+        case .recorded:
+            warmDetail = "Manifest recorded; no completed warm is associated with this exact fingerprint."
+        case .warming:
+            warmDetail = "Warming now: only the selected keys, at most 2,000, with two workers (one after memory pressure)."
+        case .partial:
+            warmDetail = "The last warm for this fingerprint was partial. Bad or crashed pipelines are never reported as warmed; a refused pipeline has no host pipeline to make."
+        case .warm:
+            warmDetail = "Warm for this exact fingerprint."
+        case .stale:
+            warmDetail = "A warm exists for a different manifest fingerprint. It is not reused for this selection."
+        }
+        if let result {
+            let growth = result.driverCacheGrowthBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "unavailable"
+            let host = result.hostLibraryChanged
+                ? "HOST LIBRARY CHANGED by \(result.hostLibraryBytesAfter ?? 0) bytes"
+                : "host pipeline library unchanged"
+            let ttff = result.timeToFirstFrameSeconds.map { String(format: "%.2f s to first frame", $0) } ?? "no prepared-launch first frame attached"
+            let refused = result.refused > 0 ? ", \(result.refused) refused (no host pipeline)" : ""
+            warmDetail = "\(warmDetail) \(result.made) made, \(result.selectedKnownKeys) selected known, \(result.bad) bad\(refused) in \(String(format: "%.1f", result.durationSeconds)) s; driver cache \(growth); \(host); \(ttff)."
+        }
+        rows.append(PanelRow(id: "performance-vx-warm",
+                             title: warming ? "VX driver-cache warm running" : "Warm VX pipeline selection",
+                             detail: warmDetail,
+                             symbol: "flame",
+                             kind: .action(destructive: false) { [weak self] in
+                                 guard let self else { return }
+                                 if warming { self.cancelVXWarm() } else { self.warmVXSelection(game) }
+                             }, wraps: true))
+        return rows
     }
 
     /// The A/B side is a persisted choice, read at the next launch; a live title is untouched.

@@ -65,7 +65,8 @@ final class VXPlayTests: XCTestCase {
                       console: String? = nil,
                       tuning: VXTuningState = .none,
                       titleID: String? = nil,
-                      build: String? = nil) throws -> VXPlay.Plan {
+                      build: String? = nil,
+                      recordPipelines: Bool = false) throws -> VXPlay.Plan {
         try VXPlay.plan(executable: executable ?? game,
                              environment: environment,
                              script: script,
@@ -79,7 +80,39 @@ final class VXPlayTests: XCTestCase {
                              fileManager: manager,
                              tuning: tuning,
                              titleID: titleID,
-                             build: build)
+                             build: build,
+                             recordPipelines: recordPipelines)
+    }
+
+    func testPipelineHistoryIsMergedFromThePrefixWithoutChangingThePrefix() throws {
+        let prefix = root.appendingPathComponent("prefix", isDirectory: true)
+        let source = prefix.appendingPathComponent("drive_c/users/crossover/AppData/Local/victory/cache/pipelines/early-pipelines.txt")
+        let cache = root.appendingPathComponent("identity/cache", isDirectory: true)
+        let destination = cache.appendingPathComponent("pipelines/early-pipelines.txt")
+        try manager.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let first = String(repeating: "a", count: 32)
+        let second = String(repeating: "b", count: 32)
+        let third = String(repeating: "c", count: 32)
+        try "\(first)\n".write(to: destination, atomically: true, encoding: .utf8)
+        try "\(second)\n\(first)\n\(third)\n".write(to: source, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(VXLaunchEnvironment.migratePipelineHistory(prefix: prefix, to: cache), 2)
+        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8),
+                       "\(first)\n\(second)\n\(third)\n")
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8),
+                       "\(second)\n\(first)\n\(third)\n")
+        XCTAssertEqual(VXLaunchEnvironment.migratePipelineHistory(prefix: prefix, to: cache), 0)
+    }
+
+    func testThePipelineBookIsEnabledOnlyForADeliberateRecordingRun() throws {
+        let ordinary = try plan(environment: ["VICTORY_PIPELINE_BOOK": "1"])
+        XCTAssertFalse(ordinary.recordPipelines)
+        XCTAssertNil(ordinary.environment["VICTORY_PIPELINE_BOOK"])
+
+        let recording = try plan(recordPipelines: true)
+        XCTAssertTrue(recording.recordPipelines)
+        XCTAssertEqual(recording.environment["VICTORY_PIPELINE_BOOK"], "1")
     }
 
     func testTheCeilingProbeIsAPlanSwitchOnlyOnTheOptimisedSide() throws {

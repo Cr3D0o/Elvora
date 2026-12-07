@@ -68,6 +68,53 @@ public enum VXLaunchEnvironment {
         return copied
     }
 
+    /// The Wine prefix also holds the runtime's early-pipeline history from runs made before the
+    /// identity cache existed. It is the title's actual selection, not an arbitrary key set: copy
+    /// it into the identity cache without removing or changing the prefix. Keys already in the
+    /// destination stay first; the prefix's older keys are appended and duplicates removed.
+    /// Returns the number of keys added.
+    @discardableResult
+    public static func migratePipelineHistory(prefix: URL,
+                                              to cache: URL,
+                                              fileManager: FileManager = .default) -> Int {
+        let users = prefix.appendingPathComponent("drive_c/users", isDirectory: true)
+        guard let accounts = try? fileManager.contentsOfDirectory(at: users,
+                                                                  includingPropertiesForKeys: nil,
+                                                                  options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        let sources = accounts.map {
+            $0.appendingPathComponent("AppData/Local/victory/cache/pipelines/early-pipelines.txt")
+        }.filter { fileManager.fileExists(atPath: $0.path) }
+        guard let source = sources.max(by: {
+            let left = (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let right = (try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return left < right
+        }), let sourceText = try? String(contentsOf: source, encoding: .utf8) else { return 0 }
+        let destination = cache.appendingPathComponent("pipelines/early-pipelines.txt")
+        let existing = (try? String(contentsOf: destination, encoding: .utf8)) ?? ""
+        var seen = Set<String>()
+        var merged: [String] = []
+        for line in (existing + "\n" + sourceText).split(whereSeparator: \.isNewline) {
+            let key = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard key.count == 32, key.allSatisfy({ $0.isHexDigit }) else { continue }
+            if seen.insert(key).inserted { merged.append(key) }
+        }
+        let current = existing.split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }.filter { !$0.isEmpty }
+        guard merged.count > current.count, !merged.isEmpty else { return 0 }
+        do {
+            try fileManager.createDirectory(at: destination.deletingLastPathComponent(),
+                                            withIntermediateDirectories: true)
+            try Data((merged.joined(separator: "\n") + "\n").utf8)
+                .write(to: destination, options: .atomic)
+            return merged.count - current.count
+        } catch {
+            return 0
+        }
+    }
+
     /// Number of wide-store list files in the identity cache, used as the launch gate. An empty
     /// file is still a valid list: the runtime's own generator writes one for an image with no
     /// 256-bit stores.
