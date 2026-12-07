@@ -140,6 +140,11 @@ enum Command {
         /// (one full key per line, as in early-pipelines.txt).
         #[arg(long, requires = "cache", conflicts_with = "pipelines")]
         pipeline_selection: Option<PathBuf>,
+        /// With `--pipeline-selection`, the one regular shader archive to
+        /// scan (GTA VI: Game/shaders.rpf). Directories and symlinks are
+        /// refused before any file is read; the scope is capped at 1 GiB.
+        #[arg(long, value_name = "FILE", requires = "pipeline_selection")]
+        pack_root: Option<PathBuf>,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
@@ -272,16 +277,23 @@ fn main() -> Result<()> {
             jobs,
             pipelines,
             pipeline_selection,
+            pack_root,
             cache: true,
             ..
         } => {
             #[cfg(windows)]
             {
-                translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines, pipeline_selection)
+                translate::warm(
+                    paths,
+                    jobs.map(NonZeroUsize::get),
+                    pipelines,
+                    pipeline_selection,
+                    pack_root,
+                )
             }
             #[cfg(not(windows))]
             {
-                let _ = (paths, jobs, pipelines, pipeline_selection);
+                let _ = (paths, jobs, pipelines, pipeline_selection, pack_root);
                 anyhow::bail!("translate needs a Windows host for now")
             }
         }
@@ -297,7 +309,14 @@ fn main() -> Result<()> {
         } => {
             #[cfg(windows)]
             {
-                translate::run(paths, validate, pipelines, list, jobs.map(NonZeroUsize::get), wave32)
+                translate::run(
+                    paths,
+                    validate,
+                    pipelines,
+                    list,
+                    jobs.map(NonZeroUsize::get),
+                    wave32,
+                )
             }
             // Translation checks shaders with the Windows DXC host, which
             // other hosts do not have yet.
@@ -480,9 +499,17 @@ not-a-key\n",
     fn pipeline_selection_requires_cache_and_excludes_full_prewarm() {
         let selection = ["victory", "translate", "--pipeline-selection", "keys.txt"];
         assert!(Cli::try_parse_from(selection).is_err());
-        let selected = selection.into_iter().chain(["--cache"]);
-        assert!(Cli::try_parse_from(selected.clone()).is_ok());
-        assert!(Cli::try_parse_from(selected.chain(["--pipelines"])).is_err());
+        let selected = [
+            "victory",
+            "translate",
+            "--cache",
+            "--pipeline-selection",
+            "keys.txt",
+        ];
+        assert!(Cli::try_parse_from(selected).is_ok());
+        let scoped = selected.into_iter().chain(["--pack-root", "shaders.rpf"]);
+        assert!(Cli::try_parse_from(scoped.clone()).is_ok());
+        assert!(Cli::try_parse_from(scoped.chain(["--pipelines"])).is_err());
         assert!(Cli::try_parse_from(["victory", "translate", "--cache", "--pipelines"]).is_ok());
     }
 

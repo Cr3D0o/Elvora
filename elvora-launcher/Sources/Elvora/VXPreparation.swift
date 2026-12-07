@@ -5,7 +5,7 @@ import Foundation
 /// stopped or crashed warm is shown as partial from the persisted result instead.
 struct VXPreparationState: Equatable {
     enum Phase: String, Equatable {
-        case idle, recording, warming, failed
+        case idle, recording, warming, prebuilding, failed
     }
 
     let gameID: String
@@ -13,8 +13,9 @@ struct VXPreparationState: Equatable {
     var message: String?
     var manifest: VXManifest?
     var result: VXWarmResult?
+    var prebuild: VXPrebuildResult? = nil
 
-    var isBusy: Bool { phase == .warming }
+    var isBusy: Bool { phase == .warming || phase == .prebuilding }
 }
 
 /// A cancellation flag read by the synchronous warm runner. NSLock keeps the main actor's
@@ -40,6 +41,7 @@ final class VXWarmCancellation: @unchecked Sendable {
 /// `VXPlay.Failure` is not the only error a cache read can throw.
 private enum VXPreparationOutcome: Sendable {
     case warmed(VXManifest, VXWarmResult)
+    case prebuilt(VXManifest, VXPrebuildResult)
     case failed(String)
 }
 
@@ -70,6 +72,11 @@ extension AppModel {
     func currentVXWarmResult(gameID: String) -> VXWarmResult? {
         guard let manifest = currentVXManifest(gameID: gameID) else { return nil }
         return VXWarmStore().load().result(for: manifest)
+    }
+
+    func currentVXPrebuildResult(gameID: String) -> VXPrebuildResult? {
+        guard let manifest = currentVXManifest(gameID: gameID) else { return nil }
+        return VXPrebuildStore().result(for: manifest)
     }
 
     /// Warms only the recorded selection, bounded to two workers and 2,000 keys. The plan is
@@ -152,11 +159,107 @@ extension AppModel {
                                                             manifest: self.currentVXManifest(gameID: id),
                                                             result: self.currentVXWarmResult(gameID: id))
                 self.show("VX warm did not start: \(message)", symbol: "exclamationmark.triangle.fill")
+            case .prebuilt:
+                break
             }
         }
     }
 
     func cancelVXWarm() {
         xboxVXWarmCancellation?.cancel()
+    }
+
+    /// Builds only the selected host pipeline library from the original dump's shader archive.
+    /// It is deliberately separate from the driver-cache warm and never runs on Play.
+    func prebuildVXSelection(_ game: Game) {
+        guard let image = game.xbox else {
+            show("This title has no Xbox executable to prebuild.", symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        guard xboxVX?.isLive != true, xboxVXStopTask == nil, xboxVXWarmTask == nil else {
+            show("Stop the VX title or warm before prebuilding the host library.", symbol: "stop.circle")
+            return
+        }
+        guard xboxVXPrebuildTask == nil else {
+            show("A VX host prebuild is already running.", symbol: "hourglass")
+            return
+        }
+        let cancellation = VXWarmCancellation()
+        xboxVXPrebuildCancellation = cancellation
+        xboxVXPreparation = VXPreparationState(gameID: game.id, phase: .prebuilding,
+                                               message: "Prebuilding only the recorded selection from the verified shader archive.",
+                                               manifest: currentVXManifest(gameID: game.id),
+                                               result: currentVXWarmResult(gameID: game.id),
+                                               prebuild: currentVXPrebuildResult(gameID: game.id))
+        show("Prebuilding VX host pipelines from the recorded selection.", symbol: "shippingbox")
+        let id = game.id
+        xboxVXPrebuildTask = Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> VXPreparationOutcome in
+                do {
+                    let plan = try VXPlay.preparePlay(executable: image.path,
+                                                      tuning: VXTuningStore().load(),
+                                                      titleID: game.titleID,
+                                                      build: game.version)
+                    guard plan.cacheApplied, let cache = plan.cache else {
+                        return .failed("This identity has no active cache; host prebuild was not started.")
+                    }
+                    let store = VXManifestStore()
+                    let mode = VXPrepareRunner.mode(plan)
+                    guard let manifest = try store.load(titleID: cache.identity.titleID,
+                                                        identity: cache.identity.digest,
+                                                        mode: mode) else {
+                        return .failed("No recorded pipeline manifest for this title, cache identity and performance side. Record a clean run first.")
+                    }
+                    guard let packRoot = VXPrebuildPolicy.packRoot(for: plan) else {
+                        return .failed("No regular Game/shaders.rpf exists beside the original title executable; host prebuild was not started.")
+                    }
+                    let pressure = VXMemoryTelemetry.pressureLevel()
+                    let result = try VXPrebuildRunner.run(plan: plan,
+                                                          manifest: manifest,
+                                                          manifestURL: store.textURL(titleID: cache.identity.titleID,
+                                                                                     identity: cache.identity.digest,
+                                                                                     mode: mode),
+                                                          packRoot: packRoot,
+                                                          jobs: VXPrebuildPolicy.workers(pressureLevel: pressure),
+                                                          memoryLimitMB: VXPrebuildPolicy.maximumResidentMB,
+                                                          shouldCancel: { cancellation.isCancelled })
+                    try VXPrebuildStore().record(result)
+                    return .prebuilt(manifest, result)
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
+            }.value
+            guard let self, self.xboxVXPreparation?.gameID == id else { return }
+            self.xboxVXPrebuildTask = nil
+            self.xboxVXPrebuildCancellation = nil
+            switch outcome {
+            case .prebuilt(let manifest, let result):
+                self.xboxVXPreparation = VXPreparationState(gameID: id,
+                                                            phase: result.succeeded ? .idle : .failed,
+                                                            message: result.failure,
+                                                            manifest: manifest,
+                                                            result: self.currentVXWarmResult(gameID: id),
+                                                            prebuild: result)
+                if result.succeeded {
+                    self.show("VX host prebuild matched \(result.matchedKeys)/\(result.requestedKeys) key(s); \(result.newlyBuilt) newly built.",
+                              symbol: "shippingbox")
+                } else {
+                    self.show("VX host prebuild finished partially: \(result.failure ?? "the runtime did not complete")",
+                              symbol: "exclamationmark.triangle.fill")
+                }
+            case .failed(let message):
+                self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .failed, message: message,
+                                                            manifest: self.currentVXManifest(gameID: id),
+                                                            result: self.currentVXWarmResult(gameID: id),
+                                                            prebuild: self.currentVXPrebuildResult(gameID: id))
+                self.show("VX host prebuild did not start: \(message)", symbol: "exclamationmark.triangle.fill")
+            case .warmed:
+                break
+            }
+        }
+    }
+
+    func cancelVXPrebuild() {
+        xboxVXPrebuildCancellation?.cancel()
     }
 }

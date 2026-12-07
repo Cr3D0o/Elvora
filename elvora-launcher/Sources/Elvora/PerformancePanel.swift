@@ -145,6 +145,8 @@ extension AppModel {
         let state = result?.state(for: manifest) ?? (manifest == nil ? .cold : .recorded)
         let recording = preparation?.phase == .recording
         let warming = preparation?.phase == .warming
+        let prebuilding = preparation?.phase == .prebuilding
+        let prebuild = preparation?.prebuild ?? currentVXPrebuildResult(gameID: game.id)
         let manifestDetail: String
         if let manifest {
             let truncated = manifest.truncated ? " · first-pass cap reached, tail omitted" : ""
@@ -157,7 +159,7 @@ extension AppModel {
                              detail: manifestDetail + (recording ? " Recording is running now." : ""),
                              symbol: "list.bullet.rectangle",
                              kind: .action(destructive: false) { [weak self] in
-                                 guard let self, !warming else { return }
+                                 guard let self, !warming, !prebuilding else { return }
                                  self.recordVXManifest(game)
                              }, wraps: true)]
         var warmDetail: String
@@ -193,8 +195,31 @@ extension AppModel {
                              detail: warmDetail,
                              symbol: "flame",
                              kind: .action(destructive: false) { [weak self] in
-                                 guard let self else { return }
+                                 guard let self, !prebuilding else { return }
                                  if warming { self.cancelVXWarm() } else { self.warmVXSelection(game) }
+                             }, wraps: true))
+
+        var prebuildDetail: String
+        if let prebuild {
+            let library = "\(prebuild.libraryBytesBefore ?? 0) → \(prebuild.libraryBytesAfter ?? 0) bytes"
+            let backup = prebuild.backupVerified ? "backup verified at \(prebuild.backupPath ?? "unknown")" : "no verified backup"
+            let failure = prebuild.failure.map { "; \($0)" } ?? ""
+            let partial = prebuild.partial ? " · PARTIAL" : ""
+            let promoted = prebuild.pendingLibraryPromoted ? " · pending library promoted" : ""
+            prebuildDetail = "\(prebuild.matchedKeys)/\(prebuild.requestedKeys) matched (\(prebuild.unmatchedKeys) unmatched) · \(prebuild.successfulKeys ?? 0) successful · \(prebuild.newlyBuilt) newly built · \(prebuild.alreadyPrebuilt) already prebuilt · \(prebuild.refused) refused\(partial)\(promoted) · \(String(format: "%.1f", prebuild.durationSeconds)) s · host library \(library) · \(backup)\(failure)."
+        } else {
+            prebuildDetail = "No host-library prebuild recorded for this exact manifest. This is separate from the driver-cache warm and never runs on Play."
+        }
+        if prebuilding {
+            prebuildDetail = "Prebuilding only the recorded selection from one verified shader archive; two workers (one after memory pressure). " + prebuildDetail
+        }
+        rows.append(PanelRow(id: "performance-vx-prebuild",
+                             title: prebuilding ? "VX host-pipeline prebuild running" : "Prebuild VX host pipelines",
+                             detail: prebuildDetail,
+                             symbol: "shippingbox",
+                             kind: .action(destructive: false) { [weak self] in
+                                 guard let self else { return }
+                                 if prebuilding { self.cancelVXPrebuild() } else { self.prebuildVXSelection(game) }
                              }, wraps: true))
         return rows
     }

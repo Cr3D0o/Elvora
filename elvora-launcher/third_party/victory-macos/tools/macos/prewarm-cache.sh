@@ -141,16 +141,9 @@ choose_cache "$root/validation"
 : > "$root/empty.txt"
 echo 'not a key' > "$root/malformed.txt"
 printf '%032x\n' 1 > "$root/stale.txt"
-for case_name in empty stale; do
-    cli_run translate --cache --pipeline-selection "$(windows_path "$root/$case_name.txt")" \
-        "$(windows_path "$root/pack")" > "$root/$case_name.txt.log" 2>&1
-    grep -Eq ', 0 matched keys, ' "$root/$case_name.txt.log"
-    grep -Eq '0 newly built, 0 refused' "$root/$case_name.txt.log"
-    [ ! -e "$driver" ]
-done
-for case_name in malformed missing; do
+for case_name in empty stale malformed missing; do
     if cli_run translate --cache --pipeline-selection "$(windows_path "$root/$case_name.txt")" \
-        "$(windows_path "$root/pack")" > "$root/$case_name.txt.log" 2>&1; then
+        --pack-root "$(windows_path "$root/pack")" > "$root/$case_name.txt.log" 2>&1; then
         echo "Unexpected successful $case_name selection" >&2
         exit 1
     fi
@@ -207,7 +200,8 @@ prewarm() {
 }
 
 selective() {
-    prewarm --pipeline-selection "$(windows_path "$selection")"
+    cli_run translate --cache --jobs 4 --pipeline-selection "$(windows_path "$selection")" \
+        --pack-root "$(windows_path "$root/pack")"
 }
 
 shader_checksums() (

@@ -189,6 +189,86 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
     return CLIOutcome(data: json, human: human, exit: result.succeeded ? 0 : 1)
 }
 
+/// Prebuilds only the recorded host pipeline selection from one verified shader archive. This is
+/// deliberately separate from `performance warm`: the driver cache and the host library are
+/// different caches and are never mixed in one result.
+func performancePrebuild(context: Context) throws -> CLIOutcome {
+    try requireArguments(context, 1, "performance prebuild needs an Xbox game ID or title ID")
+    let resolved = try resolveGame(context.arguments[0])
+    guard let image = resolved.game.xbox else {
+        throw CLIError.compatibility("\(resolved.game.name) has no Xbox executable to prebuild.")
+    }
+    try requireConfirmation(context, "Prebuild the recorded VX host-pipeline selection for \(resolved.game.name)")
+    let plan = try VXPlay.preparePlay(executable: image.path,
+                                      tuning: VXTuningStore().load(),
+                                      titleID: resolved.game.titleID,
+                                      build: resolved.game.version)
+    guard plan.cacheApplied, let cache = plan.cache else {
+        throw CLIError.compatibility("This identity has no active cache; host prebuild was not started.")
+    }
+    let store = VXManifestStore()
+    let mode = VXPrepareRunner.mode(plan)
+    guard let manifest = try store.load(titleID: cache.identity.titleID,
+                                        identity: cache.identity.digest,
+                                        mode: mode) else {
+        throw CLIError.compatibility("No recorded pipeline manifest exists for this exact cache identity and performance side.")
+    }
+    guard let packRoot = VXPrebuildPolicy.packRoot(for: plan) else {
+        throw CLIError.compatibility("No regular Game/shaders.rpf exists beside the original title executable; host prebuild was not started.")
+    }
+    let pressure = VXMemoryTelemetry.pressureLevel()
+    let jobs = min(context.options.int("jobs") ?? VXPrebuildPolicy.workers(pressureLevel: pressure),
+                   VXPrebuildPolicy.workers(pressureLevel: pressure))
+    let memoryLimit = context.options.int("memory-limit") ?? VXPrebuildPolicy.maximumResidentMB
+    let result = try VXPrebuildRunner.run(plan: plan,
+                                          manifest: manifest,
+                                          manifestURL: store.textURL(titleID: cache.identity.titleID,
+                                                                     identity: cache.identity.digest,
+                                                                     mode: mode),
+                                          packRoot: packRoot,
+                                          jobs: jobs,
+                                          memoryLimitMB: memoryLimit)
+    try VXPrebuildStore().record(result)
+    var json = manifestJSON(manifest, path: store.jsonURL(titleID: cache.identity.titleID,
+                                                           identity: cache.identity.digest,
+                                                           mode: mode).path)
+    json.merge(["game_id": resolved.game.id, "title_id": resolved.game.titleID,
+                "requested": result.requestedKeys, "selected": result.selectedKeys,
+                "matched": result.matchedKeys, "unmatched": result.unmatchedKeys,
+                "already_prebuilt": result.alreadyPrebuilt, "loaded": result.loaded,
+                "newly_built": result.newlyBuilt, "refused": result.refused,
+                "excluded": result.excluded, "duplicates": result.duplicates,
+                "unkeyable": result.unkeyable,
+                "matched_fraction": result.matchedFraction ?? NSNull(),
+                "pack_root": result.packRoot, "pack_bytes": result.packBytes,
+                "library_before": result.libraryBytesBefore ?? NSNull(),
+                "library_after": result.libraryBytesAfter ?? NSNull(),
+                "successful_keys": result.successfulKeys ?? NSNull(),
+                "prebuilt_index": result.prebuiltIndexPath ?? NSNull(),
+                "pending_library_promoted": result.pendingLibraryPromoted,
+                "partial": result.partial,
+                "prebuilt_index_bytes": result.prebuiltIndexBytes ?? NSNull(),
+                "backup": result.backupPath ?? NSNull(), "backup_verified": result.backupVerified,
+                "duration_seconds": result.durationSeconds,
+                "peak_resident_mb": result.peakResidentMB ?? NSNull(),
+                "peak_footprint_mb": result.peakFootprintMB ?? NSNull(),
+                "peak_system_swap_used_mb": result.peakSystemSwapUsedMB ?? NSNull(),
+                "pressure_events": result.pressureEvents ?? NSNull(),
+                "memory_samples": result.memorySamples ?? NSNull(),
+                "memory_budget_mb": result.memoryBudgetMB,
+                "worker_limit": result.workerLimit,
+                "succeeded": result.succeeded, "completed": result.completed,
+                "failure": result.failure ?? NSNull(), "log": result.logPath]) { _, new in new }
+    let memory = result.peakResidentMB.map { String(format: "; peak RSS %.0f MB", $0) } ?? ""
+    let human = "VX host prebuild: \(result.matchedKeys)/\(result.requestedKeys) matched, "
+        + "\(result.successfulKeys ?? 0) successful, \(result.newlyBuilt) newly built, "
+        + "\(result.alreadyPrebuilt) already prebuilt, \(result.refused) refused "
+        + "in \(String(format: "%.1f", result.durationSeconds)) s"
+        + "; library \(byteText(result.libraryBytesBefore ?? 0)) → \(byteText(result.libraryBytesAfter ?? 0))"
+        + memory + (result.partial ? "; PARTIAL" : "") + (result.succeeded ? "" : "; NOT SUCCESSFUL")
+    return CLIOutcome(data: json, human: human, exit: result.succeeded ? 0 : 1)
+}
+
 /// A prepared launch: no pipeline booking, the same identity cache, and the runtime's own first
 /// frame attached to the exact manifest's warm result.
 func performancePlay(context: Context) throws -> CLIOutcome {
@@ -225,11 +305,21 @@ func performancePlay(context: Context) throws -> CLIOutcome {
                                           identity: cache.identity.digest,
                                           mode: mode)
     let warmStore = VXWarmStore()
-    let warm = manifest.flatMap { warmStore.load().result(for: $0) }
     let session = try VXPlay.start(plan)
+    var memory = VXMemorySampler(budgetMB: 8_192)
+    var nextMemorySample = Date()
     let deadline = Date().addingTimeInterval(Double(seconds))
     while Date() < deadline, session.process.isRunning {
+        if Date() >= nextMemorySample {
+            if let snapshot = VXMemoryTelemetry.sample(rootPID: session.process.processIdentifier) {
+                memory.observe(snapshot)
+            }
+            nextMemorySample = Date().addingTimeInterval(1)
+        }
         Thread.sleep(forTimeInterval: 0.25)
+    }
+    if let snapshot = VXMemoryTelemetry.sample(rootPID: session.process.processIdentifier) {
+        memory.observe(snapshot)
     }
     let stop = VXPlay.stop(session, timeout: 20)
     let status = VXPlay.status(for: session)
@@ -250,7 +340,13 @@ func performancePlay(context: Context) throws -> CLIOutcome {
                                "driver_cache_bytes": report.driverBytes ?? NSNull(),
                                "lever": plan.performance.tuning.lever?.rawValue ?? NSNull(),
                                "tuning": plan.performance.tuning.summary,
-                               "cache": report.detail]
+                               "cache": report.detail,
+                               "peak_resident_mb": memory.sampleCount > 0 ? memory.peakResidentMB : NSNull(),
+                               "peak_footprint_mb": memory.sampleCount > 0 ? memory.peakFootprintMB : NSNull(),
+                               "peak_system_swap_used_mb": memory.sampleCount > 0 ? memory.peakSystemSwapUsedMB : NSNull(),
+                               "highest_pressure_level": memory.sampleCount > 0 ? memory.highestPressureLevel : NSNull(),
+                               "pressure_events": memory.sampleCount > 0 ? memory.pressureEvents : NSNull(),
+                               "memory_samples": memory.sampleCount > 0 ? memory.sampleCount : NSNull()]
     if let evidence {
         data["time_to_first_frame_seconds"] = evidence.timeToFirstFrameSeconds
         data["first_frame_times_ms"] = evidence.firstFrameTimesMS

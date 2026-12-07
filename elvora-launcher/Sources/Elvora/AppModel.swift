@@ -679,6 +679,8 @@ final class AppModel: ObservableObject {
     private var vxForcedStopToken: String?
     var xboxVXWarmTask: Task<Void, Never>?
     var xboxVXWarmCancellation: VXWarmCancellation?
+    var xboxVXPrebuildTask: Task<Void, Never>?
+    var xboxVXPrebuildCancellation: VXWarmCancellation?
     /// Reads only what the runtime appended since the last poll, so a long run does not make the
     /// launcher re-read a growing log every two seconds.
     private var vxTail: VXLogTail?
@@ -4553,6 +4555,10 @@ final class AppModel: ObservableObject {
         vxTail = nil
         xboxVXStatusTask?.cancel()
         xboxVXStatusTask = nil
+        if let prebuild = xboxVXPrebuildTask {
+            xboxVXPrebuildCancellation?.cancel()
+            _ = prebuild
+        }
         if let warm = xboxVXWarmTask {
             xboxVXWarmCancellation?.cancel()
             return Task { @MainActor in _ = await warm.value }

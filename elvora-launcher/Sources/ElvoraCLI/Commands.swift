@@ -44,6 +44,8 @@ func dispatch(context: inout Context) throws -> CLIOutcome {
         return try performanceRecord(context: context)
     case "performance warm":
         return try performanceWarm(context: context)
+    case "performance prebuild":
+        return try performancePrebuild(context: context)
     case "performance play":
         return try performancePlay(context: context)
     case "game test-runtime":

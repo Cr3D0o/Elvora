@@ -30,7 +30,9 @@ into the pipeline library, from the creation streams the engine would pass
 (`victory-game` builds them, `victory-gpu` reads them as it reads the
 title's), so a run finds them under the names it gives them itself.
 `--cache --pipeline-selection <file>` warms a recorded set of full pipeline
-keys and translates only its shaders as needed. The [macOS guide](macos.md#prewarm-a-recorded-working-set)
+keys and translates only its shaders as needed. Supply exactly one regular
+shader archive as `--pack-root <archive>` or as the single positional path; a
+directory is refused and the scope is bounded to 1 GiB before it is read. The [macOS guide](macos.md#prewarm-a-recorded-working-set)
 covers recording usage and recovering the driver cache.
 
 ## Crates

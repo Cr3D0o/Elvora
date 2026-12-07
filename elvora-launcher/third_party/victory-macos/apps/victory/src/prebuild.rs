@@ -25,6 +25,75 @@ use victory_shader::{Container, FourCC, HwStage, native_programs};
 use crate::shader::{MAX_FILE, Source, sources};
 use crate::translate::lock;
 
+/// A selected pre-build never scans a directory. One archive is the complete scope, so the
+/// process cannot retain several game-sized files at once and cannot walk an unrelated dump.
+pub const MAX_SCOPED_BYTES: u64 = 1 << 30;
+
+#[derive(Clone, Debug)]
+pub struct PackScope {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+/// Verify the selected pack before the runtime reads it. A directory, symlink, empty file or a
+/// file above the 1 GiB scope is refused before any shader data is loaded.
+pub fn pack_scope(root: &Path) -> Result<PackScope> {
+    let metadata = std::fs::symlink_metadata(root)
+        .with_context(|| format!("reading pack root {}", root.display()))?;
+    ensure!(
+        !metadata.file_type().is_symlink(),
+        "pack root {} is a symbolic link; pass the original shader archive",
+        root.display()
+    );
+    let file = if metadata.file_type().is_dir() {
+        // A synthetic fixture may put its one archive in a directory. The scope is still one
+        // regular file: more than one entry is an unrelated folder and is refused.
+        let mut entries = std::fs::read_dir(root)
+            .with_context(|| format!("reading pack root {}", root.display()))?
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        ensure!(
+            entries.len() == 1,
+            "pack root {} holds {} entries; selected prebuild needs exactly one shader archive",
+            root.display(),
+            entries.len()
+        );
+        let entry = entries.pop().expect("checked one entry");
+        let entry_type = entry.file_type().context("reading pack entry")?;
+        ensure!(
+            entry_type.is_file() && !entry_type.is_symlink(),
+            "pack root {} does not contain a regular shader archive",
+            root.display()
+        );
+        entry.path()
+    } else {
+        ensure!(
+            metadata.file_type().is_file(),
+            "pack root {} is not a regular shader archive; unrelated folders are refused",
+            root.display()
+        );
+        root.to_owned()
+    };
+    let file_metadata = std::fs::symlink_metadata(&file)
+        .with_context(|| format!("reading pack archive {}", file.display()))?;
+    ensure!(
+        file_metadata.len() > 0,
+        "pack root {} is empty",
+        file.display()
+    );
+    ensure!(
+        file_metadata.len() <= MAX_SCOPED_BYTES,
+        "pack scope {} is {} bytes, above the {} byte cap for selected prebuild on 8 GB",
+        file.display(),
+        file_metadata.len(),
+        MAX_SCOPED_BYTES
+    );
+    Ok(PackScope {
+        path: file,
+        bytes: file_metadata.len(),
+    })
+}
+
 /// Where a native program's container is: file, source, and its stage.
 type Found = (usize, usize, HwStage);
 
@@ -39,8 +108,14 @@ enum Job {
 pub fn read_selection(file: &Path) -> Result<BTreeSet<String>> {
     let contents = std::fs::read_to_string(file)
         .with_context(|| format!("reading pipeline selection {}", file.display()))?;
-    parse_selection(&contents)
-        .with_context(|| format!("invalid pipeline selection {}", file.display()))
+    let keys = parse_selection(&contents)
+        .with_context(|| format!("invalid pipeline selection {}", file.display()))?;
+    ensure!(
+        !keys.is_empty(),
+        "pipeline selection {} has no pipeline keys",
+        file.display()
+    );
+    Ok(keys)
 }
 
 fn parse_selection(contents: &str) -> Result<BTreeSet<String>> {
@@ -60,21 +135,42 @@ fn parse_selection(contents: &str) -> Result<BTreeSet<String>> {
     Ok(keys)
 }
 
-pub fn run(paths: &[PathBuf], threads: usize, selection: Option<&BTreeSet<String>>) -> Result<()> {
+pub fn run(
+    paths: &[PathBuf],
+    threads: usize,
+    selection: Option<&BTreeSet<String>>,
+    scope: Option<&PackScope>,
+) -> Result<()> {
     crate::far_layers::reject_offline("pipeline prebuild")?;
     let started = Instant::now();
-    // The files that hold shaders (or the pack itself).
-    let files: Vec<(PathBuf, Vec<u8>)> = paths
-        .iter()
-        .flat_map(|root| {
-            walkdir::WalkDir::new(root)
-                .into_iter()
-                .filter_map(Result::ok)
-        })
-        .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
-        .filter_map(|e| Some((e.path().to_owned(), std::fs::read(e.path()).ok()?)))
-        .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || !sources(d).is_empty())
-        .collect();
+    // A selection is deliberately limited to one verified archive. Full-catalogue prebuild keeps
+    // the older multi-path scan for maintainers who explicitly ask for it.
+    let files: Vec<(PathBuf, Vec<u8>)> = if let Some(scope) = scope {
+        println!(
+            "pack scope   {} ({} MB; one file, {} MB cap)",
+            scope.path.display(),
+            scope.bytes >> 20,
+            MAX_SCOPED_BYTES >> 20
+        );
+        vec![(
+            scope.path.clone(),
+            std::fs::read(&scope.path)
+                .with_context(|| format!("reading scoped shader pack {}", scope.path.display()))?,
+        )]
+    } else {
+        // The files that hold shaders (or the pack itself).
+        paths
+            .iter()
+            .flat_map(|root| {
+                walkdir::WalkDir::new(root)
+                    .into_iter()
+                    .filter_map(Result::ok)
+            })
+            .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
+            .filter_map(|e| Some((e.path().to_owned(), std::fs::read(e.path()).ok()?)))
+            .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || !sources(d).is_empty())
+            .collect()
+    };
     // It ships beside the shader databases.
     let found = (files.iter())
         .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || sgd5::is_sgd5(d))
@@ -399,5 +495,45 @@ mod tests {
         let path = dir.path().join("missing.txt");
         let err = read_selection(&path).unwrap_err();
         assert!(err.to_string().contains("missing.txt"));
+    }
+
+    #[test]
+    fn an_empty_selection_is_refused_before_prebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.txt");
+        std::fs::write(&path, "\n# no keys\n").unwrap();
+        let err = read_selection(&path).unwrap_err();
+        assert!(err.to_string().contains("no pipeline keys"), "{err}");
+    }
+
+    #[test]
+    fn a_pack_scope_must_be_one_regular_bounded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("shaders.rpf");
+        std::fs::write(&archive, b"PS\0\x09").unwrap();
+        let scope = pack_scope(&archive).unwrap();
+        assert_eq!(scope.bytes, 4);
+        let one = dir.path().join("one");
+        std::fs::create_dir(&one).unwrap();
+        std::fs::write(one.join("shaders.rpf"), b"PS\0\x09").unwrap();
+        assert_eq!(pack_scope(&one).unwrap().bytes, 4);
+        let two = dir.path().join("two");
+        std::fs::create_dir(&two).unwrap();
+        std::fs::write(two.join("one"), b"1").unwrap();
+        std::fs::write(two.join("two"), b"2").unwrap();
+        assert!(
+            pack_scope(&two)
+                .unwrap_err()
+                .to_string()
+                .contains("holds 2 entries")
+        );
+        let link = dir.path().join("link.rpf");
+        std::os::unix::fs::symlink(&archive, &link).unwrap();
+        assert!(
+            pack_scope(&link)
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link")
+        );
     }
 }

@@ -289,7 +289,7 @@ public enum VXPrepareRunner {
 
     /// Kills the script and its descendants, waits for them, and returns a survivor when one
     /// could not be reaped. The caller keeps the lock in that case.
-    private static func terminateTree(_ process: Process) -> pid_t? {
+    static func terminateTree(_ process: Process) -> pid_t? {
         let pid = process.processIdentifier
         guard pid > 0 else { return nil }
         // Collect descendants before killing the parent, then signal leaves first. This mirrors

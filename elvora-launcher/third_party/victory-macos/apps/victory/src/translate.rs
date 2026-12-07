@@ -339,20 +339,36 @@ pub fn warm(
     jobs: Option<usize>,
     pipelines: bool,
     pipeline_selection: Option<PathBuf>,
+    pack_root: Option<PathBuf>,
 ) -> Result<()> {
     crate::far_layers::reject_offline("translate --cache")?;
-    let paths = crate::default_paths(paths)?;
     let threads = thread_count(jobs);
     let keys_only = std::env::var_os("VICTORY_PREBUILD_KEYS").is_some();
     if let Some(file) = pipeline_selection {
-        anyhow::ensure!(!keys_only, "unset VICTORY_PREBUILD_KEYS to pre-build a selection");
+        anyhow::ensure!(
+            !keys_only,
+            "unset VICTORY_PREBUILD_KEYS to pre-build a selection"
+        );
+        let scope = match pack_root.as_deref() {
+            Some(path) => crate::prebuild::pack_scope(path)?,
+            // Existing callers pass the one archive as a positional path. Keep that spelling
+            // accepted, but only when there is exactly one and it is a regular bounded file.
+            None => {
+                anyhow::ensure!(
+                    paths.len() == 1,
+                    "--pipeline-selection requires --pack-root <shader archive>, or exactly one shader archive path"
+                );
+                crate::prebuild::pack_scope(&paths[0])?
+            }
+        };
         // The selected pipelines translate their own shaders as needed.
         let keys = crate::prebuild::read_selection(&file)?;
-        return crate::prebuild::run(&paths, threads, Some(&keys));
+        return crate::prebuild::run(&[], threads, Some(&keys), Some(&scope));
     }
+    let paths = crate::default_paths(paths)?;
     // The pre-build's key listing translates nothing.
     if pipelines && keys_only {
-        return crate::prebuild::run(&paths, threads, None);
+        return crate::prebuild::run(&paths, threads, None, None);
     }
     let dir = open_shader_cache()?;
     let started = std::time::Instant::now();
@@ -451,7 +467,7 @@ pub fn warm(
         started.elapsed().as_secs_f64()
     );
     if pipelines {
-        crate::prebuild::run(&paths, threads, None)?;
+        crate::prebuild::run(&paths, threads, None, None)?;
     }
     Ok(())
 }
@@ -561,8 +577,9 @@ fn translate(
     // reason, as the title has them (`.cdxil`), to work on a translator gap
     // offline (`VICTORY_REF_PS`, `VICTORY_TRANSLATE_ONLY`).
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
-    let before: Option<BTreeMap<String, usize>> =
-        dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+    let before: Option<BTreeMap<String, usize>> = dump
+        .as_ref()
+        .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     translate_programs(&container, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
