@@ -433,8 +433,10 @@ public enum VXPrebuildIndex {
     }
 }
 
-/// A copy of the two host-library files and their digests. It is made before the runtime is
-/// allowed to save a new library; no existing cache is deleted or moved by this type.
+/// A verified copy of the selected host-cache files and their digests. It is made before the
+/// runtime is allowed to save a new library; no existing cache is deleted or moved by this type.
+/// The content-addressed shader caches are not copied: their entries are derived, written
+/// write-then-rename, and a valid entry is reused rather than rewritten.
 public struct VXPrebuildBackup: Codable, Equatable, Sendable {
     public var folder: String
     public var hostLibrary: String?
@@ -450,6 +452,32 @@ public struct VXPrebuildBackup: Codable, Equatable, Sendable {
     public var pendingNextSHA256: String?
     public var earlyPipelinesSHA256: String?
     public var createdAt: Date
+}
+
+/// Settles the runtime's write-then-rename pending library before a prebuild measures or starts.
+/// A verified file is promoted; an invalid one is moved into the verified backup folder and
+/// never becomes active.
+public enum VXPrebuildPendingLibrary {
+    @discardableResult
+    public static func settle(cache: URL, backupFolder: URL,
+                              fileManager: FileManager = .default) throws -> Bool {
+        let pipelines = cache.appendingPathComponent("pipelines", isDirectory: true)
+        let pending = pipelines.appendingPathComponent("host-pipelines.next")
+        guard fileManager.fileExists(atPath: pending.path) else { return false }
+        guard VXPrebuildLibrary.verify(pending) else {
+            let rejected = backupFolder.appendingPathComponent("host-pipelines.next.rejected")
+            try? fileManager.moveItem(at: pending, to: rejected)
+            throw VXPrebuildError.pendingLibraryInvalid(pending.path)
+        }
+        let host = pipelines.appendingPathComponent("host-pipelines.bin")
+        if fileManager.fileExists(atPath: host.path) {
+            _ = try fileManager.replaceItemAt(host, withItemAt: pending,
+                                              backupItemName: nil, options: [])
+        } else {
+            try fileManager.moveItem(at: pending, to: host)
+        }
+        return true
+    }
 }
 
 public enum VXPrebuildBackupStore {

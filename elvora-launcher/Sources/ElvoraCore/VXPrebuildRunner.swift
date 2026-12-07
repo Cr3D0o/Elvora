@@ -63,27 +63,12 @@ public enum VXPrebuildRunner {
         // Settle a pending library before measuring or launching. The runtime promotes
         // host-pipelines.next during startup; doing it here makes that state explicit, verified
         // and included in the backup instead of silently changing libraryBefore mid-run.
-        let pendingBeforeRun = cacheURL.appendingPathComponent("pipelines/host-pipelines.next")
-        var pendingLibraryPromoted = false
-        if FileManager.default.fileExists(atPath: pendingBeforeRun.path) {
-            guard VXPrebuildLibrary.verify(pendingBeforeRun) else {
-                let rejected = URL(fileURLWithPath: backup.folder)
-                    .appendingPathComponent("host-pipelines.next.rejected")
-                try? FileManager.default.moveItem(at: pendingBeforeRun, to: rejected)
-                throw VXPrebuildError.pendingLibraryInvalid(pendingBeforeRun.path)
-            }
-            do {
-                let host = cacheURL.appendingPathComponent("pipelines/host-pipelines.bin")
-                if FileManager.default.fileExists(atPath: host.path) {
-                    _ = try FileManager.default.replaceItemAt(host, withItemAt: pendingBeforeRun,
-                                                              backupItemName: nil, options: [])
-                } else {
-                    try FileManager.default.moveItem(at: pendingBeforeRun, to: host)
-                }
-                pendingLibraryPromoted = true
-            } catch {
-                throw VXPrebuildError.backupFailed("the verified pending host library could not be promoted: \(error.localizedDescription)")
-            }
+        var pendingLibraryPromoted: Bool
+        do {
+            pendingLibraryPromoted = try VXPrebuildPendingLibrary.settle(
+                cache: cacheURL, backupFolder: URL(fileURLWithPath: backup.folder))
+        } catch {
+            throw error
         }
         let libraryBefore = hostLibraryBytes(cacheURL)
 
@@ -212,14 +197,8 @@ public enum VXPrebuildRunner {
             if failure == nil, status == 0, parsed != nil, successfulKeys > 0,
                VXPrebuildLibrary.verify(pending) {
                 do {
-                    let host = cacheURL.appendingPathComponent("pipelines/host-pipelines.bin")
-                    if FileManager.default.fileExists(atPath: host.path) {
-                        _ = try FileManager.default.replaceItemAt(host, withItemAt: pending,
-                                                                  backupItemName: nil, options: [])
-                    } else {
-                        try FileManager.default.moveItem(at: pending, to: host)
-                    }
-                    pendingLibraryPromoted = true
+                    pendingLibraryPromoted = try VXPrebuildPendingLibrary.settle(
+                        cache: cacheURL, backupFolder: URL(fileURLWithPath: backup.folder))
                 } catch {
                     failure = "The verified pending host library could not be promoted: \(error.localizedDescription)"
                 }

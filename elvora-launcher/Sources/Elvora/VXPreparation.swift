@@ -253,7 +253,7 @@ extension AppModel {
                     self.show("VX host prebuild finished partially: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected ready, \(result.refused) refused.",
                               symbol: "exclamationmark.triangle.fill")
                 } else {
-                    self.show("VX host prebuild finished partially: \(result.failure ?? "the runtime did not complete")",
+                    self.show("VX host prebuild could not complete: \(result.failure ?? "the runtime did not report a result")",
                               symbol: "exclamationmark.triangle.fill")
                 }
             case .failed(let message):

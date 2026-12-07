@@ -1,4 +1,4 @@
-# Elvora 0.9.0-rc.9 — Rank 4 selected host-pipeline prebuild
+# Elvora 0.9.0-rc.10 — Rank 4 selected host-pipeline prebuild
 
 This development prerelease adds an explicit, opt-in host-pipeline prebuild. It is separate
 from the driver-cache warm and never runs on Play.
@@ -15,7 +15,10 @@ from the driver-cache warm and never runs on Play.
 - Uses two workers normally, one after a memory-pressure warning, and stops at critical
   pressure. The runtime loads one shader archive, not the full catalogue.
 - Backs up `host-pipelines.bin`, `prebuilt-pipelines.txt`, `early-pipelines.txt` and any
-  pending `host-pipelines.next`, with SHA-256 verification, before starting.
+  pending `host-pipelines.next`, with SHA-256 verification, before starting. The
+  content-addressed `cache/shaders` and `cache/shader-containers` entries are derived data,
+  written write-then-rename, and a valid entry is reused rather than rewritten; limiting the
+  verified backup to the host-library/selection files is explicit.
 - Settles a pre-existing pending library before measuring or launching it, so a prior run
   cannot change `libraryBefore` mid-flight. Promotes the runtime's checksum-verified
   `host-pipelines.next` after a successful run; a failed or cancelled run leaves it out of the
@@ -62,6 +65,13 @@ The prepared launch did **not** improve time-to-first-frame; it was 0.44 s slowe
 single pair, which is within the noise of these menu runs. The lower peak footprint and
 pressure are observations, not a proven gameplay improvement. No gameplay FPS claim is made.
 
+## Changes since rc.9
+
+- Extracted pending-library settlement into a tested helper; a damaged pending library is
+  rejected before it can become active, and a verified one is promoted only from the backup.
+- Corrected the genuine-failure message to “could not complete” and refreshed the library-size
+  wording.
+
 ## Changes since rc.8
 
 - Added a scoped `successful_key_list` and made `succeeded` require every matched key to be
@@ -91,9 +101,10 @@ pressure are observations, not a proven gameplay improvement. No gameplay FPS cl
 
 - Two matched compute pipelines are refused by the translator; they remain outside the
   library and are reported, not hidden.
-- The host library is small (about 62 KB) because GTA VI's recorded selection is small relative
-  to the full pack. The runtime's own pipeline library still made 85 pipelines during the first
-  live run and reused 762.
+- The host library is small because GTA VI's recorded selection is small relative to the full
+  pack: 56,360 bytes before the first run, 62,820 bytes after it, and 69,432 bytes after a
+  prepared launch's pending library was settled. The runtime's own pipeline library still made
+  85 pipelines during the first live run and reused 762.
 - Cold/warm frame data came from menu/loading, not a repeatable gameplay route.
 - The release app drives the user's external VIctory checkout; the measured runtime was the
   external checkout, while the vendored runtime carries the new pack-root path and tests.

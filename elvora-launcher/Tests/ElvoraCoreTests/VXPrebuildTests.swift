@@ -16,6 +16,18 @@ final class VXPrebuildTests: XCTestCase {
                         profileHash: "profile", executableName: "victory.exe", digest: "identity")
     }
 
+    private func sealedLibrary(_ payload: Data) -> Data {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in payload { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        var data = Data("VPL2".utf8)
+        data.append(contentsOf: [0, 0, 0, 0])
+        for shift in stride(from: 0, through: 56, by: 8) {
+            data.append(UInt8((hash >> UInt64(shift)) & 0xff))
+        }
+        data.append(payload)
+        return data
+    }
+
     private func makeManifest(identity: String = "identity", mode: String = "checkout",
                           build: String = "1.0") -> VXManifest {
         VXManifest(titleID: "XBXF944C", build: build, identity: identity, mode: mode,
@@ -151,15 +163,7 @@ final class VXPrebuildTests: XCTestCase {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = folder.appendingPathComponent("host-pipelines.next")
-        let payload = Data("a small library".utf8)
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in payload { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
-        var data = Data("VPL2".utf8)
-        data.append(contentsOf: [0, 0, 0, 0])
-        for shift in stride(from: 0, through: 56, by: 8) {
-            data.append(UInt8((hash >> UInt64(shift)) & 0xff))
-        }
-        data.append(payload)
+        let data = sealedLibrary(Data("a small library".utf8))
         try data.write(to: url)
         XCTAssertTrue(VXPrebuildLibrary.verify(url))
         var damaged = data
@@ -208,6 +212,34 @@ final class VXPrebuildTests: XCTestCase {
                                      successfulKeys: 1, successfulKeyList: [first], logPath: "/l")
         XCTAssertTrue(short.partial)
         XCTAssertFalse(short.succeeded)
+    }
+
+    func testPendingSettlementPromotesVerifiedAndRejectsDamagedLibrary() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cache = folder.appendingPathComponent("cache", isDirectory: true)
+        let pipelines = cache.appendingPathComponent("pipelines", isDirectory: true)
+        let backup = folder.appendingPathComponent("backup", isDirectory: true)
+        try FileManager.default.createDirectory(at: pipelines, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        let host = pipelines.appendingPathComponent("host-pipelines.bin")
+        let pending = pipelines.appendingPathComponent("host-pipelines.next")
+        try Data("old".utf8).write(to: host)
+
+        let replacement = sealedLibrary(Data("new".utf8))
+        try replacement.write(to: pending)
+        XCTAssertTrue(try VXPrebuildPendingLibrary.settle(cache: cache, backupFolder: backup))
+        XCTAssertEqual(try Data(contentsOf: host), replacement)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
+
+        try Data("old".utf8).write(to: host)
+        try Data("damaged".utf8).write(to: pending)
+        XCTAssertThrowsError(try VXPrebuildPendingLibrary.settle(cache: cache, backupFolder: backup)) { error in
+            XCTAssertEqual(error as? VXPrebuildError, .pendingLibraryInvalid(pending.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: host), Data("old".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup.appendingPathComponent("host-pipelines.next.rejected").path))
     }
 
     func testBackupCopiesBothHostFilesAndNeverDeletesTheOriginals() throws {
