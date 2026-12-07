@@ -85,6 +85,65 @@ final class VXRuntimeManagerTests: XCTestCase {
         XCTAssertTrue(invalid.contains("unsupported"))
     }
 
+    func testAKnownSourceRecordWithoutGitIsStale() throws {
+        let root = try temporaryRoot()
+        defer { try? manager.removeItem(at: root) }
+        let data = Data("MZ fake victory runtime".utf8)
+        try data.write(to: root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+        let manifest = VXRuntimeManifest(targetDir: root.appendingPathComponent("target").path,
+                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
+                                         executableBytes: Int64(data.count),
+                                         executableSHA256: sha256(data),
+                                         sourceHead: "deadbeef", worktreeSHA256: "deadbeef",
+                                         worktreeStamp: "deadbeef",
+                                         builtAt: "2026-12-07T00:00:00Z")
+        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: root))
+        guard case .stale(let reason) = VXRuntimeManager.inspect(root: root) else {
+            return XCTFail("a known source record must not be accepted without git")
+        }
+        XCTAssertTrue(reason.contains("cannot be verified"))
+    }
+
+    func testADiagnosticsMismatchIsRejected() throws {
+        let root = try temporaryRoot()
+        defer { try? manager.removeItem(at: root) }
+        let data = Data("MZ fake victory runtime".utf8)
+        try data.write(to: root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+        let manifest = VXRuntimeManifest(targetDir: root.appendingPathComponent("target").path,
+                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
+                                         executableBytes: Int64(data.count),
+                                         executableSHA256: sha256(data),
+                                         sourceHead: "unknown", worktreeSHA256: "unknown",
+                                         worktreeStamp: "unknown",
+                                         builtAt: "2026-12-07T00:00:00Z")
+        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: root))
+        guard case .invalid(let reason) = VXRuntimeManager.inspect(root: root,
+                                                                    expectedDiagnostics: true) else {
+            return XCTFail("a diagnostics launch must not reuse a non-diagnostics build")
+        }
+        XCTAssertTrue(reason.contains("diagnostics"))
+    }
+
+    func testAMetalRecordWithoutHostDLLHashesIsRejected() throws {
+        let root = try temporaryRoot()
+        defer { try? manager.removeItem(at: root) }
+        let data = Data("MZ fake victory runtime".utf8)
+        try data.write(to: root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+        let manifest = VXRuntimeManifest(host: "metal",
+                                         targetDir: root.appendingPathComponent("target").path,
+                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
+                                         executableBytes: Int64(data.count),
+                                         executableSHA256: sha256(data),
+                                         sourceHead: "unknown", worktreeSHA256: "unknown",
+                                         worktreeStamp: "unknown",
+                                         builtAt: "2026-12-07T00:00:00Z")
+        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: root))
+        guard case .invalid(let reason) = VXRuntimeManager.inspect(root: root, expectedHost: "metal") else {
+            return XCTFail("a Metal record without DLL hashes must not be reused")
+        }
+        XCTAssertTrue(reason.contains("DLL"))
+    }
+
     func testASymlinkedTargetOutsideTheCheckoutIsRejected() throws {
         let root = try temporaryRoot()
         let outside = manager.temporaryDirectory.appendingPathComponent("elvora-outside-\(UUID().uuidString)",

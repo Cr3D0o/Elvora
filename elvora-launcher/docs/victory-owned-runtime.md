@@ -16,7 +16,7 @@ This runs the updated `tools/macos/victory.sh` with `VICTORY_BUILD_ONLY=1`, then
 `target/elvora-victory-runtime.json` with:
 
 - source HEAD and a content/stat fingerprint of every dirty path;
-- the GPU host (`d3d12` or `metal`) the build targeted;
+- the GPU host (`d3d12` or `metal`) and diagnostics setting the build targeted;
 - Cargo target and relative executable path;
 - executable size, SHA-256 and mtime;
 - optional `d3d12.dll`/`dxgi.dll` hashes for `VICTORY_HOST=metal`.
@@ -24,12 +24,13 @@ This runs the updated `tools/macos/victory.sh` with `VICTORY_BUILD_ONLY=1`, then
 The default source is the vendored checkout. To use that owned runtime from the launcher,
 point `VICTORY_ROOT` at `third_party/victory-macos` (or update the external checkout's
 `tools/macos/victory.sh` first). An older external checkout does not understand the skip
-variables. `VXRuntimeManager.inspect(root:)` verifies that record again before a launch,
+variables; `build-victory.sh` rejects it instead of running its launch path, so update that
+checkout before setting `VICTORY_SOURCE` to it. `VXRuntimeManager.inspect(root:)` verifies that record again before a launch,
 including that its host matches the host the next launch would use. Only a verified
 record sets `VICTORY_SKIP_BUILD=1` and `VICTORY_RUNTIME_TARGET_DIR`; otherwise `victory.sh`
 builds normally. This avoids the runtime Cargo build invocation on every Play and falls back
-safely after a source or binary change. It does not bypass the separate `cargo xtask
-wide-stores` step when a fault-tracked title has no wide-store lists yet.
+after the source or binary changes described in the trust model below. It does not bypass the
+separate `cargo xtask wide-stores` step when a fault-tracked title has no wide-store lists yet.
 
 ## Measured build-script overhead
 

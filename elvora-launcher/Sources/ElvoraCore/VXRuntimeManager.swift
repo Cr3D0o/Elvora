@@ -9,12 +9,14 @@ import Foundation
 /// an edited source tree or a replaced binary falls back to a normal build instead of running
 /// stale code.
 public struct VXRuntimeManifest: Codable, Equatable, Sendable {
-    public static let schemaVersion = 5
+    public static let schemaVersion = 6
 
     public let version: Int
     public let target: String
     /// The GPU host the build targeted: `d3d12` (D3DMetal) or `metal` (VIctory's own D3D12).
     public let host: String
+    /// Whether the build enabled VIctory's diagnostics feature.
+    public let diagnostics: Bool
     public let targetDir: String
     /// Path relative to `targetDir`, for example `x86_64-pc-windows-gnullvm/release/victory.exe`.
     public let executable: String
@@ -37,6 +39,7 @@ public struct VXRuntimeManifest: Codable, Equatable, Sendable {
     public init(version: Int = VXRuntimeManifest.schemaVersion,
                 target: String = "x86_64-pc-windows-gnullvm",
                 host: String = "d3d12",
+                diagnostics: Bool = false,
                 targetDir: String,
                 executable: String,
                 executableBytes: Int64,
@@ -51,6 +54,7 @@ public struct VXRuntimeManifest: Codable, Equatable, Sendable {
         self.version = version
         self.target = target
         self.host = host
+        self.diagnostics = diagnostics
         self.targetDir = targetDir
         self.executable = executable
         self.executableBytes = executableBytes
@@ -118,6 +122,7 @@ public enum VXRuntimeManager {
     /// symlink means the normal build path is used.
     public static func inspect(root: URL,
                                expectedHost: String? = nil,
+                               expectedDiagnostics: Bool = false,
                                fileManager: FileManager = .default) -> VXRuntimeStatus {
         let root = root.standardizedFileURL
         let manifestURL = manifestURL(root: root)
@@ -137,6 +142,9 @@ public enum VXRuntimeManager {
         }
         if let expectedHost, manifest.host != expectedHost {
             return .invalid("the runtime was built for \(manifest.host), not \(expectedHost)")
+        }
+        guard manifest.diagnostics == expectedDiagnostics else {
+            return .invalid("the runtime diagnostics setting does not match this launch")
         }
         guard !manifest.executable.hasPrefix("/"),
               !manifest.executable.split(separator: "/").contains("..") else {
@@ -172,16 +180,28 @@ public enum VXRuntimeManager {
                 return .stale("victory.exe changed after its build")
             }
         }
-        if let expected = manifest.d3d12SHA256, !expected.isEmpty {
-            let dll = targetDir.appendingPathComponent("\(target)/release/d3d12.dll")
-            guard (try? sha256(dll)) == expected else {
-                return .stale("d3d12.dll changed after its build")
+        if manifest.host == "metal" {
+            guard let d3d12 = manifest.d3d12SHA256, !d3d12.isEmpty,
+                  let dxgi = manifest.dxgiSHA256, !dxgi.isEmpty else {
+                return .invalid("the Metal runtime record is missing its host DLL hashes")
             }
-        }
-        if let expected = manifest.dxgiSHA256, !expected.isEmpty {
-            let dll = targetDir.appendingPathComponent("\(target)/release/dxgi.dll")
-            guard (try? sha256(dll)) == expected else {
-                return .stale("dxgi.dll changed after its build")
+            let d3d12URL = targetDir.appendingPathComponent("\(target)/release/d3d12.dll")
+            let dxgiURL = targetDir.appendingPathComponent("\(target)/release/dxgi.dll")
+            guard (try? sha256(d3d12URL)) == d3d12, (try? sha256(dxgiURL)) == dxgi else {
+                return .stale("a Metal host DLL changed after its build")
+            }
+        } else {
+            if let expected = manifest.d3d12SHA256, !expected.isEmpty {
+                let dll = targetDir.appendingPathComponent("\(target)/release/d3d12.dll")
+                guard (try? sha256(dll)) == expected else {
+                    return .stale("d3d12.dll changed after its build")
+                }
+            }
+            if let expected = manifest.dxgiSHA256, !expected.isEmpty {
+                let dll = targetDir.appendingPathComponent("\(target)/release/dxgi.dll")
+                guard (try? sha256(dll)) == expected else {
+                    return .stale("dxgi.dll changed after its build")
+                }
             }
         }
         // A source edit invalidates the build. A record written without git is explicitly

@@ -570,14 +570,12 @@ public enum VXPlay {
         // The runtime build is host-specific. Check the record against the host this launch
         // actually applies, not against a default that could reuse the other variant.
         let runtimeStatus = VXRuntimeManager.inspect(root: root, expectedHost: performance.host,
+                                                     expectedDiagnostics: environment["VICTORY_DIAGNOSTICS"] == "1",
                                                      fileManager: manager)
-        if case .ready(let runtime) = runtimeStatus {
-            environment[VXPlay.runtimeSkipBuildKey] = "1"
-            environment["VICTORY_RUNTIME_TARGET_DIR"] = runtime.targetDir.path
-        } else {
-            // A stale, invalid or wrong-host manifest must not leave an inherited skip switch.
-            environment.removeValue(forKey: "VICTORY_SKIP_BUILD")
-            environment.removeValue(forKey: "VICTORY_RUNTIME_TARGET_DIR")
+        environment.removeValue(forKey: VXPlay.runtimeSkipBuildKey)
+        environment.removeValue(forKey: "VICTORY_RUNTIME_TARGET_DIR")
+        for (key, value) in VXRuntimeManager.environment(for: runtimeStatus) {
+            environment[key] = value
         }
         let sourceURL = source ?? executable
         let cache: VXCacheState

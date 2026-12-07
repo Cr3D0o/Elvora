@@ -224,9 +224,10 @@ write_runtime_manifest() {
     tmp="$manifest.tmp.$$"
     cat > "$tmp" <<EOF
 {
-  "version": 5,
+  "version": 6,
   "target": "$TARGET",
   "host": "${VICTORY_HOST:-d3d12}",
+  "diagnostics": $([ "${VICTORY_DIAGNOSTICS:-0}" = 1 ] && printf true || printf false),
   "targetDir": "$target_dir_json",
   "executable": "$TARGET/release/victory.exe",
   "executableBytes": $(stat -f%z "$exe"),
