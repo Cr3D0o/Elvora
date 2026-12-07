@@ -1,4 +1,4 @@
-# Elvora 0.9.0-rc.7 — Rank 4 selected host-pipeline prebuild
+# Elvora 0.9.0-rc.8 — Rank 4 selected host-pipeline prebuild
 
 This development prerelease adds an explicit, opt-in host-pipeline prebuild. It is separate
 from the driver-cache warm and never runs on Play.
@@ -8,15 +8,22 @@ from the driver-cache warm and never runs on Play.
 - Reads the exact recorded pipeline manifest for the title, cache identity and performance side.
 - Passes only that selection to VIctory's real `translate --cache --pipeline-selection` path.
 - Requires one regular shader archive (GTA VI: `Game/shaders.rpf`), rejects directories,
-  symlinks, empty files and anything above 1 GiB, and caps the process tree at 4,096 MB.
+  symlinked dump folders/archives, empty files and anything above 1 GiB, and caps the process
+  tree at 4,096 MB.
+- Rejects a manifest with an unknown schema version or a truncated first-pass key list rather
+  than silently prebuilding an incomplete selection.
 - Uses two workers normally, one after a memory-pressure warning, and stops at critical
   pressure. The runtime loads one shader archive, not the full catalogue.
-- Backs up `host-pipelines.bin`, `prebuilt-pipelines.txt` and any pending
-  `host-pipelines.next`, with SHA-256 verification, before starting.
-- Promotes the runtime's checksum-verified `host-pipelines.next` after a successful run; a
-  failed or cancelled run leaves it out of the next launch.
+- Backs up `host-pipelines.bin`, `prebuilt-pipelines.txt`, `early-pipelines.txt` and any
+  pending `host-pipelines.next`, with SHA-256 verification, before starting.
+- Settles a pre-existing pending library before measuring or launching it, so a prior run
+  cannot change `libraryBefore` mid-flight. Promotes the runtime's checksum-verified
+  `host-pipelines.next` after a successful run; a failed or cancelled run leaves it out of the
+  next launch.
 - Reports selected, matched, unmatched, already-prebuilt, loaded, newly-built, refused and
-  successful-key counts. The exact successful keys are in `prebuilt-pipelines.txt`.
+  successful-key counts. Successful keys are intersected with this exact manifest, so unrelated
+  pipelines in an older host library are not attributed to this run. A refused compute pipeline
+  is shown as PARTIAL success in the launcher, not as a failed run.
 
 ## GTA VI measurement
 
@@ -29,7 +36,9 @@ is 28,015 bytes.
 The prebuild took 36 s on the first live attempt, with peak RSS 703 MB and peak footprint
 1,306 MB. It ran with one worker because macOS reported warning-level pressure. A 5-key
 disposable run matched 5/5 and wrote a 500-byte library; repeating it reused all 5 without
-rebuilding.
+rebuilding. A later prepared launch wrote a 69,432-byte pending library; the rc.8 verification
+settled and promoted it from a verified backup, then reused all 847 keys (8.9 s, peak RSS
+1,018 MB, peak footprint 1,114 MB) with the same 2 refusals.
 
 ### Cold host library vs prepared (driver cache held warm)
 
@@ -49,6 +58,14 @@ Same title, profile, driver cache and 60-second launch length; menu/loading fram
 The prepared launch did **not** improve time-to-first-frame; it was 0.44 s slower in this
 single pair, which is within the noise of these menu runs. The lower peak footprint and
 pressure are observations, not a proven gameplay improvement. No gameplay FPS claim is made.
+
+## Changes since rc.7
+
+- Reject truncated/unknown-schema manifests and symlinked dump folders before launch.
+- Include `early-pipelines.txt` in the verified backup; settle an existing pending library
+  before `libraryBefore`.
+- Scope `successfulKeys` to the selected manifest and show a partial result as partial rather
+  than failed in the launcher.
 
 ## Limitations
 

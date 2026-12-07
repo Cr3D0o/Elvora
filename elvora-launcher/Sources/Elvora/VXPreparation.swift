@@ -234,15 +234,24 @@ extension AppModel {
             self.xboxVXPrebuildCancellation = nil
             switch outcome {
             case .prebuilt(let manifest, let result):
+                // A refusal is a real, expected outcome (the runtime cannot translate a compute
+                // pipeline), not a failed run. It stays visible as PARTIAL, not as an error.
+                let partialSuccess = result.completed && result.failure == nil
+                    && !result.succeeded && result.refused > 0
                 self.xboxVXPreparation = VXPreparationState(gameID: id,
-                                                            phase: result.succeeded ? .idle : .failed,
-                                                            message: result.failure,
+                                                            phase: result.succeeded || partialSuccess ? .idle : .failed,
+                                                            message: partialSuccess
+                                                                ? "Partial: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected pipeline(s) ready; \(result.refused) refused."
+                                                                : result.failure,
                                                             manifest: manifest,
                                                             result: self.currentVXWarmResult(gameID: id),
                                                             prebuild: result)
                 if result.succeeded {
                     self.show("VX host prebuild matched \(result.matchedKeys)/\(result.requestedKeys) key(s); \(result.newlyBuilt) newly built.",
                               symbol: "shippingbox")
+                } else if partialSuccess {
+                    self.show("VX host prebuild finished partially: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected ready, \(result.refused) refused.",
+                              symbol: "exclamationmark.triangle.fill")
                 } else {
                     self.show("VX host prebuild finished partially: \(result.failure ?? "the runtime did not complete")",
                               symbol: "exclamationmark.triangle.fill")

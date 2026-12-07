@@ -22,8 +22,12 @@ public enum VXPrebuildPolicy {
 
     static func packRoot(source: URL, fileManager: FileManager = .default) -> URL? {
         let folder = source.deletingLastPathComponent()
+        guard !isSymbolicLink(folder, fileManager: fileManager),
+              !isSymbolicLink(source, fileManager: fileManager) else { return nil }
+        let game = folder.appendingPathComponent("Game", isDirectory: true)
+        guard !isSymbolicLink(game, fileManager: fileManager) else { return nil }
         for archive in [folder.appendingPathComponent("shaders.rpf"),
-                        folder.appendingPathComponent("Game/shaders.rpf")] {
+                        game.appendingPathComponent("shaders.rpf")] {
             guard let values = try? archive.resourceValues(forKeys: [.isRegularFileKey,
                                                                       .isSymbolicLinkKey,
                                                                       .fileSizeKey]),
@@ -45,6 +49,12 @@ public enum VXPrebuildPolicy {
                                 cache: VXCacheState,
                                 mode: String,
                                 fileManager: FileManager = .default) throws -> Int64 {
+        guard manifest.version == VXManifest.schemaVersion else {
+            throw VXPrebuildError.manifestVersionUnsupported(manifest.version)
+        }
+        guard !manifest.truncated else {
+            throw VXPrebuildError.manifestTruncated
+        }
         guard manifest.identity == cache.identity.digest else {
             throw VXPrebuildError.manifestIdentityMismatch
         }
@@ -78,10 +88,20 @@ public enum VXPrebuildPolicy {
         let sourceFolder = source.deletingLastPathComponent().standardizedFileURL
         let archiveFolder = packRoot.deletingLastPathComponent().standardizedFileURL
         let gameFolder = sourceFolder.appendingPathComponent("Game", isDirectory: true)
+        guard !isSymbolicLink(source, fileManager: fileManager),
+              !isSymbolicLink(sourceFolder, fileManager: fileManager),
+              !isSymbolicLink(archiveFolder, fileManager: fileManager),
+              !isSymbolicLink(gameFolder, fileManager: fileManager) else {
+            throw VXPrebuildError.packSymlinkDirectory(packRoot.path)
+        }
         guard archiveFolder.path == sourceFolder.path || archiveFolder.path == gameFolder.path else {
             throw VXPrebuildError.packOutsideSource(packRoot.path)
         }
         return bytes
+    }
+
+    private static func isSymbolicLink(_ url: URL, fileManager: FileManager) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
     }
 
     public static func workers(pressureLevel: Int) -> Int {
@@ -115,7 +135,10 @@ public enum VXPrebuildError: LocalizedError, Equatable, Sendable {
     case packEmpty(String)
     case packTooLarge(Int64, Int64)
     case packOutsideSource(String)
+    case packSymlinkDirectory(String)
     case manifestIdentityMismatch
+    case manifestVersionUnsupported(Int)
+    case manifestTruncated
     case manifestModeMismatch(String, String)
     case manifestBuildMismatch(String, String)
     case backupVerificationFailed(String)
@@ -134,9 +157,15 @@ public enum VXPrebuildError: LocalizedError, Equatable, Sendable {
         case .packTooLarge(let bytes, let cap):
             return "The pack scope is \(bytes) bytes, above the \(cap) byte selected-prebuild cap for 8 GB."
         case .packOutsideSource(let path):
-            return "The pack root is not beside the original title executable: \(path)"
+            return "The pack root is not in the original title dump: \(path)"
+        case .packSymlinkDirectory(let path):
+            return "The pack root or one of its dump folders is a symbolic link; use the original dump: \(path)"
         case .manifestIdentityMismatch:
             return "The pipeline manifest belongs to a different cache identity."
+        case .manifestVersionUnsupported(let version):
+            return "The pipeline manifest schema version \(version) is not supported; record it again."
+        case .manifestTruncated:
+            return "The pipeline manifest was truncated at its first-pass key cap; record a complete manifest before prebuilding."
         case .manifestModeMismatch(let recorded, let requested):
             return "The pipeline manifest is for mode \(recorded), not \(requested)."
         case .manifestBuildMismatch(let recorded, let current):
@@ -406,12 +435,15 @@ public struct VXPrebuildBackup: Codable, Equatable, Sendable {
     public var hostLibrary: String?
     public var prebuiltIndex: String?
     public var pendingNext: String?
+    public var earlyPipelines: String?
     public var hostLibraryBytes: Int64?
     public var prebuiltIndexBytes: Int64?
     public var pendingNextBytes: Int64?
+    public var earlyPipelinesBytes: Int64?
     public var hostLibrarySHA256: String?
     public var prebuiltIndexSHA256: String?
     public var pendingNextSHA256: String?
+    public var earlyPipelinesSHA256: String?
     public var createdAt: Date
 }
 
@@ -426,12 +458,14 @@ public enum VXPrebuildBackupStore {
         do {
             try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
             var backup = VXPrebuildBackup(folder: folder.path, hostLibrary: nil,
-                                          prebuiltIndex: nil, pendingNext: nil,
+                                          prebuiltIndex: nil, pendingNext: nil, earlyPipelines: nil,
                                           hostLibraryBytes: nil, prebuiltIndexBytes: nil,
-                                          pendingNextBytes: nil, hostLibrarySHA256: nil,
-                                          prebuiltIndexSHA256: nil, pendingNextSHA256: nil,
+                                          pendingNextBytes: nil, earlyPipelinesBytes: nil,
+                                          hostLibrarySHA256: nil, prebuiltIndexSHA256: nil,
+                                          pendingNextSHA256: nil, earlyPipelinesSHA256: nil,
                                           createdAt: now)
-            let names = ["host-pipelines.bin", "prebuilt-pipelines.txt", "host-pipelines.next"]
+            let names = ["host-pipelines.bin", "prebuilt-pipelines.txt", "host-pipelines.next",
+                         "early-pipelines.txt"]
             for name in names {
                 let source = cache.appendingPathComponent("pipelines").appendingPathComponent(name)
                 guard fileManager.fileExists(atPath: source.path) else { continue }
@@ -452,6 +486,10 @@ public enum VXPrebuildBackupStore {
                     backup.prebuiltIndex = destination.path
                     backup.prebuiltIndexBytes = bytes
                     backup.prebuiltIndexSHA256 = digest
+                case "early-pipelines.txt":
+                    backup.earlyPipelines = destination.path
+                    backup.earlyPipelinesBytes = bytes
+                    backup.earlyPipelinesSHA256 = digest
                 default:
                     backup.pendingNext = destination.path
                     backup.pendingNextBytes = bytes

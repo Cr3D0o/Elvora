@@ -89,6 +89,27 @@ final class VXPrebuildTests: XCTestCase {
                                                            manifest: makeManifest(mode: "optimised"),
                                                            manifestURL: manifestURL,
                                                            cache: cache, mode: "checkout"))
+        let truncated = VXManifest(titleID: "XBXF944C", build: "1.0", identity: "identity",
+                                   mode: "checkout", sourceRunToken: "run",
+                                   keys: [String(repeating: "a", count: 32),
+                                          String(repeating: "b", count: 32),
+                                          String(repeating: "c", count: 32)], limit: 2)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: source,
+                                                           manifest: truncated,
+                                                           manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) { error in
+            XCTAssertEqual(error as? VXPrebuildError, .manifestTruncated)
+        }
+        let future = VXManifest(version: 99, titleID: "XBXF944C", build: "1.0", identity: "identity",
+                                mode: "checkout", sourceRunToken: "run",
+                                keys: [String(repeating: "a", count: 32),
+                                       String(repeating: "b", count: 32)])
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: source,
+                                                           manifest: future,
+                                                           manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) { error in
+            XCTAssertEqual(error as? VXPrebuildError, .manifestVersionUnsupported(99))
+        }
     }
 
     func testPackRootPrefersARealGameArchiveAndSkipsAStageSymlink() throws {
@@ -106,6 +127,24 @@ final class VXPrebuildTests: XCTestCase {
         try FileManager.default.removeItem(at: stage)
         try Data("PS\0\u{09}".utf8).write(to: stage)
         XCTAssertEqual(VXPrebuildPolicy.packRoot(source: source), stage)
+        try FileManager.default.removeItem(at: stage)
+
+        // A symlinked Game directory is a stage, not the original dump, even when the archive
+        // itself is a regular file behind that link.
+        let outside = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let outsidePack = outside.appendingPathComponent("shaders.rpf")
+        try Data("PS\0\u{09}".utf8).write(to: outsidePack)
+        try FileManager.default.removeItem(at: game)
+        try FileManager.default.createSymbolicLink(at: game, withDestinationURL: outside)
+        XCTAssertNil(VXPrebuildPolicy.packRoot(source: source))
+
+        // A symlinked Game/shaders.rpf is rejected as well.
+        try FileManager.default.removeItem(at: game)
+        try FileManager.default.createDirectory(at: game, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: game.appendingPathComponent("shaders.rpf"),
+                                                   withDestinationURL: outsidePack)
+        XCTAssertNil(VXPrebuildPolicy.packRoot(source: source))
     }
 
     func testPendingLibrarySealAndChecksumAreVerifiedBeforePromotion() throws {
@@ -174,15 +213,19 @@ final class VXPrebuildTests: XCTestCase {
         try Data("host-library".utf8).write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
         try Data("index".utf8).write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"))
         try Data("pending".utf8).write(to: pipelines.appendingPathComponent("host-pipelines.next"))
+        try Data("early-selection".utf8).write(to: pipelines.appendingPathComponent("early-pipelines.txt"))
         let manifest = makeManifest()
         let backup = try VXPrebuildBackupStore.make(cache: cache, manifest: manifest)
         XCTAssertEqual(backup.hostLibraryBytes, 12)
         XCTAssertEqual(backup.prebuiltIndexBytes, 5)
         XCTAssertEqual(backup.pendingNextBytes, 7)
+        XCTAssertEqual(backup.earlyPipelinesBytes, 15)
         XCTAssertNotNil(backup.pendingNext)
+        XCTAssertNotNil(backup.earlyPipelines)
         XCTAssertTrue(FileManager.default.fileExists(atPath: backup.hostLibrary ?? ""))
         XCTAssertTrue(FileManager.default.fileExists(atPath: backup.prebuiltIndex ?? ""))
         XCTAssertTrue(FileManager.default.fileExists(atPath: pipelines.appendingPathComponent("host-pipelines.bin").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: pipelines.appendingPathComponent("prebuilt-pipelines.txt").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pipelines.appendingPathComponent("early-pipelines.txt").path))
     }
 }
