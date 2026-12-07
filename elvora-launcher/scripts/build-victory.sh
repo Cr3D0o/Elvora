@@ -7,8 +7,8 @@
 #     VICTORY_SOURCE=/path/to/VIctory-macOS scripts/build-victory.sh
 #
 # The first build can take a while. Later Play launches verify the record and skip the runtime
-Cargo build. The source script must support VICTORY_BUILD_ONLY and VICTORY_RUNTIME_MANIFEST;
-an older external checkout is refused rather than launched.
+# Cargo build. The source script must support VICTORY_BUILD_ONLY and VICTORY_RUNTIME_MANIFEST;
+# an older external checkout is refused rather than launched.
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +20,8 @@ manifest="${VICTORY_RUNTIME_MANIFEST:-$source/target/elvora-victory-runtime.json
     echo "no VIctory source at $source (missing $script); set VICTORY_SOURCE" >&2
     exit 1
 }
-if ! grep -q 'VICTORY_BUILD_ONLY' "$script" || ! grep -q 'VICTORY_RUNTIME_MANIFEST' "$script"; then
+if ! grep -q 'VX_RUNTIME_MANIFEST_PROTOCOL=2' "$script" || \
+   ! grep -q 'VICTORY_BUILD_ONLY' "$script" || ! grep -q 'VICTORY_RUNTIME_MANIFEST' "$script"; then
     echo "$script does not support build-only/manifest mode; use the vendored checkout or update it first" >&2
     exit 1
 fi

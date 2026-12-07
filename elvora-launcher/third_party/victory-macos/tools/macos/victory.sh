@@ -8,6 +8,8 @@
 # link in ~/Library/Caches/victory-macos. Every checkout's setup points that
 # link at its own target/ (a fleet task's too), so it names whichever ran
 # setup last; only the build needs it.
+# VX_RUNTIME_MANIFEST_PROTOCOL=2 is the Elvora build-record contract. An older checkout
+# without this marker is refused by Elvora's build wrapper.
 # VICTORY_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
 # black-frame reports, frame capture and the other debugging switches).
 # VICTORY_HOST=metal (opt-in, #221) runs VIctory on its own D3D12 and DXGI on
