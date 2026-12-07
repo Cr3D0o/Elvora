@@ -32,6 +32,8 @@ extension AppModel {
         vxCaptureSampling = false
         vxCapturePeakResidentMB = nil
         vxCapturePeakSwapMB = nil
+        vxCapturePressureEvents = 0
+        vxCaptureWasUnderPressure = false
     }
 
     func sampleVXCapture(processIdentifier: Int32) {
@@ -52,6 +54,11 @@ extension AppModel {
             if let swap = sample.swapUsedMB {
                 self.vxCapturePeakSwapMB = max(self.vxCapturePeakSwapMB ?? 0, swap)
             }
+            let underPressure = sample.pressureLevel >= VXMemoryTelemetry.defaultPressureEventLevel
+            if underPressure, !self.vxCaptureWasUnderPressure {
+                self.vxCapturePressureEvents += 1
+            }
+            self.vxCaptureWasUnderPressure = underPressure
         }
     }
 

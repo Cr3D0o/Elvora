@@ -47,7 +47,8 @@ extension AppModel {
         let runCount = titleID.map { id in tuning.runs.filter { $0.titleID == id }.count } ?? tuning.runs.count
         rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VX tuning and A/B evidence",
                              detail: tuning.summary(titleID: titleID) + ". "
-                                 + tuning.abEvaluation(titleID: titleID).summary,
+                                 + tuning.abEvaluation(titleID: titleID).summary
+                                 + leverScreening(tuning.runs),
                              symbol: "memorychip", kind: .info("\(runCount) run(s)"), wraps: true))
         let sides: [(name: String, mode: VXPlay.PerformanceMode)] = [("Checkout default", .checkout),
                                                                      ("Optimised 8 GB ladder", .optimised)]
@@ -58,13 +59,13 @@ extension AppModel {
                                            selected: tuning.mode == "optimised" ? 1 : 0) { [weak self] index in
                                  self?.setVXPerformanceMode(sides[index].mode)
                              }, wraps: true))
-        let leverOptions = ["Automatic 8 GB bundle"] + VXMemoryLever.allCases.map(\.title)
+        let leverOptions = ["Automatic 8 GB bundle"] + VXMemoryLever.selectableCases.map(\.title)
         rows.append(PanelRow(id: "performance-vx-lever", title: "VX single memory lever (next launch)",
                              detail: "Opt in to exactly one documented memory switch over the checkout base. A candidate is kept only after comparable runs show lower RSS or pressure without a p50 regression; the automatic bundle remains the default. The next launch switches to the optimised side.",
                              symbol: "slider.horizontal.3",
                              kind: .choice(options: leverOptions,
-                                           selected: tuning.selectedLever.flatMap { VXMemoryLever.allCases.firstIndex(of: $0).map { $0 + 1 } } ?? 0) { [weak self] index in
-                                 self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.allCases[index - 1])
+                                           selected: tuning.selectedLever.flatMap { VXMemoryLever.selectableCases.firstIndex(of: $0).map { $0 + 1 } } ?? 0) { [weak self] index in
+                                 self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.selectableCases[index - 1])
                              }, wraps: true))
         rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VX low-detail draw experiment",
                              detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. On an M5 Air that cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is an experiment to compare, not a promised gain.",
@@ -116,7 +117,7 @@ extension AppModel {
         let log = xboxVX?.gameID == selectedGame?.id ? xboxVX?.log : nil
         let report = VXCache.report(cache: cache.layout.cacheURL,
                                     driver: cache.layout.driverCacheURL,
-                                    limit: 5_000,
+                                    limit: VXCacheRetention.identityBudgetFiles,
                                     libraryMapped: VXCache.libraryMapped(log: log))
         let pending: String
         switch currentVXCacheApplied {
@@ -184,7 +185,8 @@ extension AppModel {
             let memory = result.peakResidentMB.map { String(format: "; peak RSS %.0f MB", $0) } ?? ""
             let footprint = result.peakFootprintMB.map { String(format: "; footprint %.0f MB", $0) } ?? ""
             let pressure = result.pressureEvents.map { $0 > 0 ? "; \($0) pressure event(s)" : "; no pressure event" } ?? ""
-            warmDetail = "\(warmDetail) \(result.made) made, \(result.selectedKnownKeys) selected known, \(result.bad) bad\(refused) in \(String(format: "%.1f", result.durationSeconds)) s; driver cache \(growth); \(host); \(ttff)\(memory)\(footprint)\(pressure)."
+            let swap = result.peakSystemSwapUsedMB.map { "; peak system swap \($0) MB" } ?? ""
+            warmDetail = "\(warmDetail) \(result.made) made, \(result.selectedKnownKeys) selected known, \(result.bad) bad\(refused) in \(String(format: "%.1f", result.durationSeconds)) s; driver cache \(growth); \(host); \(ttff)\(memory)\(footprint)\(swap)\(pressure)."
         }
         rows.append(PanelRow(id: "performance-vx-warm",
                              title: warming ? "VX driver-cache warm running" : "Warm VX pipeline selection",
@@ -251,6 +253,15 @@ extension AppModel {
     func resetVXTuning() {
         VXTuningStore().reset()
         show("VX tuning reset; the next launch is the checkout default.", symbol: "arrow.counterclockwise")
+    }
+
+    private func leverScreening(_ runs: [VXABRun]) -> String {
+        let baseline = runs.filter { $0.isBaseline && $0.lever == nil }
+        let candidate = runs.filter { $0.lever != nil }
+        guard !candidate.isEmpty else { return "" }
+        let evaluation = VXSingleLeverAB.evaluate(baseline: baseline, candidate: candidate)
+        let reasons = evaluation.reasons.isEmpty ? "no blocking reason" : evaluation.reasons.joined(separator: "; ")
+        return " Single-lever screening: \(evaluation.verdict.rawValue), p50 \(String(format: "%+.1f", evaluation.p50DeltaPercent))%, \(reasons)."
     }
 
     private func latestComparison(in runs: [PerformanceRun]) -> PerformanceComparison? {

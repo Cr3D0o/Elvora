@@ -25,6 +25,14 @@ public enum VXWarmPolicy {
         VXMemoryControl.warmWorkers(pressureLevel: pressureLevel)
     }
 
+    /// A requested cap is additionally bounded to half of physical memory, so an 8 GB Mac cannot
+    /// be handed an 8 GB warm budget even by an explicit option. The floor stays 512 MB.
+    public static func memoryLimitMB(requested: Int, physicalMemoryBytes: UInt64) -> Int {
+        let physicalMB = Int(physicalMemoryBytes / 1_048_576)
+        let half = max(512, physicalMB / 2)
+        return min(max(512, requested), min(8_192, half))
+    }
+
     /// A warm is a heavy job: it needs a real selection and it must not silently warm the
     /// whole catalogue when a recording run produced too little.
     public static func validate(_ manifest: VXManifest) throws {
@@ -81,6 +89,7 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
     /// Rank 3 evidence. Optional so old warm records still decode.
     public var peakResidentMB: Double?
     public var peakFootprintMB: Double?
+    /// System-wide swap used at the peak sample; never a per-warm allocation charge.
     public var peakSwapUsedMB: Int?
     public var pressureEvents: Int?
     public var memorySamples: Int?
@@ -154,6 +163,9 @@ public struct VXWarmResult: Codable, Equatable, Sendable, Identifiable {
         self.memoryBudgetMB = memoryBudgetMB
         self.workerLimit = workerLimit
     }
+
+    /// The unambiguous name for the system-wide swap evidence above.
+    public var peakSystemSwapUsedMB: Int? { peakSwapUsedMB }
 
     public var driverCacheGrowthBytes: Int64? {
         guard let before = driverCacheBytesBefore, let after = driverCacheBytesAfter else { return nil }

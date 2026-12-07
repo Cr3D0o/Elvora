@@ -696,6 +696,8 @@ final class AppModel: ObservableObject {
     /// same memory evidence the capture already measured.
     var vxCapturePeakResidentMB: Double?
     var vxCapturePeakSwapMB: Int?
+    var vxCapturePressureEvents = 0
+    var vxCaptureWasUnderPressure = false
     /// Settings → Steam (SteamPanel.swift).
     @Published var steam = SteamState()
     /// How this launch came from Steam (set before the app starts, from the arguments).
@@ -4304,6 +4306,7 @@ final class AppModel: ObservableObject {
         let forcedStop = vxForcedStopToken == token
         let capturePeakResidentMB = vxCapturePeakResidentMB
         let capturePeakSwapMB = vxCapturePeakSwapMB
+        let capturePressureEvents = vxCapturePressureEvents
         Task.detached(priority: .utility) { [weak self] in
             let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
             // One parse of the runtime's frame report, reused by the summary and the governor.
@@ -4313,9 +4316,11 @@ final class AppModel: ObservableObject {
                 VXABRun(mode: mode, profile: profile, build: build, titleID: id,
                         durationSeconds: duration, summary: $0,
                         lever: plan.performance.tuning.lever?.rawValue,
+                        leverSwitches: Array(plan.performance.tuning.environment.keys).sorted(),
                         cacheIdentity: plan.cache?.identity.digest,
                         peakResidentMB: capturePeakResidentMB,
-                        peakSwapUsedMB: capturePeakSwapMB)
+                        peakSwapUsedMB: capturePeakSwapMB,
+                        pressureEvents: capturePressureEvents)
             }
             let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
             // The recording run is the only run allowed to archive a manifest. A forced stop,

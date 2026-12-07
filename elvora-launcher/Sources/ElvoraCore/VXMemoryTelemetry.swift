@@ -135,7 +135,11 @@ public struct VXMemorySampler: Equatable, Sendable {
     public private(set) var sampleCount = 0
     public private(set) var peakResidentMB: Double = 0
     public private(set) var peakFootprintMB: Double = 0
-    public private(set) var peakSwapUsedMB: Int = 0
+    /// Count of samples that actually carried a kernel physical-footprint value. A zero peak is
+    /// not evidence when this is zero.
+    public private(set) var footprintSamples = 0
+    /// System-wide swap, not a per-process charge.
+    public private(set) var peakSystemSwapUsedMB: Int = 0
     public private(set) var pressureEvents = 0
     public private(set) var highestPressureLevel = 0
     private var wasUnderPressure = false
@@ -147,8 +151,11 @@ public struct VXMemorySampler: Equatable, Sendable {
     public mutating func observe(_ snapshot: VXMemorySnapshot) {
         sampleCount += 1
         peakResidentMB = max(peakResidentMB, snapshot.residentMB)
-        peakFootprintMB = max(peakFootprintMB, snapshot.footprintMB ?? 0)
-        peakSwapUsedMB = max(peakSwapUsedMB, snapshot.swapUsedMB ?? 0)
+        if let footprint = snapshot.footprintMB {
+            footprintSamples += 1
+            peakFootprintMB = max(peakFootprintMB, footprint)
+        }
+        peakSystemSwapUsedMB = max(peakSystemSwapUsedMB, snapshot.swapUsedMB ?? 0)
         highestPressureLevel = max(highestPressureLevel, snapshot.pressureLevel)
         let underPressure = snapshot.pressureLevel >= VXMemoryTelemetry.defaultPressureEventLevel
         if underPressure, !wasUnderPressure { pressureEvents += 1 }
@@ -162,7 +169,7 @@ public struct VXMemorySampler: Equatable, Sendable {
     public var summary: String {
         var parts = [String(format: "peak RSS %.0f MB", peakResidentMB),
                      String(format: "peak footprint %.0f MB", peakFootprintMB)]
-        if peakSwapUsedMB > 0 { parts.append("peak swap \(peakSwapUsedMB) MB") }
+        if peakSystemSwapUsedMB > 0 { parts.append("peak system swap \(peakSystemSwapUsedMB) MB") }
         if pressureEvents > 0 { parts.append("\(pressureEvents) pressure event(s)") }
         return parts.joined(separator: " · ")
     }
@@ -178,15 +185,16 @@ public enum VXMemoryControl {
     /// lock if the process tree cannot be reaped.
     public static func shouldStop(_ sampler: VXMemorySampler,
                                   pressureLevel: Int,
-                                  startedUnderPressure: Bool = false) -> String? {
+                                  initialPressureLevel: Int) -> String? {
         if sampler.overBudget {
             return "The warm exceeded its \(sampler.budgetMB) MB memory budget (\(sampler.summary))."
         }
-        // Starting under pressure is handled by launching one worker. A transition into pressure
-        // after startup is different: the warm has already competed with the title, so stop it.
-        if !startedUnderPressure,
-           pressureLevel >= VXMemoryTelemetry.defaultPressureEventLevel,
-           sampler.sampleCount > 0 {
+        // Starting at warning pressure is handled by launching one worker. Any later increase
+        // (including warning to critical) or a first warning after a normal start stops the warm.
+        let startedNormal = initialPressureLevel < VXMemoryTelemetry.defaultPressureEventLevel
+        let escalated = pressureLevel > initialPressureLevel
+        if pressureLevel >= VXMemoryTelemetry.defaultPressureEventLevel,
+           sampler.sampleCount > 0, startedNormal || escalated {
             return "The warm crossed macOS memory-pressure level \(pressureLevel); it was stopped to protect the title."
         }
         return nil

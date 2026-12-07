@@ -38,7 +38,7 @@ final class VXMemoryTelemetryTests: XCTestCase {
         XCTAssertEqual(sampler.sampleCount, 3)
         XCTAssertEqual(sampler.peakResidentMB, 300)
         XCTAssertEqual(sampler.peakFootprintMB, 350)
-        XCTAssertEqual(sampler.peakSwapUsedMB, 600)
+        XCTAssertEqual(sampler.peakSystemSwapUsedMB, 600)
         XCTAssertEqual(sampler.pressureEvents, 1)
         XCTAssertEqual(sampler.highestPressureLevel, 4)
         XCTAssertFalse(sampler.overBudget)
@@ -52,7 +52,8 @@ final class VXMemoryTelemetryTests: XCTestCase {
         sampler.observe(VXMemorySnapshot(residentMB: 280, footprintMB: 305, cpuPercent: 0,
                                          processCount: 1, swapUsedMB: nil, pressureLevel: 1))
         XCTAssertTrue(sampler.overBudget)
-        XCTAssertNotNil(VXMemoryControl.shouldStop(sampler, pressureLevel: 1))
+        XCTAssertNotNil(VXMemoryControl.shouldStop(sampler, pressureLevel: 1,
+                                                   initialPressureLevel: 1))
     }
 
     func testPressureTransitionStopsButStartingUnderPressureDoesNot() {
@@ -60,11 +61,13 @@ final class VXMemoryTelemetryTests: XCTestCase {
         sampler.observe(VXMemorySnapshot(residentMB: 100, footprintMB: 100, cpuPercent: 0,
                                          processCount: 1, swapUsedMB: 0, pressureLevel: 1))
         XCTAssertNil(VXMemoryControl.shouldStop(sampler, pressureLevel: 1,
-                                                startedUnderPressure: false))
+                                                initialPressureLevel: 1))
         XCTAssertNotNil(VXMemoryControl.shouldStop(sampler, pressureLevel: 2,
-                                                   startedUnderPressure: false))
+                                                   initialPressureLevel: 1))
         XCTAssertNil(VXMemoryControl.shouldStop(sampler, pressureLevel: 2,
-                                                startedUnderPressure: true))
+                                                initialPressureLevel: 2))
+        XCTAssertNotNil(VXMemoryControl.shouldStop(sampler, pressureLevel: 4,
+                                                   initialPressureLevel: 2))
     }
 
     func testPressureCapsWarmWorkersAndDefaultBudgetIsExplicit() {
@@ -73,6 +76,10 @@ final class VXMemoryTelemetryTests: XCTestCase {
         XCTAssertEqual(VXMemoryControl.warmWorkers(pressureLevel: 4), 1)
         XCTAssertEqual(VXWarmPolicy.workers(pressureLevel: 2), 1)
         XCTAssertEqual(VXWarmPolicy.maximumWarmResidentMB, 4_096)
+        XCTAssertEqual(VXWarmPolicy.memoryLimitMB(requested: 8_192,
+                                                  physicalMemoryBytes: UInt64(8) << 30), 4_096)
+        XCTAssertEqual(VXWarmPolicy.memoryLimitMB(requested: 512,
+                                                  physicalMemoryBytes: UInt64(8) << 30), 512)
     }
 
     func testSingleLeverEvaluatorAcceptsOneMemoryWin() {
@@ -91,6 +98,31 @@ final class VXMemoryTelemetryTests: XCTestCase {
         XCTAssertEqual(evaluation.verdict, .candidateFaster)
         XCTAssertGreaterThan(evaluation.peakRSSDeltaPercent ?? 0, 9)
         XCTAssertEqual(evaluation.pressureDelta, 2)
+    }
+
+    func testSingleLeverEvaluatorRejectsPressureIncreaseAndMultiSwitchCandidate() {
+        let baseline = [VXABRun(mode: "checkout", profile: "checkout-default", build: "1",
+                                titleID: "gta", durationSeconds: 600, frames: 120,
+                                p50MS: 100, p95MS: 120, maxMS: 200, medianGPUMS: 10,
+                                draws: 100, peakResidentMB: 1_000, pressureEvents: 2)]
+        let worsePressure = [VXABRun(mode: "optimised", profile: "16gb", build: "1",
+                                     titleID: "gta", durationSeconds: 600, frames: 120,
+                                     p50MS: 99, p95MS: 119, maxMS: 198, medianGPUMS: 10,
+                                     draws: 100, lever: "idle-release",
+                                     leverSwitches: ["VICTORY_IDLE_RELEASE_S"],
+                                     peakResidentMB: 900, pressureEvents: 3)]
+        let pressureEvaluation = VXSingleLeverAB.evaluate(baseline: baseline,
+                                                          candidate: worsePressure)
+        XCTAssertEqual(pressureEvaluation.verdict, .invalid)
+        XCTAssertTrue(pressureEvaluation.reasons.contains { $0.contains("pressure increased") })
+
+        var twoSwitches = worsePressure
+        twoSwitches[0].pressureEvents = 0
+        twoSwitches[0].leverSwitches = ["VICTORY_IDLE_RELEASE_S", "VICTORY_WRITTEN_CACHE"]
+        let switchEvaluation = VXSingleLeverAB.evaluate(baseline: baseline,
+                                                        candidate: twoSwitches)
+        XCTAssertEqual(switchEvaluation.verdict, .invalid)
+        XCTAssertTrue(switchEvaluation.reasons.contains { $0.contains("exactly one environment switch") })
     }
 
     func testSingleLeverEvaluatorRejectsBundleAndFrameRegression() {

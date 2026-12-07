@@ -175,7 +175,7 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
                 "host_pipeline_built": result.hostPipelineBuilt,
                 "peak_resident_mb": result.peakResidentMB ?? NSNull(),
                 "peak_footprint_mb": result.peakFootprintMB ?? NSNull(),
-                "peak_swap_used_mb": result.peakSwapUsedMB ?? NSNull(),
+                "peak_system_swap_used_mb": result.peakSystemSwapUsedMB ?? NSNull(),
                 "pressure_events": result.pressureEvents ?? NSNull(),
                 "memory_samples": result.memorySamples ?? NSNull(),
                 "memory_budget_mb": result.memoryBudgetMB ?? NSNull(),
@@ -201,8 +201,9 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     let seconds = min(max(context.options.int("seconds") ?? 30, 5), 300)
     let lever: VXMemoryLever?
     if let raw = context.options.value("lever") {
-        guard let parsed = VXMemoryLever(rawValue: raw) else {
-            throw CLIError.invalidArguments("--lever must be one of " + VXMemoryLever.allCases.map(\.rawValue).joined(separator: ", "))
+        guard let parsed = VXMemoryLever(rawValue: raw),
+              VXMemoryLever.selectableCases.contains(parsed) else {
+            throw CLIError.invalidArguments("--lever must be one of " + VXMemoryLever.selectableCases.map(\.rawValue).joined(separator: ", "))
         }
         lever = parsed
     } else {

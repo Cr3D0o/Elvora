@@ -149,6 +149,11 @@ public enum VXMemoryLever: String, Codable, CaseIterable, Sendable, Identifiable
 
     public var id: String { rawValue }
 
+    /// Only levers that are both memory-specific and a single runtime switch are offered. The
+    /// rejected texture-heap, pressure-regressing shader-arena, render-scale and low-detail
+    /// experiments stay in the enum for evidence/tests but are not selectable in the app or CLI.
+    public static let selectableCases: [VXMemoryLever] = [.writtenCache, .idleRelease, .pipelineAhead]
+
     public var title: String {
         switch self {
         case .writtenCache: return "Written-pipeline cache"
@@ -164,9 +169,9 @@ public enum VXMemoryLever: String, Codable, CaseIterable, Sendable, Identifiable
     public var detail: String {
         switch self {
         case .writtenCache: return "Keep the table-UAV write analysis beside each translation instead of rebuilding it."
-        case .textureHeap: return "Use 16 MB texture heaps with no empty spare so whole heaps can be released."
+        case .textureHeap: return "Rejected in Rank 3: it raised peak RSS by 1.2 % and touched critical pressure on the 8 GB M3."
         case .idleRelease: return "Release an unused host texture copy after 30 seconds."
-        case .shaderArena: return "Use the 420 MiB shader-context arena instead of 900 MiB."
+        case .shaderArena: return "Tested in Rank 3: lower peak RSS but critical pressure appeared; an experimental trade-off, not a selected lever."
         case .pipelineAhead: return "Start a pipeline when the title sets it, not at its first draw."
         case .renderScale: return "Render at 0.5 and let the runtime upscale; a frame-pacing trade-off."
         case .lowDetail: return "Leave out CascadeShadows, HairStrand and VisHair at 0.5 scale; a visual trade-off."
@@ -233,6 +238,8 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var draws: Int
     /// Rank 3 evidence. Optional so old A/B files still decode.
     public var lever: String?
+    /// The environment keys a single-lever run actually set. Optional for older evidence.
+    public var leverSwitches: [String]?
     public var cacheIdentity: String?
     public var peakResidentMB: Double?
     public var peakFootprintMB: Double?
@@ -243,7 +250,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                 titleID: String? = nil, startedAt: Date = Date(), durationSeconds: Double? = nil,
                 frames: Int, p50MS: Double, p95MS: Double,
                 maxMS: Double, medianGPUMS: Double, draws: Int,
-                lever: String? = nil, cacheIdentity: String? = nil,
+                lever: String? = nil, leverSwitches: [String]? = nil, cacheIdentity: String? = nil,
                 peakResidentMB: Double? = nil, peakFootprintMB: Double? = nil,
                 peakSwapUsedMB: Int? = nil, pressureEvents: Int? = nil) {
         self.id = id
@@ -260,6 +267,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
         self.medianGPUMS = medianGPUMS
         self.draws = draws
         self.lever = lever
+        self.leverSwitches = leverSwitches
         self.cacheIdentity = cacheIdentity
         self.peakResidentMB = peakResidentMB
         self.peakFootprintMB = peakFootprintMB
@@ -270,7 +278,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public init(mode: String, profile: String, build: String, titleID: String? = nil,
                 startedAt: Date = Date(), durationSeconds: Double? = nil,
                 summary: VXFrameSummary, lever: String? = nil,
-                cacheIdentity: String? = nil, peakResidentMB: Double? = nil,
+                leverSwitches: [String]? = nil, cacheIdentity: String? = nil, peakResidentMB: Double? = nil,
                 peakFootprintMB: Double? = nil, peakSwapUsedMB: Int? = nil,
                 pressureEvents: Int? = nil) {
         self.init(mode: mode, profile: profile, build: build, titleID: titleID,
@@ -278,7 +286,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                   frames: summary.frames, p50MS: summary.medianFrameTimeMS,
                   p95MS: summary.p95FrameTimeMS, maxMS: summary.maxFrameTimeMS,
                   medianGPUMS: summary.medianGPUMS, draws: summary.medianDrawsPerFrame,
-                  lever: lever, cacheIdentity: cacheIdentity,
+                  lever: lever, leverSwitches: leverSwitches, cacheIdentity: cacheIdentity,
                   peakResidentMB: peakResidentMB, peakFootprintMB: peakFootprintMB,
                   peakSwapUsedMB: peakSwapUsedMB, pressureEvents: pressureEvents)
     }
@@ -632,15 +640,26 @@ public enum VXSingleLeverAB {
         var reasons: [String] = []
         let baselineLevers = Set(baseline.compactMap(\.lever).filter { !$0.isEmpty })
         let candidateLevers = Set(candidate.compactMap(\.lever).filter { !$0.isEmpty })
+        let baselineSwitches = Set(baseline.compactMap(\.leverSwitches).flatMap { $0 })
+        let candidateSwitches = Set(candidate.compactMap(\.leverSwitches).flatMap { $0 })
         if baseline.isEmpty || candidate.isEmpty { reasons.append("both sides need a run") }
         if !baselineLevers.isEmpty { reasons.append("baseline runs name a lever") }
+        if !baselineSwitches.isEmpty { reasons.append("baseline runs set a candidate switch") }
         if candidateLevers.count != 1 { reasons.append("candidate must name exactly one lever") }
+        if let switches = candidate.first?.leverSwitches, switches.count != 1 {
+            reasons.append("candidate must set exactly one environment switch")
+        }
         if let first = baseline.first {
             let mismatched = (baseline + candidate).contains { run in
                 run.build != first.build || run.titleID != first.titleID
                     || (run.cacheIdentity != nil && first.cacheIdentity != nil && run.cacheIdentity != first.cacheIdentity)
+                    || abs(run.draws - first.draws) > max(1, first.draws / 10)
+                    || abs(run.frames - first.frames) > max(1, first.frames / 10)
             }
-            if mismatched { reasons.append("build, title or cache identity differs") }
+            if mismatched { reasons.append("build, title, cache, draws or frame reports differ") }
+            if let short = (baseline + candidate).first(where: { ($0.durationSeconds ?? 60) < 60 }) {
+                reasons.append("run \(short.id.uuidString) is shorter than 60 seconds")
+            }
         }
         let baselineP50 = median(baseline.map(\.p50MS))
         let candidateP50 = median(candidate.map(\.p50MS))
@@ -659,6 +678,9 @@ public enum VXSingleLeverAB {
         }()
         if p50Delta < -maximumFrameRegressionPercent {
             reasons.append("p50 frame time regressed by \(String(format: "%.1f", -p50Delta))%")
+        }
+        if let pressureDelta, pressureDelta < 0 {
+            reasons.append("memory pressure increased by \(abs(pressureDelta)) event(s)")
         }
         let rssImproved = (rssDelta ?? 0) >= minimumRSSImprovementPercent
         let pressureImproved = (pressureDelta ?? 0) > 0

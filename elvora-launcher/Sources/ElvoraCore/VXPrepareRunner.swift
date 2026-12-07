@@ -73,12 +73,14 @@ public enum VXPrepareRunner {
                            limit: Int? = nil,
                            again: Bool = false,
                            memoryLimitMB: Int = VXWarmPolicy.maximumWarmResidentMB,
+                           physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
                            timeout: TimeInterval = VXPrepareRunner.defaultTimeout,
                            shouldCancel: @escaping () -> Bool = { false }) throws -> VXWarmResult {
         try VXWarmPolicy.validate(manifest)
         guard let cacheURL = activeCacheURL(plan) else { throw VXManifestError.cacheNotActive }
         let jobs = jobs.clamped(to: 1...VXWarmPolicy.maximumWorkers)
-        let memoryLimitMB = memoryLimitMB.clamped(to: 512...8_192)
+        let memoryLimitMB = VXWarmPolicy.memoryLimitMB(requested: memoryLimitMB,
+                                                       physicalMemoryBytes: physicalMemoryBytes)
         let limit = min(limit ?? VXWarmPolicy.limit(for: manifest), VXWarmPolicy.firstPassKeyLimit)
         let driver = driverCacheURL ?? plan.cache?.layout.driverCacheURL
 
@@ -110,7 +112,7 @@ public enum VXPrepareRunner {
         process.standardOutput = handle
         process.standardError = handle
         var failure: String?
-        let startedUnderPressure = VXMemoryTelemetry.pressureLevel() >= VXMemoryTelemetry.defaultPressureEventLevel
+        let initialPressureLevel = VXMemoryTelemetry.pressureLevel()
         var memory = VXMemorySampler(budgetMB: memoryLimitMB)
         do {
             try process.run()
@@ -129,7 +131,7 @@ public enum VXPrepareRunner {
                     nextMemorySample = Date().addingTimeInterval(1)
                     if let stop = VXMemoryControl.shouldStop(memory,
                                                               pressureLevel: VXMemoryTelemetry.pressureLevel(),
-                                                              startedUnderPressure: startedUnderPressure) {
+                                                              initialPressureLevel: initialPressureLevel) {
                         failure = stop
                         let survivor = terminateTree(process)
                         process.waitUntilExit()
@@ -172,6 +174,14 @@ public enum VXPrepareRunner {
         if let snapshot = VXMemoryTelemetry.sample(rootPID: process.processIdentifier) {
             memory.observe(snapshot)
         }
+        // A short or just-finished warm still has to obey the same final budget. Do not report
+        // success just because the process exited before the next one-second loop check.
+        if failure == nil,
+           let stop = VXMemoryControl.shouldStop(memory,
+                                                 pressureLevel: VXMemoryTelemetry.pressureLevel(),
+                                                 initialPressureLevel: initialPressureLevel) {
+            failure = stop + " The process had already exited."
+        }
         let finished = Date()
         // Make sure the log is flushed before parsing it.
         try? handle.synchronize()
@@ -180,7 +190,7 @@ public enum VXPrepareRunner {
         let after = VXCache.report(cache: cacheURL, driver: driver)
         let hostAfter = hostLibraryBytes(cacheURL)
         let status = process.terminationStatus
-        let succeeded = failure == nil && status == 0 && parsed?.completed == true
+        let succeeded = failure == nil && status == 0 && parsed?.completed == true && !memory.overBudget
         let result = VXWarmResult(
             manifestFingerprint: manifest.fingerprint,
             runtimeFingerprint: parsed?.runtimeFingerprint,
@@ -204,8 +214,8 @@ public enum VXPrepareRunner {
             completed: parsed?.completed == true,
             failure: failure ?? (status == 0 ? nil : "warm exited with status \(status)"),
             peakResidentMB: memory.sampleCount > 0 ? memory.peakResidentMB : nil,
-            peakFootprintMB: memory.sampleCount > 0 ? memory.peakFootprintMB : nil,
-            peakSwapUsedMB: memory.sampleCount > 0 ? memory.peakSwapUsedMB : nil,
+            peakFootprintMB: memory.footprintSamples > 0 ? memory.peakFootprintMB : nil,
+            peakSwapUsedMB: memory.sampleCount > 0 ? memory.peakSystemSwapUsedMB : nil,
             pressureEvents: memory.sampleCount > 0 ? memory.pressureEvents : nil,
             memorySamples: memory.sampleCount > 0 ? memory.sampleCount : nil,
             memoryBudgetMB: memory.budgetMB,

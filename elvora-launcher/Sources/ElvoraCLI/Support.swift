@@ -312,7 +312,7 @@ struct CLICommandSpec: Sendable {
               arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title with a recorded manifest")],
               options: [.init(name: "limit", takesValue: true, description: "selected keys to make (maximum 2,000)"),
                         .init(name: "jobs", takesValue: true, description: "warm workers (pressure-capped at one)"),
-                        .init(name: "memory-limit", takesValue: true, description: "warm process-tree budget in MB (512-8,192; default 4,096)"),
+                        .init(name: "memory-limit", takesValue: true, description: "warm process-tree budget in MB (512-8,192; capped at half physical RAM, 4,096 MB on 8 GB)"),
                         .init(name: "again", takesValue: false, description: "remake keys already recorded as done"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
@@ -320,7 +320,7 @@ struct CLICommandSpec: Sendable {
               usage: "performance play <game-id> [--seconds <n>] [--lever <name>] --yes",
               arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title")],
               options: [.init(name: "seconds", takesValue: true, description: "seconds to keep the title alive (default 30)"),
-                        .init(name: "lever", takesValue: true, description: "one memory lever: written-cache, texture-heap, idle-release, shader-arena, pipeline-ahead, render-scale, low-detail"),
+                        .init(name: "lever", takesValue: true, description: "one selectable memory lever: written-cache, idle-release, pipeline-ahead"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
 
