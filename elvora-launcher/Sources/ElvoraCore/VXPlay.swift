@@ -43,6 +43,10 @@ public enum VXPlay {
         public let source: URL?
         /// The per-title, per-identity cache placement and its Windows path.
         public let cache: VXCacheState?
+        /// False only while a fault-tracked title has no wide-store lists yet. That first run uses
+        /// the Wine prefix so the runtime can seed them; the next planning pass migrates them into
+        /// the identity cache and enables the placement.
+        public let cacheApplied: Bool
     }
 
     /// Which side of the VX A/B a run is on: the checkout's own defaults, or the candidate profile.
@@ -566,7 +570,30 @@ public enum VXPlay {
         }
         // The runtime's cache is app-owned and outside the Wine prefix. The data directory is
         // intentionally untouched: saves and profiles stay where the runtime put them.
-        VXLaunchEnvironment.apply(cache, to: &environment)
+        //
+        // Fault tracking reads `<cache>/wide` lists, but `victory.sh` deliberately skips making
+        // them when `VICTORY_CACHE_DIR` is set. A pre-identity prefix normally has them; copy them
+        // in. If none exist yet, leave the cache directory unset for this run so the runtime's own
+        // script can seed the prefix, and try again on the next planning pass.
+        var cacheApplied = true
+        let profileFile = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
+        if VXLaunchEnvironment.faultTrackingEnabled(profile: profileFile, environment: environment,
+                                                     fileManager: manager),
+           VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL, fileManager: manager) == 0 {
+            if let prefixPath = environment["WINEPREFIX"] {
+                VXLaunchEnvironment.migrateWideLists(prefix: URL(fileURLWithPath: prefixPath),
+                                                     to: cache.layout.cacheURL,
+                                                     fileManager: manager)
+            }
+            cacheApplied = VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL,
+                                                             fileManager: manager) > 0
+        }
+        if cacheApplied {
+            VXLaunchEnvironment.apply(cache, to: &environment)
+        } else {
+            // Do not leave an inherited path that would trigger the same skipped bootstrap.
+            environment.removeValue(forKey: "VICTORY_CACHE_DIR")
+        }
         try VXLaunchEnvironment.validate(cache, environment: environment)
         let quit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
         environment["VICTORY_QUIT_FILE"] = quit.path
@@ -592,7 +619,8 @@ public enum VXPlay {
                     runToken: UUID().uuidString,
                     titleID: titleID ?? cache.identity.titleID,
                     source: sourceURL,
-                    cache: cache)
+                    cache: cache,
+                    cacheApplied: cacheApplied)
     }
 
     /// The only way to prepare a Play: the dump is staged, then readiness and the plan are built

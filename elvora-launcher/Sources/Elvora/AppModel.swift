@@ -236,6 +236,8 @@ struct XboxVXState: Equatable {
     var tuning: String? = nil
     /// The cache identity and placement the run planned, kept after it stops for the panel.
     var cache: VXCacheState? = nil
+    /// False while the first fault-tracked run uses the prefix to seed wide-store lists.
+    var cacheApplied: Bool? = nil
 
     var isLive: Bool { phase == .starting || phase == .running || phase == .stopping }
 }
@@ -4196,7 +4198,8 @@ final class AppModel: ObservableObject {
                                                     status: T.text(.xboxPlayRunning), output: nil,
                                                     performance: session.plan.performance.summary,
                                                     log: session.plan.log,
-                                                    cache: session.plan.cache)
+                                                    cache: session.plan.cache,
+                                                    cacheApplied: session.plan.cacheApplied)
                 self.show(T.text(.xboxPlayRunning), symbol: "play.fill")
                 self.pollVX(id: id, session: session)
             case .failed(let message):
@@ -4403,6 +4406,13 @@ final class AppModel: ObservableObject {
         if let state = xboxVX, state.gameID == game.id, let cache = state.cache { return cache }
         if xboxVXReadinessGameID == game.id { return xboxVXReadiness?.cache }
         return nil
+    }
+
+    /// Whether the selected title's cache was actually applied, or the first fault-tracked run
+    /// is seeding its wide-store lists through the Wine prefix. Readiness alone cannot know.
+    var currentVXCacheApplied: Bool? {
+        guard let game = selectedGame, let state = xboxVX, state.gameID == game.id else { return nil }
+        return state.cacheApplied
     }
 
     /// Reads the runtime's prerequisites for the panel without launching it.

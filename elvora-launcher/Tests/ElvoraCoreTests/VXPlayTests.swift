@@ -130,7 +130,47 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(plan.environment["VICTORY_CACHE_DIR"], plan.cache?.layout.windowsCachePath)
         XCTAssertNil(plan.environment["VICTORY_DATA_DIR"])
         XCTAssertEqual(plan.cache?.layout.titleID, "game")
+        XCTAssertTrue(plan.cacheApplied)
         XCTAssertEqual(plan.source, game)
+    }
+
+    func testAFaultTrackedTitleWithoutWideListsLeavesTheCacheUnsetForTheFirstRun() throws {
+        try "VICTORY_FAULT_TRACKING=1\n".write(to: checkout.appendingPathComponent("tools/macos/sets/16gb.txt"),
+                                                atomically: true, encoding: .utf8)
+        let plan = try plan(environment: ["VICTORY_CACHE_DIR": "Z:\\stale"], titleID: "TITLE")
+        XCTAssertFalse(plan.cacheApplied)
+        XCTAssertNil(plan.environment["VICTORY_CACHE_DIR"])
+        XCTAssertEqual(plan.cache?.identity.titleID, "TITLE")
+    }
+
+    func testWideStoreListsAreMigratedFromThePrefixBeforeTheIdentityCacheIsApplied() throws {
+        try "VICTORY_FAULT_TRACKING=1\n".write(to: checkout.appendingPathComponent("tools/macos/sets/16gb.txt"),
+                                                atomically: true, encoding: .utf8)
+        let legacy = checkout.appendingPathComponent("target/wineprefix-play/drive_c/users/test/AppData/Local/victory/cache/wide",
+                                                     isDirectory: true)
+        try manager.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data().write(to: legacy.appendingPathComponent("b99f876b74d4a77f.txt"))
+
+        let plan = try plan(titleID: "TITLE")
+        XCTAssertTrue(plan.cacheApplied)
+        XCTAssertEqual(plan.environment["VICTORY_CACHE_DIR"], plan.cache?.layout.windowsCachePath)
+        let copied = try XCTUnwrap(plan.cache?.layout.cacheURL)
+            .appendingPathComponent("wide/b99f876b74d4a77f.txt")
+        XCTAssertTrue(manager.fileExists(atPath: copied.path))
+    }
+
+    func testAnIdentityCacheWithWideListsAppliesWithoutThePrefix() throws {
+        try "VICTORY_FAULT_TRACKING=1\n".write(to: checkout.appendingPathComponent("tools/macos/sets/16gb.txt"),
+                                                atomically: true, encoding: .utf8)
+        let first = try plan(titleID: "TITLE")
+        XCTAssertFalse(first.cacheApplied)
+        let wide = try XCTUnwrap(first.cache?.layout.cacheURL).appendingPathComponent("wide", isDirectory: true)
+        try manager.createDirectory(at: wide, withIntermediateDirectories: true)
+        try Data().write(to: wide.appendingPathComponent("b99f876b74d4a77f.txt"))
+
+        let second = try plan(titleID: "TITLE")
+        XCTAssertTrue(second.cacheApplied)
+        XCTAssertEqual(second.environment["VICTORY_CACHE_DIR"], second.cache?.layout.windowsCachePath)
     }
 
     func testThePlanCarriesTheRealTitleIdentityAndLeavesTheDataDirectoryAlone() throws {

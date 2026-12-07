@@ -38,13 +38,14 @@ extension AppModel {
                      symbol: "checkmark.shield", kind: .info("\(real.count) claimable sources"), wraps: true),
         ]
         let tuning = VXTuningStore().load()
-        let titleID = xboxVX?.cache?.identity.titleID
-            ?? xboxVXReadiness?.cache?.identity.titleID
-            ?? xboxVX?.gameID
+        // Scope the tuning row to the title the panel is showing. A stopped run of another title
+        // must not lend it its evidence.
+        let titleID = currentVXCache?.identity.titleID ?? selectedGame?.titleID
+        let runCount = titleID.map { id in tuning.runs.filter { $0.titleID == id }.count } ?? tuning.runs.count
         rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VX tuning and A/B evidence",
                              detail: tuning.summary(titleID: titleID) + ". "
                                  + tuning.abEvaluation(titleID: titleID).summary,
-                             symbol: "memorychip", kind: .info("\(tuning.runs.count) run(s)"), wraps: true))
+                             symbol: "memorychip", kind: .info("\(runCount) run(s)"), wraps: true))
         let sides: [(name: String, mode: VXPlay.PerformanceMode)] = [("Checkout default", .checkout),
                                                                      ("Optimised 8 GB ladder", .optimised)]
         rows.append(PanelRow(id: "performance-vx-mode", title: "VX performance side (next launch)",
@@ -101,12 +102,16 @@ extension AppModel {
                             detail: "No VX plan is recorded in this launcher session. The next Play keys its shader cache by title, build, runtime, profile and host under ~/Library/Caches/Elvora/Victory/<title>/<identity>/cache.",
                             symbol: "externaldrive", kind: .info("not planned"), wraps: true)
         }
+        let log = xboxVX?.gameID == selectedGame?.id ? xboxVX?.log : nil
         let report = VXCache.report(cache: cache.layout.cacheURL,
                                     driver: cache.layout.driverCacheURL,
                                     limit: 5_000,
-                                    libraryMapped: VXCache.libraryMapped(log: xboxVX?.log))
+                                    libraryMapped: VXCache.libraryMapped(log: log))
+        let pending = currentVXCacheApplied == false
+            ? "\nThis identity has no wide-store lists yet; this run uses the Wine prefix to seed them, and the cache starts on the next run."
+            : ""
         return PanelRow(id: "performance-vx-cache", title: "VX cache identity",
-                        detail: "\(cache.identity.short) · \(cache.layout.cacheURL.path)\n\(report.detail)\nQuarantine moves only this identity's cache into \(cache.layout.quarantineRoot.path); it never deletes it, touches the Wine prefix, saves or the shared D3DMetal cache.",
+                        detail: "\(cache.identity.short) · \(cache.layout.cacheURL.path)\n\(report.detail)\(pending)\nQuarantine moves only this identity's cache into \(cache.layout.quarantineRoot.path); it never deletes it, touches the Wine prefix, saves or the shared D3DMetal cache.",
                         symbol: "externaldrive",
                         kind: .action(destructive: false) { [weak self] in self?.quarantineVXCache() },
                         wraps: true)

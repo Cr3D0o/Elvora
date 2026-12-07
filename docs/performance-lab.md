@@ -125,11 +125,10 @@ instruction-budget probe, not a VX performance run.
 | ASTRIX Vision | Host-side post-capture frame generation; menu/loading measurements only |
 | Real GTA VI gameplay A/B | **None** |
 
-Focused checks during this change: `PerformanceLabTests` 30/30, `VXPlayTests` 28/28,
-`ConsoleEngineTests` 3/3, `ElvoraTests` 246 with 8 skipped and 0 failures, `CLITests` 19/19.
-The full `swift test` run on the committed tree passed 1,735 cases with 33 skipped; one unrelated
-`RemoteServerTests` socket test failed in that run (a bind conflict) and passed 18/18 when re-run
-alone.
+Focused checks for 0.8.3: the VX cache/play/performance suite passed 105/105, and the full
+`swift test` run passed with 0 failures (the opt-in VX integration and CI-only window tests were
+skipped). The cache report is read-only; the only write in the cache path is copying an existing
+prefix's wide-store lists into the new identity, so fault tracking keeps its Rosetta lists.
 
 The 8 GB M3 used for the earlier VX check is below the memory range VIctory's testers document.
 That makes it a setup/readiness machine, not a source of credible FPS claims.
