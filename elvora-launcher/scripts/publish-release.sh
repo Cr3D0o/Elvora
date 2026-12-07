@@ -102,6 +102,9 @@ if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null 2>&1
     exit 1
 fi
 
+if [ "$allow_dirty" -eq 1 ]; then
+    export ELVORA_ALLOW_DIRTY=1
+fi
 "$root/scripts/make-release.sh" "$version"
 
 scratch="$(mktemp -d)"

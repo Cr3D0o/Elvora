@@ -7,7 +7,8 @@
 #
 # The private key is .release/release-signing.key (or ELVORA_RELEASE_KEY; CONCORDIA_RELEASE_KEY still works); its public half
 # is release/release-signing.pub and Sources/ElvoraCore/ReleaseKeys.swift. To build and
-# publish in one step, use scripts/publish-release.sh.
+# publish in one step, use scripts/publish-release.sh. ELVORA_ALLOW_DIRTY=1 bypasses the clean-tree
+# guard for a documented throwaway test build.
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,10 +22,15 @@ if ! is_release_version "$version"; then
     echo "a release version looks like 0.1.1, not $version" >&2
     exit 2
 fi
-# BUILD-INFO records HEAD, so refuse to package uncommitted tracked or untracked files.
-if [ -n "$(git -C "$root" status --porcelain)" ]; then
-    echo "the working tree is not clean; commit or remove changes before building a release" >&2
-    exit 1
+# BUILD-INFO records HEAD, so refuse to package uncommitted tracked files or untracked source/tooling.
+# The publisher exports ELVORA_ALLOW_DIRTY=1 only for its documented throwaway test releases.
+if [ "${ELVORA_ALLOW_DIRTY:-0}" != 1 ]; then
+    dirty="$(git -C "$root" status --porcelain --untracked-files=no)"
+    untracked="$(git -C "$root" ls-files --others --exclude-standard)"
+    if [ -n "$dirty" ] || printf '%s\n' "$untracked" | grep -Eq '(^|/)(Sources|Tests|scripts|release)/'; then
+        echo "the working tree has uncommitted content; commit it before building a release" >&2
+        exit 1
+    fi
 fi
 
 key="${ELVORA_RELEASE_KEY:-${CONCORDIA_RELEASE_KEY:-$root/.release/release-signing.key}}"

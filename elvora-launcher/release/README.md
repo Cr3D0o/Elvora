@@ -32,7 +32,9 @@ assets and marks the release latest. Add `--notes notes.md` to replace the defau
 notes.
 
 Without `gh`, `scripts/make-release.sh 0.1.2` builds the same four files in
-`dist/releases/0.1.2/` for uploading by hand.
+`dist/releases/0.1.2/` for uploading by hand. It refuses uncommitted tracked files and untracked
+files under `Sources/`, `Tests/`, `scripts/` or `release/`; set `ELVORA_ALLOW_DIRTY=1` only for
+the throwaway test build described below.
 
 ## The signing key
 
@@ -61,6 +63,9 @@ Use a throwaway prerelease, which the stable updater ignores, then delete it:
 scripts/publish-release.sh 0.1.2 --prerelease --allow-dirty
 gh release delete v0.1.2 --cleanup-tag --yes
 ```
+
+`--allow-dirty` is passed through to `make-release.sh` as `ELVORA_ALLOW_DIRTY=1`; the release
+still records the current commit in `BUILD-INFO`, so never use it for a real release.
 
 ## Rotating a key
 

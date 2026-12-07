@@ -41,9 +41,9 @@ update path, or an owned-runtime selection is added. To test the owned build now
 - The external `~/Documents/VIctory-macOS` checkout is not modified by this release. Normal
   external-first launches do not use the vendored mouse implementation until that checkout
   receives the matching source update, or an explicit owned-runtime launch is used.
-- **Install rc.18 manually if you are running rc.17.** The updater in rc.17 and earlier does not
-  order `-rc.N` tags, so it will not offer rc.18 as an update. Download `Elvora-macOS.zip` from
-  this release page and replace the app yourself. This packaging refresh does not change the
-  updater.
+- **Install rc.18 manually if you are running rc.17 or earlier.** The updater in rc.18 and
+  earlier does not order `-rc.N` tags, so it will not offer a candidate as an update. Download
+  `Elvora-macOS.zip` from this release page and replace the app yourself. This packaging refresh
+  does not change the updater.
 - The app bundle was validated structurally, by version and by code signature; this packaging
   refresh was not launched as a GUI here.
