@@ -634,7 +634,7 @@ extension AppModel {
 
     // MARK: Play and trophies
 
-    static var machineModel: String {
+    nonisolated static var machineModel: String {
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
         var model = [CChar](repeating: 0, count: max(1, size))

@@ -256,7 +256,7 @@ private enum XboxArcaneOutcome: Sendable {
 
 /// A prepared ARCANE runtime session or the words of its failure, crossing back to the main actor.
 private enum XboxVXOutcome: Sendable {
-    case started(VXPlay.Session)
+    case started(VXPlay.Session, VXEvidenceBaseline)
     case failed(String)
 }
 
@@ -697,9 +697,18 @@ final class AppModel: ObservableObject {
     /// Peaks retained after the host capture is finished, so the settled A/B run can carry the
     /// same memory evidence the capture already measured.
     var vxCapturePeakResidentMB: Double?
+    var vxCapturePeakFootprintMB: Double?
     var vxCapturePeakSwapMB: Int?
     var vxCapturePressureEvents = 0
+    var vxCapturePeakPressureLevel = 0
+    var vxCaptureMemorySamples = 0
+    var vxCapturePeakCPUPercent: Double?
+    var vxCaptureCPUPercentSum = 0.0
+    var vxCaptureCPUSamples = 0
     var vxCaptureWasUnderPressure = false
+    /// Cache/manifest state read immediately before this run started, so a first cold run is not
+    /// relabelled warm by the cache it just wrote.
+    var vxEvidenceBaseline: VXEvidenceBaseline?
     /// Settings → Steam (SteamPanel.swift).
     @Published var steam = SteamState()
     /// How this launch came from Steam (set before the app starts, from the arguments).
@@ -4169,18 +4178,21 @@ final class AppModel: ObservableObject {
                 do {
                     // One owner for stage, readiness and plan: deciding the staging here once
                     // handed `plan` the nested dump it refuses, before any runtime log existed.
+                    let tuning = VXTuningStore().load()
                     let plan = try VXPlay.preparePlay(executable: executable,
-                                                     tuning: VXTuningStore().load(),
+                                                     tuning: tuning,
                                                      titleID: game.titleID,
                                                      build: game.version,
+                                                     scene: tuning.scene ?? .unknown,
                                                      recordPipelines: recordPipelines)
-                    return .started(try VXPlay.start(plan))
+                    let baseline = VXEvidenceCollector.baseline(plan: plan)
+                    return .started(try VXPlay.start(plan), baseline)
                 } catch {
                     return .failed((error as? VXPlay.Failure)?.message ?? error.localizedDescription)
                 }
             }.value
             guard let self else {
-                if case .started(let session) = outcome {
+                if case .started(let session, _) = outcome {
                     await Task.detached(priority: .userInitiated) {
                         _ = VXPlay.stop(session, timeout: 2)
                     }.value
@@ -4188,7 +4200,7 @@ final class AppModel: ObservableObject {
                 return
             }
             guard !Task.isCancelled, self.xboxVX?.gameID == id else {
-                if case .started(let session) = outcome {
+                if case .started(let session, _) = outcome {
                     let stopped = await Task.detached(priority: .userInitiated) {
                         VXPlay.stop(session, timeout: 2)
                     }.value
@@ -4204,8 +4216,9 @@ final class AppModel: ObservableObject {
             }
             self.xboxVXTask = nil
             switch outcome {
-            case .started(let session):
+            case .started(let session, let baseline):
                 self.xboxVXSession = session
+                self.vxEvidenceBaseline = baseline
                 self.startVXCapture(game: game, session: session)
                 self.vxTail = VXLogTail()
                 self.vxPollTick = 0
@@ -4307,19 +4320,81 @@ final class AppModel: ObservableObject {
         let recording = plan.recordPipelines
         let forcedStop = vxForcedStopToken == token
         let capturePeakResidentMB = vxCapturePeakResidentMB
+        let capturePeakFootprintMB = vxCapturePeakFootprintMB
         let capturePeakSwapMB = vxCapturePeakSwapMB
         let capturePressureEvents = vxCapturePressureEvents
+        let capturePeakPressureLevel = vxCapturePeakPressureLevel
+        let captureMemorySamples = vxCaptureMemorySamples
+        let capturePeakCPUPercent = vxCapturePeakCPUPercent
+        let captureCPUPercentSum = vxCaptureCPUPercentSum
+        let captureCPUSamples = vxCaptureCPUSamples
+        let baseline = vxEvidenceBaseline
         Task.detached(priority: .utility) { [weak self] in
             let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
             // One parse of the runtime's frame report, reused by the summary and the governor.
             let samples = VXFrameLog.samples(in: text)
-            let summary = VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames)
+            let summary = VXFrameLog.summarize(samples, warmupFrames: plan.warmupFrames)
             // Rank 5 evidence is parsed from the runtime's own summary line, never inferred from
             // the switch being on: a missing line means the runtime did no ahead work.
             let pipelineAhead = VXPipelineAheadEvidence.read(logText: text)
+            let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
             let aheadRequested = plan.pipelineAhead.enabled
                 || plan.performance.tuning.pipelineAhead
-            let run = summary.map {
+            // Pipeline counters are the runtime's own lines. Warm and prebuild job evidence is
+            // attached only when its manifest fingerprint is exactly the manifest this run used.
+            var pipeline = VXPipelineEvidence.read(logText: text) ?? VXPipelineEvidence()
+            let exactManifest = baseline?.manifest?.fingerprint
+            let warm = baseline?.warm.flatMap { result in
+                result.manifestFingerprint == exactManifest ? result : nil
+            }
+            let prebuild = baseline?.prebuild.flatMap { result in
+                result.manifestFingerprint == exactManifest ? result : nil
+            }
+            pipeline.attach(warm: warm, prebuild: prebuild)
+            let startup = VXStartupEvidence.read(log: log, logCreatedAt: created)
+            let system = VXSystemEvidence(
+                peakResidentMB: capturePeakResidentMB,
+                peakFootprintMB: capturePeakFootprintMB,
+                peakSystemSwapUsedMB: capturePeakSwapMB,
+                pressureEvents: capturePressureEvents,
+                peakPressureLevel: capturePeakPressureLevel,
+                memorySamples: captureMemorySamples,
+                meanHostCPUPercent: captureCPUSamples > 0
+                    ? captureCPUPercentSum / Double(captureCPUSamples) : nil,
+                peakHostCPUPercent: capturePeakCPUPercent,
+                cpuSamples: captureCPUSamples,
+                medianGPUTimeMS: summary?.medianGPUMS,
+                medianCopiesMBPerFrame: summary?.medianCopiesMBPerFrame,
+                medianTexturesMBPerFrame: summary?.medianTexturesMBPerFrame,
+                medianCopyBackMBPerFrame: summary?.medianCopiesBackMBPerFrame)
+            var limitations: [String] = []
+            if duration < VXABPolicy.minimumRunSeconds {
+                limitations.append(String(format: "Run was %.0f s, below the protocol's 600 s; it is history, not a five-run A/B sample.", duration))
+            }
+            if plan.scene == .unknown {
+                limitations.append("Scene was not recorded; comparisons that need a scene remain invalid.")
+            }
+            if !signals.isClean {
+                limitations.append("Run was not clean (out-of-memory, stopped queue, crash or a non-zero title exit); it is archived as evidence but excluded from the A/B history.")
+            }
+            let versions = VXEvidenceCollector.versions(
+                plan: plan, statusBuild: status.build,
+                appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+                machine: AppModel.machineModel)
+            let context = VXRunContext(
+                scene: plan.scene, cache: baseline?.cache, manifest: baseline?.manifest,
+                pipeline: pipeline.hasRuntimeCounters || warm != nil || prebuild != nil ? pipeline : nil,
+                startup: startup, system: system, versions: versions,
+                logPath: log.path,
+                optimisations: plan.performance.tuning.environment.merging([
+                    "VX_PERFORMANCE_MODE": plan.performance.mode.rawValue,
+                    "VX_GPU_BUDGET_MB": String(plan.performance.gpuBudgetMB),
+                ]) { current, _ in current },
+                tuningSummary: plan.performance.tuning.summary.isEmpty ? nil : plan.performance.tuning.summary,
+                frameSummary: summary, frameSamples: samples,
+                limitations: limitations)
+            var run = summary.map {
                 VXABRun(mode: mode, profile: profile, build: build, titleID: id,
                         durationSeconds: duration, summary: $0,
                         lever: plan.performance.tuning.lever?.rawValue,
@@ -4327,13 +4402,24 @@ final class AppModel: ObservableObject {
                             .map { "\($0.key)=\($0.value)" }.sorted(),
                         cacheIdentity: plan.cache?.identity.digest,
                         peakResidentMB: capturePeakResidentMB,
+                        peakFootprintMB: capturePeakFootprintMB,
                         peakSwapUsedMB: capturePeakSwapMB,
                         pressureEvents: capturePressureEvents,
                         pipelineAheadRequested: aheadRequested,
                         pipelineAheadStatus: plan.pipelineAhead.status.rawValue,
-                        pipelineAhead: pipelineAhead)
+                        pipelineAhead: pipelineAhead,
+                        context: context)
             }
-            let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
+            // The full document, including raw report windows, is archived before the compact
+            // 100-run tuning history is updated. A successful archive lets the tuning file drop
+            // the raw samples; a failed one keeps them so no measurement is lost.
+            var evidenceArchived = false
+            if let recorded = run {
+                evidenceArchived = (try? VXEvidenceArchive().record(recorded)) != nil
+                if evidenceArchived {
+                    run?.context?.frameSamples = nil
+                }
+            }
             // The recording run is the only run allowed to archive a manifest. A forced stop,
             // OOM or crash leaves the old manifest in place and reports why nothing changed.
             let archived: VXManifest?
@@ -4383,7 +4469,8 @@ final class AppModel: ObservableObject {
             }
             let state = updated ?? store.load()
             let note = Self.vxRunNote(state: state, summary: summary, titleID: id,
-                                      pipelineAhead: pipelineAhead)
+                                      pipelineAhead: pipelineAhead,
+                                      evidenceArchived: evidenceArchived)
             await MainActor.run { [weak self] in
                 guard let self, self.xboxVX?.gameID == id else { return }
                 self.xboxVX?.tuning = note
@@ -4412,12 +4499,21 @@ final class AppModel: ObservableObject {
     /// survives, and what the A/B still needs.
     nonisolated static func vxRunNote(state: VXTuningState, summary: VXFrameSummary?,
                                       titleID: String,
-                                      pipelineAhead: VXPipelineAheadEvidence? = nil) -> String {
+                                      pipelineAhead: VXPipelineAheadEvidence? = nil,
+                                      evidenceArchived: Bool = false) -> String {
         var parts: [String] = []
         if let summary {
-            parts.append(String(format: "This run: %d report lines, p50 %.1f ms (%.1f fps), p95 %.1f ms, %d draws.",
-                                summary.frames, summary.medianFrameTimeMS, summary.medianFPS,
-                                summary.p95FrameTimeMS, summary.medianDrawsPerFrame))
+            let dropped = summary.droppedPerFrameMedian.map { String(format: "%.2f/frame", $0) }
+                ?? "not reported"
+            parts.append(String(format: "This run: %d report windows after %d warm-up, p50 %.1f ms (%.1f fps), p95 %.1f ms, p99 %.1f ms, max %.1f ms, 1%% low %.1f fps, report CV %.1f%%, %d draws, dropped %@.",
+                                summary.frames, summary.skippedWarmupFrames,
+                                summary.medianFrameTimeMS, summary.medianFPS,
+                                summary.p95FrameTimeMS, summary.p99FrameTimeMS,
+                                summary.maxFrameTimeMS, summary.onePercentLowFPS,
+                                summary.frameTimeCVPercent, summary.medianDrawsPerFrame, dropped))
+            parts.append(evidenceArchived
+                ? "Raw evidence was archived with its scene, cache and manifest context."
+                : "Raw samples stayed in the compact tuning history because the evidence archive failed.")
         }
         if let pipelineAhead {
             parts.append("Pipeline ahead: \(pipelineAhead.summary).")

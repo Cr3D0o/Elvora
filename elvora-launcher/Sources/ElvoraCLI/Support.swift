@@ -172,11 +172,11 @@ struct ParsedArguments {
     var timeout: TimeInterval? { double("timeout") }
 
     private func valueFlag(_ name: String) -> Bool {
-        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code", "warmup", "seconds", "jobs", "lever", "memory-limit"].contains(name)
+        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code", "warmup", "seconds", "jobs", "lever", "memory-limit", "scene"].contains(name)
     }
 
     private func boolFlag(_ name: String) -> Bool {
-        ["json", "quiet", "verbose", "no-color", "summary", "detailed", "yes", "dry-run", "follow", "app", "start-app", "background", "installed", "help", "version", "hidden", "allow-all", "run", "download", "again"].contains(name)
+        ["json", "quiet", "verbose", "no-color", "summary", "detailed", "yes", "dry-run", "follow", "app", "start-app", "background", "installed", "help", "version", "hidden", "allow-all", "run", "download", "again", "vx"].contains(name)
     }
 }
 
@@ -288,12 +288,25 @@ struct CLICommandSpec: Sendable {
               arguments: [.init(name: "game-id", type: "string", required: true, description: "stable game ID or title ID")],
               readOnly: false, requiresGUI: true, experimental: true, implemented: false),
 
-        .init(name: "performance list", summary: "List real or imported performance-lab runs and their evidence state.", usage: "performance list [--detailed]",
-              options: [CLICommandSpec.detailedOption], readOnly: true),
-        .init(name: "performance compare", summary: "Compare three-or-more recorded runs from two profiles.", usage: "performance compare <before-profile> <after-profile>",
-              arguments: [.init(name: "before-profile", type: "string", required: true, description: "baseline profile, usually checkout-default"),
-                          .init(name: "after-profile", type: "string", required: true, description: "candidate profile, such as 16gb")],
+        .init(name: "performance list", summary: "List real or imported performance-lab runs, or VORTEX evidence runs with --vx.", usage: "performance list [--detailed] [--vx]",
+              options: [CLICommandSpec.detailedOption,
+                        .init(name: "vx", takesValue: false, description: "list VORTEX evidence runs and their metrics instead of PerformanceStore runs")],
               readOnly: true),
+        .init(name: "performance compare", summary: "Compare three-or-more recorded runs from two profiles, or two VORTEX evidence runs with --vx.",
+              usage: "performance compare <before-profile> <after-profile> [--vx]",
+              arguments: [.init(name: "before-profile", type: "string", required: true, description: "baseline profile, or a VORTEX run ID with --vx"),
+                          .init(name: "after-profile", type: "string", required: true, description: "candidate profile, or a VORTEX run ID with --vx")],
+              options: [.init(name: "vx", takesValue: false, description: "treat both arguments as VORTEX evidence run IDs")],
+              readOnly: true),
+        .init(name: "performance inspect", summary: "Inspect one VORTEX evidence run, including raw report windows and limitations.",
+              usage: "performance inspect <run-id>",
+              arguments: [.init(name: "run-id", type: "string", required: true, description: "VORTEX evidence run UUID or unique prefix")],
+              readOnly: true),
+        .init(name: "performance export", summary: "Write one complete VORTEX evidence document as structured JSON.",
+              usage: "performance export <run-id> --file <path>",
+              arguments: [.init(name: "run-id", type: "string", required: true, description: "VORTEX evidence run UUID or unique prefix")],
+              options: [.init(name: "file", takesValue: true, description: "destination .json file")],
+              readOnly: false, modifies: true),
         .init(name: "performance frames", summary: "Summarize the host frame lines a finished VORTEX log carries, without recording a run.", usage: "performance frames <log>",
               arguments: [.init(name: "log", type: "path", required: true, description: "finished VIctory runtime log")],
               options: [.init(name: "warmup", takesValue: true, description: "frames to drop before summarising (default \(VXFrameLog.defaultWarmupFrames))")],
@@ -324,10 +337,11 @@ struct CLICommandSpec: Sendable {
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
         .init(name: "performance play", summary: "Launch a VORTEX title without recording, then read its first-frame and warm evidence.",
-              usage: "performance play <game-id> [--seconds <n>] [--lever <name>] --yes",
+              usage: "performance play <game-id> [--seconds <n>] [--lever <name>] [--scene <scene>] --yes",
               arguments: [.init(name: "game-id", type: "string", required: true, description: "installed Xbox title")],
               options: [.init(name: "seconds", takesValue: true, description: "seconds to keep the title alive (default 30)"),
                         .init(name: "lever", takesValue: true, description: "one selectable memory lever: written-cache, idle-release, pipeline-ahead"),
+                        .init(name: "scene", takesValue: true, description: "gameplay, menu, loading, benchmark, other or unknown"),
                         CLICommandSpec.yesOption],
               readOnly: false, modifies: true, confirmation: true),
 

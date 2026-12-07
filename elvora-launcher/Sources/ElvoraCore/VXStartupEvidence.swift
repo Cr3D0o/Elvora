@@ -5,7 +5,7 @@ import Foundation
 /// These are counts reported by the runtime, not estimates: `started` is a worker beginning a
 /// compile, `completed` is a made host pipeline, and `reused` is a pipeline skipped because the
 /// host prebuild already holds it. A missing or older summary line leaves the evidence nil.
-public struct VXPipelineAheadEvidence: Equatable, Sendable {
+public struct VXPipelineAheadEvidence: Codable, Equatable, Sendable {
     public var admitted: Int
     public var started: Int
     public var completed: Int
@@ -121,12 +121,21 @@ public struct VXPipelineAheadEvidence: Equatable, Sendable {
 /// immediately before the script starts, so the first timestamp minus that creation time is the
 /// startup interval the user actually waited through. Nothing is estimated: a log without the
 /// timestamped line has no time-to-first-frame.
-public struct VXStartupEvidence: Equatable, Sendable {
+public struct VXStartupEvidence: Codable, Equatable, Sendable {
     public let timeToFirstFrameSeconds: Double
     public let firstFrameTimesMS: [Double]
     public let firstFrameAt: Date
     /// Present only when the runtime printed a pipeline-ahead summary.
     public let pipelineAhead: VXPipelineAheadEvidence?
+
+    /// The p95 startup offset from the first ten timestamped frames. The runtime only prints
+    /// `frame presented` at powers of two, so this is startup evidence, not pacing data.
+    public var firstFrameP95MS: Double? {
+        guard !firstFrameTimesMS.isEmpty else { return nil }
+        let sorted = firstFrameTimesMS.sorted()
+        let rank = Int((0.95 * Double(sorted.count)).rounded(.up)) - 1
+        return sorted[min(max(rank, 0), sorted.count - 1)]
+    }
 
     public init(timeToFirstFrameSeconds: Double, firstFrameTimesMS: [Double], firstFrameAt: Date,
                 pipelineAhead: VXPipelineAheadEvidence? = nil) {

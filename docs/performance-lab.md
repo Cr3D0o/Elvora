@@ -48,13 +48,23 @@ expose the same evidence from the CLI; import copies a JSON run produced by an e
 without changing its source.
 
 `elvora performance frames <log>` reads the runtime's own host frame report out of a finished
-VORTEX log (`N fps, M ms/frame (...)`, with its preparing and GPU shares), drops the first five frames
-(`--warmup <n>` changes that) and reports nearest-rank p50/p95/max plus median preparing time, GPU
-time and draws.
+VORTEX log (`N fps, M ms/frame (...)`, with its preparing and GPU shares), drops the configured
+warm-up report windows (`--warmup <n>`, default five) and reports nearest-rank p50/p95/p99/min/max,
+1%-low FPS, report-window standard deviation/CV, dropped draws, streaming counters, median
+preparing time, GPU time and draws. Percentiles are over the runtime's five-second aggregate
+windows, not presented frames; the basis is in every report.
 It records nothing and refuses a log without a frame report; a log's numbers do not become a
 claimable GTA VI run by themselves. A log whose frame lines are all inside the warm-up is refused
 with its line count, not reported as a log without frames, and frame lines without a positive frame
 time are counted in `unmeasurable_frames` instead of being dropped silently.
+
+Rank 6 adds the unified evidence document and the scene/cache gates. The full format, panel/CLI
+surfaces, example JSON and limitations are in
+[`rank6-performance-evidence.md`](rank6-performance-evidence.md). In short: the GUI records each
+launch's frame, pipeline, system, startup, cache/manifest, version and optimisation evidence;
+`performance list --vx`, `performance inspect`, `performance compare --vx` and
+`performance export` expose it; and a run without a recorded scene or cache state cannot enter a
+profile comparison.
 
 VORTEX also records a small **partial host capture** for each launch: once every six seconds it sums
 the CPU% and resident memory of the shell/Wine/title process tree under the launch PID. It is

@@ -14,9 +14,9 @@ extension AppModel {
             engine: engine,
             titleID: game.titleID,
             gameBuild: game.version,
-            scene: "live-launch",
+            scene: session.plan.scene.rawValue,
             input: "launcher",
-            machine: ProcessInfo.processInfo.hostName,
+            machine: AppModel.machineModel,
             os: ProcessInfo.processInfo.operatingSystemVersionString)
         let provenance = PerformanceProvenance(
             captureID: session.plan.runToken,
@@ -31,8 +31,14 @@ extension AppModel {
         vxCaptureStarted = Date()
         vxCaptureSampling = false
         vxCapturePeakResidentMB = nil
+        vxCapturePeakFootprintMB = nil
         vxCapturePeakSwapMB = nil
         vxCapturePressureEvents = 0
+        vxCapturePeakPressureLevel = 0
+        vxCaptureMemorySamples = 0
+        vxCapturePeakCPUPercent = nil
+        vxCaptureCPUPercentSum = 0
+        vxCaptureCPUSamples = 0
         vxCaptureWasUnderPressure = false
     }
 
@@ -51,9 +57,17 @@ extension AppModel {
                            swapMB: Double(sample.swapUsedMB ?? 0))
             self.vxCapture = capture
             self.vxCapturePeakResidentMB = max(self.vxCapturePeakResidentMB ?? 0, sample.residentMB)
+            if let footprint = sample.footprintMB {
+                self.vxCapturePeakFootprintMB = max(self.vxCapturePeakFootprintMB ?? 0, footprint)
+            }
             if let swap = sample.swapUsedMB {
                 self.vxCapturePeakSwapMB = max(self.vxCapturePeakSwapMB ?? 0, swap)
             }
+            self.vxCaptureMemorySamples += 1
+            self.vxCapturePeakPressureLevel = max(self.vxCapturePeakPressureLevel, sample.pressureLevel)
+            self.vxCaptureCPUPercentSum += sample.cpuPercent
+            self.vxCaptureCPUSamples += 1
+            self.vxCapturePeakCPUPercent = max(self.vxCapturePeakCPUPercent ?? 0, sample.cpuPercent)
             let underPressure = sample.pressureLevel >= VXMemoryTelemetry.defaultPressureEventLevel
             if underPressure, !self.vxCaptureWasUnderPressure {
                 self.vxCapturePressureEvents += 1
@@ -68,6 +82,7 @@ extension AppModel {
         let peakSwap = capture.samples.map(\.swapMB).max().map { Int($0) }
         if let peakResident { vxCapturePeakResidentMB = max(vxCapturePeakResidentMB ?? 0, peakResident) }
         if let peakSwap { vxCapturePeakSwapMB = max(vxCapturePeakSwapMB ?? 0, peakSwap) }
+        vxCaptureMemorySamples = max(vxCaptureMemorySamples, capture.samples.count)
         vxCapture = nil
         vxCaptureStarted = nil
         vxCaptureSampling = false

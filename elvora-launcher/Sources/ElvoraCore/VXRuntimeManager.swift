@@ -120,6 +120,15 @@ public enum VXRuntimeManager {
     /// Inspect a prebuilt runtime without launching it. This is intentionally conservative:
     /// a missing or malformed record, a changed source worktree, a replaced executable, or a
     /// symlink means the normal build path is used.
+    /// The build record as written, without re-hashing the runtime. Use this only for evidence
+    /// attached to a run that already passed the verified launch path; it is not a substitute for
+    /// `inspect` before launching.
+    public static func recordedManifest(root: URL) -> VXRuntimeManifest? {
+        let url = manifestURL(root: root)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(VXRuntimeManifest.self, from: data)
+    }
+
     public static func inspect(root: URL,
                                expectedHost: String? = nil,
                                expectedDiagnostics: Bool = false,

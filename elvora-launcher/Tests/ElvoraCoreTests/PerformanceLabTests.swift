@@ -261,6 +261,10 @@ final class PerformanceLabTests: XCTestCase {
         XCTAssertEqual(sample.preparingMS, 0.8)
         XCTAssertEqual(sample.gpuMS, 7.7)
         XCTAssertEqual(sample.drawsPerFrame, 11)
+        XCTAssertEqual(sample.droppedPerFrame, 0)
+        XCTAssertEqual(sample.copiesMBPerFrame, 1.6)
+        XCTAssertEqual(sample.texturesMBPerFrame, 0.0)
+        XCTAssertEqual(sample.copiesBackMBPerFrame, 0.0)
     }
 
     func testALogWithoutAFrameReportYieldsNoSamples() {
@@ -400,8 +404,8 @@ final class PerformanceLabTests: XCTestCase {
         }
         let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.report,
-                       "4 frames (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · max 40.00 ms · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame")
-        XCTAssertEqual(summary.fields.count, 10)
+                       "4 report window(s) (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · p99 40.00 ms · max 40.00 ms · 1% low 25.0 fps · report CV 44.7% · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame · dropped not reported")
+        XCTAssertEqual(summary.fields.count, 30)
         XCTAssertEqual(summary.fields["p95_frame_time_ms"] as? Double, 40)
         XCTAssertEqual(summary.fields["median_draws_per_frame"] as? Int, 9)
         XCTAssertNil(summary.fields["log"])

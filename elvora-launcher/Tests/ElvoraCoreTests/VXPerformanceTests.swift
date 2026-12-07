@@ -200,7 +200,10 @@ final class VXPerformanceTests: XCTestCase {
                 build: build, titleID: titleID,
                 startedAt: Date(timeIntervalSince1970: 1_800_000_000 + seconds),
                 durationSeconds: duration, frames: frames, p50MS: p50, p95MS: p50 * 1.1,
-                maxMS: p50 * 1.3, medianGPUMS: p50 * 0.6, draws: draws)
+                maxMS: p50 * 1.3, medianGPUMS: p50 * 0.6, draws: draws,
+                context: VXRunContext(scene: .gameplay,
+                                      cache: VXCacheEvidence(state: .warm, bytes: 1, files: 1,
+                                                             capturedAt: Date(timeIntervalSince1970: 1_800_000_000))))
     }
 
     private func runs(_ mode: String, _ values: [Double], draws: Int = 4_800,
@@ -589,7 +592,8 @@ final class VXPerformanceTests: XCTestCase {
         var state = VXTuningState(gpuBudgetMB: 3_072, renderScale: 0.5,
                                   renderScaleReferenceP50: 98, pressureEvents: 1,
                                   ramLow: 0.2, ramFree: 0.26, lastRunAt: Date(timeIntervalSince1970: 1_800_000_000),
-                                  lowDetail: true, ladderEnabled: true, mode: "optimised")
+                                  lowDetail: true, ladderEnabled: true, mode: "optimised",
+                                  scene: .gameplay, warmupFrames: 12)
         state.record(run("optimised", p50: 290))
         try store.save(state)
         XCTAssertEqual(store.load(), state)
@@ -602,6 +606,8 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertFalse(decoded.resolutionLocked)
         XCTAssertFalse(decoded.ceilingProbe)
         XCTAssertFalse(decoded.resolutionGovernorEnabled)
+        XCTAssertNil(decoded.scene)
+        XCTAssertEqual(decoded.warmupFrames, VXFrameLog.defaultWarmupFrames)
     }
 
     func testAStoredBudgetBelowTheFloorIsRaisedWhenRead() throws {

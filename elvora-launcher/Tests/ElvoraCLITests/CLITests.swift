@@ -36,6 +36,10 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(try CLICommandSpec.match(["diagnostics"]).spec.name, "diagnostics health")
         XCTAssertEqual(try CLICommandSpec.match(["compatibility", "report", "PPSA00001"]).spec.name, "compatibility check")
         XCTAssertEqual(try CLICommandSpec.match(["performance", "compare", "checkout-default", "16gb"]).spec.name, "performance compare")
+        XCTAssertEqual(try CLICommandSpec.match(["performance", "compare", "run-a", "run-b", "--vx"]).spec.name, "performance compare")
+        XCTAssertEqual(try CLICommandSpec.match(["performance", "inspect", "run-a"]).spec.name, "performance inspect")
+        XCTAssertEqual(try CLICommandSpec.match(["performance", "export", "run-a", "--file", "/tmp/run.json"]).spec.name, "performance export")
+        XCTAssertEqual(try CLICommandSpec.match(["performance", "list", "--vx"]).spec.name, "performance list")
     }
 
     func testUnknownCommandIsInvalidArguments() {

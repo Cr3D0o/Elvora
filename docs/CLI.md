@@ -141,12 +141,25 @@ Performance evidence is inspectable without inventing numbers:
 ```sh
 elvora performance list --json
 elvora performance compare checkout-default 16gb --json
+elvora performance list --vx --json
+elvora performance inspect <run-id> --json
+elvora performance compare <before-run-id> <after-run-id> --vx --json
+elvora performance export <run-id> --file /tmp/vortex-run.json
 elvora performance frames ~/Library/Logs/Elvora/Victory/run.log --warmup 5
 elvora performance import ~/run.json --yes
 ```
 
 `performance frames` reads the frame lines a finished VORTEX session log already carries and reports
-nearest-rank percentiles; it records nothing and refuses a log without a frame report.
+nearest-rank p50/p95/p99/min/max, 1%-low, report-window CV, dropped draws and streaming counters;
+it records nothing and refuses a log without a frame report. The percentiles are over the runtime's
+five-second aggregate report windows, not individual frames.
+
+`--vx` reads the launcher's unified VORTEX evidence: the run's scene, cache state and manifest
+fingerprint, frame/pipeline/system/startup counters, exact versions, enabled optimisation switches
+and raw report windows. `performance inspect` and `performance export` write the same schema-1
+`elvora.vx-performance-evidence` document. A two-run comparison is descriptive, never claimable,
+and exits 1 for a regression or an inconclusive pair. Full details are in
+[`rank6-performance-evidence.md`](rank6-performance-evidence.md).
 
 `performance import` copies a `PerformanceRun` JSON document into Application Support; the run's
 own `source` and `provenance` fields are preserved. A comparison stays inconclusive unless both

@@ -2,6 +2,9 @@ import XCTest
 @testable import ElvoraCore
 
 final class VXMemoryTelemetryTests: XCTestCase {
+    private let evidenceContext = VXRunContext(
+        scene: .gameplay,
+        cache: VXCacheEvidence(state: .warm, bytes: 1, files: 1))
     func testTreeParseSumsOnlyDescendantsAndFootprint() {
         let output = """
         100 1 5.0 204800
@@ -86,14 +89,15 @@ final class VXMemoryTelemetryTests: XCTestCase {
         let baseline = (0..<3).map { _ -> VXABRun in
             VXABRun(mode: "checkout", profile: "checkout-default", build: "1", titleID: "gta",
                     frames: 120, p50MS: 100, p95MS: 120, maxMS: 200,
-                    medianGPUMS: 10, draws: 100, peakResidentMB: 1_000, pressureEvents: 2)
+                    medianGPUMS: 10, draws: 100, peakResidentMB: 1_000, pressureEvents: 2,
+                    context: evidenceContext)
         }
         let candidate = (0..<3).map { _ -> VXABRun in
             VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta",
                     frames: 120, p50MS: 99, p95MS: 119, maxMS: 198,
                     medianGPUMS: 10, draws: 100, lever: "idle-release",
                     leverSwitches: ["VICTORY_IDLE_RELEASE_S=30"],
-                    peakResidentMB: 900, pressureEvents: 0)
+                    peakResidentMB: 900, pressureEvents: 0, context: evidenceContext)
         }
         let evaluation = VXSingleLeverAB.evaluate(baseline: baseline, candidate: candidate)
         XCTAssertEqual(evaluation.verdict, .candidateFaster)
@@ -105,13 +109,15 @@ final class VXMemoryTelemetryTests: XCTestCase {
         let baseline = [VXABRun(mode: "checkout", profile: "checkout-default", build: "1",
                                 titleID: "gta", durationSeconds: 600, frames: 120,
                                 p50MS: 100, p95MS: 120, maxMS: 200, medianGPUMS: 10,
-                                draws: 100, peakResidentMB: 1_000, pressureEvents: 2)]
+                                draws: 100, peakResidentMB: 1_000, pressureEvents: 2,
+                                context: evidenceContext)]
         let worsePressure = [VXABRun(mode: "optimised", profile: "16gb", build: "1",
                                      titleID: "gta", durationSeconds: 600, frames: 120,
                                      p50MS: 99, p95MS: 119, maxMS: 198, medianGPUMS: 10,
                                      draws: 100, lever: "idle-release",
                                      leverSwitches: ["VICTORY_IDLE_RELEASE_S=30"],
-                                     peakResidentMB: 900, pressureEvents: 3)]
+                                     peakResidentMB: 900, pressureEvents: 3,
+                                     context: evidenceContext)]
         let pressureEvaluation = VXSingleLeverAB.evaluate(baseline: baseline,
                                                           candidate: worsePressure)
         XCTAssertEqual(pressureEvaluation.verdict, .invalid)
@@ -138,11 +144,12 @@ final class VXMemoryTelemetryTests: XCTestCase {
         let baseline = [VXABRun(mode: "checkout", profile: "checkout-default", build: "1",
                                 titleID: "gta", frames: 120, p50MS: 100, p95MS: 120,
                                 maxMS: 200, medianGPUMS: 10, draws: 100,
-                                peakResidentMB: 1_000, pressureEvents: 2)]
+                                peakResidentMB: 1_000, pressureEvents: 2,
+                                context: evidenceContext)]
         let bundle = [VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta",
                               frames: 120, p50MS: 99, p95MS: 119, maxMS: 198,
                               medianGPUMS: 10, draws: 100,
-                              peakResidentMB: 800, pressureEvents: 0)]
+                              peakResidentMB: 800, pressureEvents: 0, context: evidenceContext)]
         let bundleEvaluation = VXSingleLeverAB.evaluate(baseline: baseline, candidate: bundle)
         XCTAssertEqual(bundleEvaluation.verdict, .invalid)
         XCTAssertTrue(bundleEvaluation.reasons.contains { $0.contains("exactly one lever") })
@@ -152,7 +159,7 @@ final class VXMemoryTelemetryTests: XCTestCase {
                     frames: 120, p50MS: 110, p95MS: 130, maxMS: 210,
                     medianGPUMS: 10, draws: 100, lever: "idle-release",
                     leverSwitches: ["VICTORY_IDLE_RELEASE_S=30"],
-                    peakResidentMB: 900, pressureEvents: 0)
+                    peakResidentMB: 900, pressureEvents: 0, context: evidenceContext)
         }
         let regression = VXSingleLeverAB.evaluate(baseline: baseline, candidate: slower)
         XCTAssertEqual(regression.verdict, .invalid)

@@ -403,6 +403,10 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var pipelineAheadAheadWaits: Int?
     public var pipelineAheadAheadWaitMS: Double?
     public var pipelineAheadSummary: String?
+    /// The full evidence beside the compact A/B row: scene, cache/manifest association, pipeline
+    /// counters, startup, system samples, exact versions, raw report windows and limitations.
+    /// Optional so files written before Rank 6 still decode.
+    public var context: VXRunContext?
 
     public init(id: UUID = UUID(), mode: String, profile: String, build: String,
                 titleID: String? = nil, startedAt: Date = Date(), durationSeconds: Double? = nil,
@@ -418,7 +422,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                 pipelineAheadPaused: Int? = nil, pipelineAheadFirstUseCold: Int? = nil,
                 pipelineAheadFirstUseWaits: Int? = nil, pipelineAheadAheadReady: Int? = nil,
                 pipelineAheadAheadWaits: Int? = nil, pipelineAheadAheadWaitMS: Double? = nil,
-                pipelineAheadSummary: String? = nil) {
+                pipelineAheadSummary: String? = nil, context: VXRunContext? = nil) {
         self.id = id
         self.mode = mode
         self.profile = profile
@@ -454,6 +458,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
         self.pipelineAheadAheadWaits = pipelineAheadAheadWaits
         self.pipelineAheadAheadWaitMS = pipelineAheadAheadWaitMS
         self.pipelineAheadSummary = pipelineAheadSummary
+        self.context = context
     }
 
     public init(mode: String, profile: String, build: String, titleID: String? = nil,
@@ -463,7 +468,8 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                 peakFootprintMB: Double? = nil, peakSwapUsedMB: Int? = nil,
                 pressureEvents: Int? = nil, pipelineAheadRequested: Bool? = nil,
                 pipelineAheadStatus: String? = nil,
-                pipelineAhead: VXPipelineAheadEvidence? = nil) {
+                pipelineAhead: VXPipelineAheadEvidence? = nil,
+                context: VXRunContext? = nil) {
         self.init(mode: mode, profile: profile, build: build, titleID: titleID,
                   startedAt: startedAt, durationSeconds: durationSeconds,
                   frames: summary.frames, p50MS: summary.medianFrameTimeMS,
@@ -486,7 +492,8 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
                   pipelineAheadAheadReady: pipelineAhead?.aheadReadyFirstUse,
                   pipelineAheadAheadWaits: pipelineAhead?.aheadWaits,
                   pipelineAheadAheadWaitMS: pipelineAhead?.aheadWaitMS,
-                  pipelineAheadSummary: pipelineAhead?.summary)
+                  pipelineAheadSummary: pipelineAhead?.summary,
+                  context: context)
     }
 
     /// The optimised side, including its low-detail variant. A no-draws ceiling probe is a
@@ -494,6 +501,31 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     public var isCandidate: Bool { mode.hasPrefix("optimised") && !mode.contains("ceiling") }
     public var isBaseline: Bool { mode == "checkout" }
     public var isLowDetail: Bool { mode.contains("lowdetail") }
+
+    /// Which evidence model this run belongs to. The A/B verdicts remain separate; this is only a
+    /// display label.
+    public var evidenceKind: VXEvidenceKind {
+        if mode.contains("ceiling") { return .diagnostic }
+        if lever != nil { return .singleLeverAB }
+        return .profileAB
+    }
+    public var scene: VXScene? { context?.scene }
+    public var cacheState: VXCacheCondition? { context?.cache?.state }
+    public var manifestFingerprint: String? { context?.manifest?.fingerprint }
+    public var p99MS: Double? { context?.frameSummary?.p99FrameTimeMS }
+    public var medianFPS: Double { p50MS > 0 ? 1_000 / p50MS : 0 }
+    public var onePercentLowFPS: Double? { context?.frameSummary?.onePercentLowFPS }
+    public var timeToFirstFrameSeconds: Double? { context?.startup?.timeToFirstFrameSeconds }
+    public var warmState: String? {
+        guard let warm = context?.pipeline?.warmCompleted else { return nil }
+        return warm ? "completed" : "partial"
+    }
+}
+
+public enum VXEvidenceKind: String, Codable, Sendable {
+    case profileAB = "profile-ab"
+    case singleLeverAB = "single-lever-ab"
+    case diagnostic
 }
 
 public enum VXABVerdict: String, Codable, Sendable {
@@ -510,11 +542,21 @@ public struct VXABEvaluation: Equatable, Sendable {
     public var candidateRuns: Int
     public var requiredRuns: Int
     public var p50DeltaPercent: Double
+    /// Optional because p99, memory and startup evidence is new Rank 6 data. A missing value is
+    /// reported as unavailable rather than invented.
+    public var p99DeltaPercent: Double? = nil
+    public var peakRSSDeltaPercent: Double? = nil
+    public var startupDeltaPercent: Double? = nil
+    public var scene: VXScene? = nil
+    public var cacheState: VXCacheCondition? = nil
     /// The bootstrap 95 % interval of the p50 difference, in percent. Zero-width until both
     /// sides have at least one run.
     public var intervalLowPercent: Double
     public var intervalHighPercent: Double
     public var reasons: [String]
+    /// Non-fatal measurement caveats (for example a missing GPU sampler). A warning never turns a
+    /// valid verdict into an invalid one; a reason does.
+    public var warnings: [String] = []
 
     public var summary: String {
         switch verdict {
@@ -532,8 +574,20 @@ public struct VXABEvaluation: Equatable, Sendable {
             case .candidateSlower: label = "optimised is slower"
             default: label = "no measured difference"
             }
-            return "\(label): median frame time \(delta)% (95 % interval \(interval)%, "
-                + "\(baselineRuns) checkout vs \(candidateRuns) optimised runs)."
+            var detail = "\(label): median frame time \(delta)% (95 % interval \(interval)%, "
+                + "\(baselineRuns) checkout vs \(candidateRuns) optimised runs"
+            if let p99DeltaPercent {
+                detail += String(format: ", p99 %+.1f%%", p99DeltaPercent)
+            }
+            if let peakRSSDeltaPercent {
+                detail += String(format: ", peak RSS %+.1f%%", peakRSSDeltaPercent)
+            }
+            if let startupDeltaPercent {
+                detail += String(format: ", TTFF %+.1f%%", startupDeltaPercent)
+            }
+            detail += ")."
+            if !warnings.isEmpty { detail += " " + warnings.joined(separator: "; ") + "." }
+            return detail
         }
     }
 }
@@ -591,11 +645,28 @@ public enum VXABPolicy {
                                   reasons: [])
         }
         var reasons: [String] = []
+        var warnings: [String] = []
         let all = baseline + candidate
         // The checkout side is the untouched control. It can never have run with the prepared
         // pipeline-ahead gate enabled; a run that did is not a valid baseline.
         if baseline.contains(where: { $0.pipelineAheadStatus == "enabled" }) {
             reasons.append("a checkout run had pipeline-ahead enabled")
+        }
+        // A cold run compiles and creates pipelines that a warm run reuses. Comparing one to the
+        // other measures the cache state, not the profile, so the two are never pooled.
+        let cacheStates = Set(all.compactMap(\.cacheState))
+        if all.contains(where: { $0.cacheState == nil }) {
+            reasons.append("cache state was not recorded for every run")
+        } else if cacheStates.count > 1 {
+            reasons.append("cache states differ (\(cacheStates.map(\.rawValue).sorted().joined(separator: ", "))); compare like for like")
+        }
+        // Draw counts remain a workload proxy, but a recorded scene is the direct evidence. An
+        // unrecorded scene is not silently treated as gameplay.
+        let scenes = Set(all.compactMap(\.scene).filter(\.isKnown))
+        if all.contains(where: { $0.scene == nil || $0.scene?.isKnown != true }) {
+            reasons.append("scene was not recorded for every run (gameplay, menu, loading or other)")
+        } else if scenes.count > 1 {
+            reasons.append("scenes differ (\(scenes.map(\.rawValue).sorted().joined(separator: ", "))); the runs are not comparable")
         }
         if all.contains(where: { $0.frames < minimumFramesPerRun }) {
             reasons.append("a run has fewer than \(minimumFramesPerRun) measured report lines")
@@ -638,7 +709,7 @@ public enum VXABPolicy {
             return VXABEvaluation(verdict: .invalid, baselineRuns: baseline.count,
                                   candidateRuns: candidate.count, requiredRuns: required,
                                   p50DeltaPercent: 0, intervalLowPercent: 0, intervalHighPercent: 0,
-                                  reasons: reasons)
+                                  reasons: reasons, warnings: warnings)
         }
 
         let baselineP50 = baseline.map(\.p50MS)
@@ -646,6 +717,35 @@ public enum VXABPolicy {
         let baseMedian = median(baselineP50)
         let candidateMedian = median(candidateP50)
         let delta = baseMedian > 0 ? (candidateMedian - baseMedian) / baseMedian * 100 : 0
+        let baselineP99 = baseline.compactMap(\.p99MS)
+        let candidateP99 = candidate.compactMap(\.p99MS)
+        let p99Delta: Double? = {
+            guard !baselineP99.isEmpty, !candidateP99.isEmpty else { return nil }
+            let base = median(baselineP99)
+            let candidate = median(candidateP99)
+            guard base > 0 else { return nil }
+            return (candidate - base) / base * 100
+        }()
+        let baselineRSS = baseline.compactMap(\.peakResidentMB)
+        let candidateRSS = candidate.compactMap(\.peakResidentMB)
+        let rssDelta: Double? = {
+            guard let base = baselineRSS.max(), base > 0, let candidate = candidateRSS.max() else { return nil }
+            return (candidate - base) / base * 100
+        }()
+        let baselineStartup = baseline.compactMap(\.timeToFirstFrameSeconds)
+        let candidateStartup = candidate.compactMap(\.timeToFirstFrameSeconds)
+        let startupDelta: Double? = {
+            guard !baselineStartup.isEmpty, !candidateStartup.isEmpty else { return nil }
+            let base = median(baselineStartup)
+            guard base > 0 else { return nil }
+            return (median(candidateStartup) - base) / base * 100
+        }()
+        if p99Delta == nil {
+            warnings.append("p99 is unavailable for both sides; the verdict uses p50 only")
+        }
+        if all.contains(where: { $0.context?.system?.gpuUtilizationPercent == nil }) {
+            warnings.append("GPU utilisation was not measured; GPU time per report window is separate evidence")
+        }
         let interval = bootstrapInterval(baselineP50, candidateP50)
         let verdict: VXABVerdict
         if interval.low <= 0, interval.high >= 0 {
@@ -659,8 +759,11 @@ public enum VXABPolicy {
         }
         return VXABEvaluation(verdict: verdict, baselineRuns: baseline.count,
                               candidateRuns: candidate.count, requiredRuns: required,
-                              p50DeltaPercent: delta, intervalLowPercent: interval.low,
-                              intervalHighPercent: interval.high, reasons: [])
+                              p50DeltaPercent: delta, p99DeltaPercent: p99Delta,
+                              peakRSSDeltaPercent: rssDelta, startupDeltaPercent: startupDelta,
+                              scene: scenes.first, cacheState: cacheStates.first,
+                              intervalLowPercent: interval.low,
+                              intervalHighPercent: interval.high, reasons: [], warnings: warnings)
     }
 
     /// Resamples each side's run medians, 2,000 times with a fixed seed, so the same evidence
@@ -848,6 +951,19 @@ public enum VXSingleLeverAB {
 
     public static func evaluate(baseline: [VXABRun], candidate: [VXABRun]) -> VXSingleLeverEvaluation {
         var reasons: [String] = []
+        let all = baseline + candidate
+        let cacheStates = Set(all.compactMap(\.cacheState))
+        if all.contains(where: { $0.cacheState == nil }) {
+            reasons.append("cache state was not recorded for every run")
+        } else if cacheStates.count > 1 {
+            reasons.append("cache states differ; a cold run cannot be compared with a warm one")
+        }
+        let scenes = Set(all.compactMap(\.scene).filter(\.isKnown))
+        if all.contains(where: { $0.scene == nil || $0.scene?.isKnown != true }) {
+            reasons.append("scene was not recorded for every run")
+        } else if scenes.count > 1 {
+            reasons.append("scenes differ; the runs are not comparable")
+        }
         let baselineLevers = Set(baseline.compactMap(\.lever).filter { !$0.isEmpty })
         let candidateLevers = Set(candidate.compactMap(\.lever).filter { !$0.isEmpty })
         if baseline.isEmpty || candidate.isEmpty { reasons.append("both sides need a run") }
@@ -954,6 +1070,13 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     public var pipelineAheadEnabled: Bool
     /// The opt-in single-memory-lever experiment for the next launch. Nil keeps the bundle.
     public var selectedLever: VXMemoryLever?
+    /// The scene the next run measures. It is deliberately not inferred: an unrecorded scene stays
+    /// unknown and A/B comparisons that need a scene remain invalid until the user chooses one.
+    public var scene: VXScene?
+    /// How many of the runtime's five-second report windows are excluded as warm-up before the
+    /// summary is computed. The default is five reports (25 s); it is persisted so a run can be
+    /// reproduced with the same exclusion and every report states the count.
+    public var warmupFrames: Int
     public var runs: [VXABRun]
     public var lastRunAt: Date?
 
@@ -963,7 +1086,9 @@ public struct VXTuningState: Codable, Equatable, Sendable {
                 ramFree: Double? = nil, runs: [VXABRun] = [], lastRunAt: Date? = nil,
                 lowDetail: Bool = false, ladderEnabled: Bool = false, mode: String? = nil,
                 ceilingProbe: Bool = false, resolutionGovernorEnabled: Bool = false,
-                pipelineAheadEnabled: Bool = false, selectedLever: VXMemoryLever? = nil) {
+                pipelineAheadEnabled: Bool = false, selectedLever: VXMemoryLever? = nil,
+                scene: VXScene? = nil,
+                warmupFrames: Int = VXFrameLog.defaultWarmupFrames) {
         // 2,048 MB is documented to stop this title; an older state or a hand-edited file is
         // raised to the safe floor before it can ever reach a launch.
         self.gpuBudgetMB = gpuBudgetMB.map { max(VXGPUBudgetLadder.floor, $0) }
@@ -983,6 +1108,8 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         self.resolutionGovernorEnabled = resolutionGovernorEnabled
         self.pipelineAheadEnabled = pipelineAheadEnabled
         self.selectedLever = selectedLever
+        self.scene = scene
+        self.warmupFrames = max(0, warmupFrames)
     }
 
     public static let none = VXTuningState()
@@ -991,7 +1118,8 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case gpuBudgetMB, renderScale, renderScaleReferenceP50, resolutionLocked, cleanRuns,
              pressureEvents, ramLow, ramFree, runs, lastRunAt, lowDetail, ladderEnabled, mode,
-             ceilingProbe, resolutionGovernorEnabled, pipelineAheadEnabled, selectedLever
+             ceilingProbe, resolutionGovernorEnabled, pipelineAheadEnabled, selectedLever, scene,
+             warmupFrames
     }
 
     // A file written by an older build misses the fields that came later; each missing field
@@ -1015,6 +1143,9 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         resolutionGovernorEnabled = try values.decodeIfPresent(Bool.self, forKey: .resolutionGovernorEnabled) ?? false
         pipelineAheadEnabled = try values.decodeIfPresent(Bool.self, forKey: .pipelineAheadEnabled) ?? false
         selectedLever = try values.decodeIfPresent(VXMemoryLever.self, forKey: .selectedLever)
+        scene = try values.decodeIfPresent(VXScene.self, forKey: .scene)
+        warmupFrames = max(0, try values.decodeIfPresent(Int.self, forKey: .warmupFrames)
+            ?? VXFrameLog.defaultWarmupFrames)
         if let budget = gpuBudgetMB, budget < VXGPUBudgetLadder.floor {
             gpuBudgetMB = VXGPUBudgetLadder.floor
         }
@@ -1125,6 +1256,7 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         if resolutionGovernorEnabled { parts.append("render-scale governor on") }
         if ladderEnabled { parts.append("GPU budget ladder on") }
         if pipelineAheadEnabled { parts.append("pipeline ahead on (experimental)") }
+        if let scene { parts.append("scene \(scene.rawValue)") }
         let relevant = titleID.map { id in runs.filter { $0.titleID == id } } ?? runs
         let checkout = relevant.filter(\.isBaseline).count
         let candidate = relevant.filter(\.isCandidate).count
@@ -1260,7 +1392,7 @@ public enum VXStorage {
 
 /// The state the panel shows for one identity. It is deliberately evidence, not a speed claim:
 /// a warm cache only means the pipeline records exist, not that a run is faster.
-public enum VXCacheCondition: String, CaseIterable, Sendable {
+public enum VXCacheCondition: String, Codable, CaseIterable, Hashable, Sendable {
     case cold, recorded, warm, partial, stale
 }
 

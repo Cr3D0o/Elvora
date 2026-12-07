@@ -43,6 +43,12 @@ public enum VXPlay {
         /// The title's real ID when the caller knows it; the cache context falls back to the
         /// source folder name when it does not.
         public let titleID: String?
+        /// What the user says this run measures. Elvora never infers gameplay from a frame rate or
+        /// a log tail; an unset scene stays `.unknown` and cannot become an A/B claim.
+        public let scene: VXScene
+        /// How many runtime report windows the evidence summary excludes as warm-up. The same
+        /// value is reported with the run so its summary can be reproduced.
+        public let warmupFrames: Int
         /// The untouched source executable. `game` may be a symlink stage for a nested dump.
         public let source: URL?
         /// The per-title, per-identity cache placement and its Windows path.
@@ -510,6 +516,7 @@ public enum VXPlay {
                             titleID: String? = nil,
                             source: URL? = nil,
                             build: String? = nil,
+                            scene: VXScene = .unknown,
                             cacheContext: VXCacheState? = nil,
                             recordPipelines: Bool = false,
                             lever: VXMemoryLever? = nil,
@@ -728,6 +735,8 @@ public enum VXPlay {
                     performance: performance,
                     runToken: UUID().uuidString,
                     titleID: titleID ?? cache.identity.titleID,
+                    scene: scene,
+                    warmupFrames: tuning.warmupFrames,
                     source: sourceURL,
                     cache: cache,
                     cacheApplied: cacheApplied,
@@ -755,6 +764,7 @@ public enum VXPlay {
                                    tuning: VXTuningState = .none,
                                    titleID: String? = nil,
                                    build: String? = nil,
+                                   scene: VXScene = .unknown,
                                    driverCacheURL: URL? = nil,
                                    recordPipelines: Bool = false,
                                    lever: VXMemoryLever? = nil,
@@ -774,6 +784,7 @@ public enum VXPlay {
                                 lock: lock, quit: quit, profile: profile, console: console,
                                 physicalMemory: physicalMemory, home: home, fileManager: fileManager,
                                 tuning: tuning, titleID: titleID, source: executable, build: build,
+                                scene: scene,
                                 cacheContext: readiness.cache, recordPipelines: recordPipelines,
                                 lever: lever, requirePreparedPipelineAhead: true,
                                 manifestStore: manifestStore, warmStore: warmStore)

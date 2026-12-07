@@ -5,6 +5,7 @@ import Foundation
 /// inspect it, compare two already-recorded series and import a run produced by an external
 /// sampler. They never invent frame samples or mark a run as GTA VI without its source field.
 func performanceList(context: Context) -> CLIOutcome {
+    if context.options.has("vx") { return performanceVXList(context: context) }
     let runs = (try? PerformanceStore().load()) ?? []
     let detailed = context.options.has("detailed")
     let objects = runs.map { run -> [String: Any] in
@@ -30,7 +31,8 @@ func performanceList(context: Context) -> CLIOutcome {
 }
 
 func performanceCompare(context: Context) throws -> CLIOutcome {
-    try requireArguments(context, 2, "performance compare needs a before profile and an after profile")
+    try requireArguments(context, 2, "performance compare needs two run IDs with --vx, or a before and after profile")
+    if context.options.has("vx") { return try performanceVXCompare(context: context) }
     let beforeProfile = context.arguments[0]
     let afterProfile = context.arguments[1]
     let runs = (try? PerformanceStore().load()) ?? []
@@ -289,10 +291,21 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     } else {
         lever = nil
     }
+    let tuning = VXTuningStore().load()
+    let scene: VXScene
+    if let raw = context.options.value("scene") {
+        guard let parsed = VXScene.named(raw) else {
+            throw CLIError.invalidArguments("--scene must be gameplay, menu, loading, benchmark, other or unknown")
+        }
+        scene = parsed
+    } else {
+        scene = tuning.scene ?? .unknown
+    }
     let plan = try VXPlay.preparePlay(executable: image.path,
-                                      tuning: VXTuningStore().load(),
+                                      tuning: tuning,
                                       titleID: resolved.game.titleID,
                                       build: resolved.game.version,
+                                      scene: scene,
                                       lever: lever)
     guard !plan.performance.ceilingProbe else {
         throw CLIError.compatibility("The persisted CPU ceiling probe is armed; a ceiling launch has no representative first frame.")
@@ -381,6 +394,8 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     }
     var data: [String: Any] = ["game_id": resolved.game.id, "title_id": resolved.game.titleID,
                                "log": log.path, "clean": clean,
+                               "scene": scene.rawValue,
+                               "warmup_frames": plan.warmupFrames,
                                "title_exit": status.titleExit ?? NSNull(),
                                "forced_stop": stop.forced,
                                "manifest_fingerprint": manifest?.fingerprint ?? NSNull(),
@@ -414,6 +429,138 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     }
     let human = "Prepared VORTEX run: \(ttff) s to first frame; clean \(clean ? "yes" : "no"); driver cache \(byteText(report.driverBytes ?? 0))\(aheadText)."
     return CLIOutcome(data: data, human: human, exit: clean ? 0 : 1)
+}
+
+/// VX evidence is a separate record family from the imported `PerformanceStore`. `--vx` keeps
+/// the old command's default behaviour intact while making the runtime's own runs inspectable.
+func performanceVXList(context: Context) -> CLIOutcome {
+    let detailed = context.options.has("detailed")
+    let archived = VXEvidenceArchive().all(limit: 500)
+    var seen = Set<UUID>()
+    var runs: [VXABRun] = []
+    for document in archived {
+        guard seen.insert(document.run.id).inserted else { continue }
+        runs.append(document.run)
+    }
+    for run in VXTuningStore().load().runs where seen.insert(run.id).inserted {
+        runs.append(run)
+    }
+    runs.sort { $0.startedAt > $1.startedAt }
+    let objects = runs.map { vxRunJSON($0, detailed: detailed) }
+    let human = objects.isEmpty
+        ? "No VORTEX evidence runs recorded."
+        : objects.map { object in
+            let scene = object["scene"] as? String ?? "unknown"
+            let cache = object["cache_state"] as? String ?? "unknown"
+            return "\(object["id"]!) · \(object["mode"]!) · \(scene) · \(cache) · p50 \(object["p50_ms"]!) ms"
+        }.joined(separator: "\n")
+    return CLIOutcome(data: ["runs": objects, "count": objects.count, "detailed": detailed, "source": "vx"],
+                      human: human)
+}
+
+func performanceInspect(context: Context) throws -> CLIOutcome {
+    try requireArguments(context, 1, "performance inspect needs a VORTEX evidence run ID (or unique prefix)")
+    guard let document = vxEvidenceDocument(identifier: context.arguments[0]) else {
+        throw CLIError.notFound("No VORTEX evidence run matches \(context.arguments[0]). Try `performance list --vx`.")
+    }
+    let run = document.run
+    let human = "\(run.id.uuidString) · \(run.mode) · \(run.scene?.rawValue ?? "unknown") · "
+        + "\(run.frames) report windows · p50 \(String(format: "%.2f", run.p50MS)) ms · "
+        + "p99 \(run.p99MS.map { String(format: "%.2f", $0) } ?? "unavailable") ms · "
+        + "\(document.rawFrameSamples.count) raw report sample(s) · \(document.limitations.count) limitation(s)"
+    let data: [String: Any] = [
+        "schema_version": document.schemaVersion,
+        "format": document.format,
+        "exported_at": ISO8601DateFormatter().string(from: document.exportedAt),
+        "frame_time_basis": document.frameTimeBasis,
+        "run": vxRunJSON(document.run, detailed: true),
+        "raw_frame_samples": jsonObject(document.rawFrameSamples),
+        "limitations": document.limitations,
+    ]
+    return CLIOutcome(data: data, human: human)
+}
+
+func performanceExport(context: Context) throws -> CLIOutcome {
+    try requireArguments(context, 1, "performance export needs a VORTEX evidence run ID (or unique prefix)")
+    guard let path = context.options.value("file") else {
+        throw CLIError.invalidArguments("performance export needs --file <path> for the structured JSON document")
+    }
+    guard let document = vxEvidenceDocument(identifier: context.arguments[0]) else {
+        throw CLIError.notFound("No VORTEX evidence run matches \(context.arguments[0]). Try `performance list --vx`.")
+    }
+    let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+    try document.write(to: url)
+    let data: [String: Any] = ["run_id": document.run.id.uuidString,
+                                "schema_version": document.schemaVersion,
+                                "format": document.format,
+                                "file": url.path,
+                                "raw_frame_samples": document.rawFrameSamples.count,
+                                "frame_time_basis": document.frameTimeBasis]
+    return CLIOutcome(data: data, human: "Wrote \(document.format) v\(document.schemaVersion) for \(document.run.id.uuidString) to \(url.path)")
+}
+
+private func performanceVXCompare(context: Context) throws -> CLIOutcome {
+    let beforeID = context.arguments[0]
+    let afterID = context.arguments[1]
+    guard let before = vxEvidenceDocument(identifier: beforeID)?.run,
+          let after = vxEvidenceDocument(identifier: afterID)?.run else {
+        throw CLIError.notFound("Both --vx arguments must name recorded VORTEX evidence runs.")
+    }
+    let comparison = VXRunComparisonPolicy.compare(before: before, after: after)
+    var data = (jsonObject(comparison) as? [String: Any]) ?? [:]
+    data["summary"] = comparison.summary
+    return CLIOutcome(data: data, human: comparison.summary,
+                      exit: comparison.verdict == .regression || comparison.verdict == .inconclusive ? 1 : 0)
+}
+
+private func vxEvidenceDocument(identifier: String) -> VXEvidenceDocument? {
+    if let document = VXEvidenceArchive().find(identifier) { return document }
+    let needle = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !needle.isEmpty else { return nil }
+    let run: VXABRun?
+    if let exact = UUID(uuidString: needle) {
+        run = VXTuningStore().load().runs.first { $0.id == exact }
+    } else {
+        run = VXTuningStore().load().runs.first { $0.id.uuidString.lowercased().hasPrefix(needle) }
+    }
+    return run.map { VXEvidenceDocument(run: $0) }
+}
+
+private func vxRunJSON(_ run: VXABRun, detailed: Bool) -> [String: Any] {
+    var value: [String: Any] = [
+        "id": run.id.uuidString,
+        "evidence_kind": run.evidenceKind.rawValue,
+        "mode": run.mode,
+        "profile": run.profile,
+        "title_id": run.titleID ?? NSNull(),
+        "build": run.build,
+        "started_at": ISO8601DateFormatter().string(from: run.startedAt),
+        "duration_seconds": run.durationSeconds ?? NSNull(),
+        "report_windows": run.frames,
+        "p50_ms": run.p50MS,
+        "p95_ms": run.p95MS,
+        "p99_ms": run.p99MS ?? NSNull(),
+        "max_ms": run.maxMS,
+        "mean_fps": run.medianFPS,
+        "one_percent_low_fps": run.onePercentLowFPS ?? NSNull(),
+        "scene": run.scene?.rawValue ?? "unknown",
+        "cache_state": run.cacheState?.rawValue ?? "unknown",
+        "manifest_fingerprint": run.manifestFingerprint ?? NSNull(),
+        "time_to_first_frame_seconds": run.timeToFirstFrameSeconds ?? NSNull(),
+        "peak_rss_mb": run.peakResidentMB ?? NSNull(),
+        "peak_footprint_mb": run.peakFootprintMB ?? NSNull(),
+        "peak_swap_mb": run.peakSwapUsedMB ?? NSNull(),
+        "pressure_events": run.pressureEvents ?? NSNull(),
+        "pipeline": run.context?.pipeline?.summary ?? NSNull(),
+        "optimisations": run.context?.optimisations ?? [:],
+        "tuning_summary": run.context?.tuningSummary ?? NSNull(),
+        "log": run.context?.logPath ?? NSNull(),
+    ]
+    if detailed {
+        value["context"] = run.context.map { jsonObject($0) } ?? NSNull()
+        value["limitations"] = run.context?.declaredLimitations ?? []
+    }
+    return value
 }
 
 private func manifestJSON(_ manifest: VXManifest, path: String) -> [String: Any] {

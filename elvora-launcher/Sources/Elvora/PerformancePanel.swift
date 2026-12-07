@@ -1,3 +1,4 @@
+import AppKit
 import ElvoraCore
 import Foundation
 
@@ -51,6 +52,24 @@ extension AppModel {
                                  + leverScreening(tuning.runs)
                                  + latestPipelineAheadEvidence(tuning.runs, titleID: titleID),
                              symbol: "memorychip", kind: .info("\(runCount) run(s)"), wraps: true))
+        if let latest = latestVXEvidence(tuning.runs, titleID: titleID) {
+            rows.append(PanelRow(id: "performance-vx-latest", title: "Latest VORTEX evidence",
+                                 detail: vxEvidenceDetail(latest),
+                                 symbol: "waveform.path.ecg",
+                                 kind: .info(latest.scene?.title ?? "scene unknown"), wraps: true))
+        }
+        if let comparison = VXRunComparisonPolicy.latestPair(runs: tuning.runs, titleID: titleID) {
+            rows.append(PanelRow(id: "performance-vx-run-comparison", title: "Latest two VORTEX runs",
+                                 detail: comparison.summary + " " + comparison.warnings.joined(separator: " "),
+                                 symbol: "arrow.left.arrow.right.circle",
+                                 kind: .info(comparison.verdict.rawValue), wraps: true))
+        }
+        if latestVXEvidence(tuning.runs, titleID: titleID) != nil {
+            rows.append(PanelRow(id: "performance-vx-export", title: "Export VORTEX evidence",
+                                 detail: "Writes the latest run as a complete structured JSON document: raw report windows, scene, cache and manifest association, pipeline/system/startup counters, exact runtime/build identity and limitations. It is the same format `performance export` writes.",
+                                 symbol: "square.and.arrow.down",
+                                 kind: .action(destructive: false) { [weak self] in self?.exportVXEvidence() }, wraps: true))
+        }
         let sides: [(name: String, mode: VXPlay.PerformanceMode)] = [("Checkout default", .checkout),
                                                                      ("Optimised 8 GB ladder", .optimised)]
         rows.append(PanelRow(id: "performance-vx-mode", title: "VORTEX performance side (next launch)",
@@ -59,6 +78,25 @@ extension AppModel {
                              kind: .choice(options: sides.map { $0.name },
                                            selected: tuning.mode == "optimised" ? 1 : 0) { [weak self] index in
                                  self?.setVXPerformanceMode(sides[index].mode)
+                             }, wraps: true))
+        let sceneOptions = ["Not recorded"] + VXScene.allCases.filter(\.isKnown).map(\.title)
+        let sceneIndex = tuning.scene.flatMap { scene in
+            VXScene.allCases.filter(\.isKnown).firstIndex(of: scene).map { $0 + 1 }
+        } ?? 0
+        rows.append(PanelRow(id: "performance-vx-scene", title: "VORTEX scene (next run)",
+                             detail: "The A/B compares only runs from the same scene. Elvora never infers gameplay from a frame rate or a menu screen: leave this unrecorded and the comparison stays invalid. Choose the scene the run actually shows.",
+                             symbol: "rectangle.3.group",
+                             kind: .choice(options: sceneOptions, selected: sceneIndex) { [weak self] index in
+                                 self?.setVXScene(index == 0 ? nil : VXScene.allCases.filter(\.isKnown)[index - 1])
+                             }, wraps: true))
+        let warmups = [0, 5, 12, 30]
+        let warmupLabels = ["None", "5 reports (25 s)", "12 reports (1 min)", "30 reports (2.5 min)"]
+        rows.append(PanelRow(id: "performance-vx-warmup", title: "Warm-up excluded from the next run",
+                             detail: "The runtime prints one report window every five seconds. The summary drops this many windows before p50/p95/p99 and the A/B percentages; raw windows are still archived and the report states the count.",
+                             symbol: "hourglass",
+                             kind: .choice(options: warmupLabels,
+                                           selected: warmups.firstIndex(of: tuning.warmupFrames) ?? 1) { [weak self] index in
+                                 self?.setVXWarmupFrames(warmups[index])
                              }, wraps: true))
         let leverOptions = ["Automatic 8 GB bundle"] + VXMemoryLever.allCases.map(\.title)
         rows.append(PanelRow(id: "performance-vx-lever", title: "VORTEX single memory lever (next launch)",
@@ -229,6 +267,78 @@ extension AppModel {
                                  if prebuilding { self.cancelVXPrebuild() } else { self.prebuildVXSelection(game) }
                              }, wraps: true))
         return rows
+    }
+
+    /// Persisted warm-up exclusion, applied at the next launch. Raw report windows are always
+    /// archived, so changing it later can reproduce a different summary from the same run.
+    func setVXWarmupFrames(_ count: Int) {
+        _ = try? VXTuningStore().update { $0.warmupFrames = max(0, count) }
+        show("Next VORTEX report excludes \(max(0, count)) warm-up report window(s).", symbol: "hourglass")
+    }
+
+    /// The scene is a persisted choice, read at the next launch. It is never guessed from the
+    /// title's current screen; an unrecorded scene cannot become an A/B claim.
+    func setVXScene(_ scene: VXScene?) {
+        _ = try? VXTuningStore().update { $0.scene = scene }
+        show(scene.map { "Next VORTEX run will be labelled \($0.title)." }
+                ?? "Next VORTEX run has no recorded scene; scene-dependent comparisons stay invalid.",
+             symbol: "rectangle.3.group")
+    }
+
+    /// The newest run for the title, preferring the full archived document.
+    private func latestVXEvidence(_ runs: [VXABRun], titleID: String?) -> VXABRun? {
+        let relevant = titleID.map { id in runs.filter { $0.titleID == id } } ?? runs
+        return relevant.max { $0.startedAt < $1.startedAt }
+    }
+
+    private func vxEvidenceDetail(_ run: VXABRun) -> String {
+        var parts = ["\(run.frames) report windows after warm-up; p50 \(String(format: "%.2f", run.p50MS)) ms"]
+        if let summary = run.context?.frameSummary {
+            parts.append(String(format: "p95 %.2f ms · p99 %.2f ms · max %.2f ms · 1%% low %.1f fps · report CV %.1f%%",
+                                summary.p95FrameTimeMS, summary.p99FrameTimeMS, summary.maxFrameTimeMS,
+                                summary.onePercentLowFPS, summary.frameTimeCVPercent))
+            if let dropped = summary.droppedPerFrameMedian {
+                parts.append(String(format: "dropped %.2f/frame", dropped))
+            } else {
+                parts.append("dropped not reported")
+            }
+        }
+        if let system = run.context?.system { parts.append(system.summary) }
+        if let startup = run.context?.startup {
+            parts.append(String(format: "TTFF %.2f s", startup.timeToFirstFrameSeconds))
+        }
+        if let cache = run.context?.cache { parts.append("cache \(cache.state.rawValue)") }
+        if let manifest = run.context?.manifest { parts.append("manifest \(manifest.shortFingerprint)") }
+        if let pipeline = run.context?.pipeline { parts.append(pipeline.summary) }
+        if let tuning = run.context?.tuningSummary { parts.append("optimisations: \(tuning)") }
+        if let versions = run.context?.versions { parts.append(versions.summary) }
+        let limitations = run.context?.declaredLimitations ?? []
+        if !limitations.isEmpty { parts.append("Limits: " + limitations.prefix(2).joined(separator: " ")) }
+        return parts.joined(separator: " · ") + "."
+    }
+
+    /// Saves the newest evidence document. A run that predates the archive is exported from the
+    /// compact tuning history; it says raw samples are unavailable instead of inventing them.
+    func exportVXEvidence() {
+        let tuning = VXTuningStore().load()
+        let titleID = currentVXCache?.identity.titleID ?? selectedGame?.titleID
+        guard let latest = latestVXEvidence(tuning.runs, titleID: titleID) else {
+            show("No VORTEX evidence run to export yet.", symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        let archive = VXEvidenceArchive()
+        let document = archive.load(id: latest.id) ?? VXEvidenceDocument(run: latest)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "vortex-evidence-\(latest.id.uuidString).json"
+        panel.prompt = "Export evidence"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try document.write(to: url)
+            show("VORTEX evidence exported to \(url.lastPathComponent).", symbol: "square.and.arrow.down")
+        } catch {
+            show("The VORTEX evidence could not be written: \(error.localizedDescription)",
+                 symbol: "exclamationmark.triangle.fill")
+        }
     }
 
     /// The A/B side is a persisted choice, read at the next launch; a live title is untouched.
