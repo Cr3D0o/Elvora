@@ -1,7 +1,9 @@
-# Elvora 0.9.0-rc.1 — selected pipeline warm
+# Elvora 0.9.0-rc.2 — selected pipeline warm
 
 This is a development prerelease for the first Rank 2 pass on the VX path. It does not replace
-the stable 0.8.3 release.
+the stable 0.8.3 release. `0.9.0-rc.2` rebuilds the app after the audit found and fixed an
+app-only title-ID bug: the GUI was storing a manifest under the game folder path instead of the
+runtime cache's title ID.
 
 ## What changed
 
@@ -18,6 +20,8 @@ the stable 0.8.3 release.
   cancel through the runtime's quit file.
 - The pipeline-history migration from the Wine prefix into the identity cache is merge-only; the
   source history is left untouched.
+- A forced stop is excluded from clean-run evidence in both the app and CLI; a warm cancellation
+  that cannot reap a descendant keeps the lock named to that survivor.
 
 ## Real GTA VI evidence on the 8 GB M3
 

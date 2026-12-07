@@ -8,17 +8,16 @@ public enum VXManifestRecorder {
     /// A recording run must have the book enabled, an active identity cache, no ceiling probe and
     /// a clean title exit (the caller passes `clean` from the runtime's own signals).
     public static func archive(plan: VXPlay.Plan,
-                               titleID: String,
                                build: String,
                                runToken: String,
                                clean: Bool,
-                               store: VXManifestStore = VXManifestStore()) -> VXManifest? {
+                               store: VXManifestStore = VXManifestStore()) throws -> VXManifest? {
         guard clean, plan.recordPipelines, plan.cacheApplied,
               !plan.performance.ceilingProbe, let cache = plan.cache else { return nil }
         let early = cache.layout.cacheURL.appendingPathComponent("pipelines/early-pipelines.txt")
         guard FileManager.default.fileExists(atPath: early.path) else { return nil }
-        return try? store.archive(earlyPipelines: early,
-                                  titleID: titleID,
+        return try store.archive(earlyPipelines: early,
+                                  titleID: cache.identity.titleID,
                                   build: build,
                                   identity: cache.identity.digest,
                                   mode: VXPrepareRunner.mode(plan),
@@ -31,7 +30,6 @@ public enum VXManifestRecorder {
     /// previous result alone.
     @discardableResult
     public static func attachStartup(plan: VXPlay.Plan,
-                                     titleID: String,
                                      log: URL,
                                      runToken: String,
                                      clean: Bool,
@@ -39,17 +37,17 @@ public enum VXManifestRecorder {
                                      warmStore: VXWarmStore = VXWarmStore()) throws -> VXWarmResult? {
         guard clean, plan.cacheApplied, !plan.recordPipelines,
               !plan.performance.ceilingProbe, let cache = plan.cache else { return nil }
-        guard let manifest = try manifestStore.load(titleID: titleID,
+        guard let manifest = try manifestStore.load(titleID: cache.identity.titleID,
                                                     identity: cache.identity.digest,
                                                     mode: VXPrepareRunner.mode(plan)) else { return nil }
-        guard var result = warmStore.load().result(for: manifest),
+        guard let result = warmStore.load().result(for: manifest),
               result.state(for: manifest).isPrepared else { return nil }
         guard result.preparedRunToken == nil else { return result }
         guard let evidence = VXStartupEvidence.read(log: log) else { return result }
-        result.timeToFirstFrameSeconds = evidence.timeToFirstFrameSeconds
-        result.firstFrameTimesMS = evidence.firstFrameTimesMS
-        result.preparedRunToken = runToken
-        try warmStore.record(result)
-        return result
+        try warmStore.attachStartup(manifest: manifest,
+                                    timeToFirstFrameSeconds: evidence.timeToFirstFrameSeconds,
+                                    firstFrameTimesMS: evidence.firstFrameTimesMS,
+                                    preparedRunToken: runToken)
+        return warmStore.load().result(for: manifest)
     }
 }

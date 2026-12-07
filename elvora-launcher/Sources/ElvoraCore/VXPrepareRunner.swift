@@ -85,7 +85,8 @@ public enum VXPrepareRunner {
         let started = Date()
         let token = "warm-\(UUID().uuidString)"
         try VXHeavyLock.acquire(plan.lockFile, token: token)
-        defer { VXHeavyLock.release(plan.lockFile, token: token) }
+        var releaseLock = true
+        defer { if releaseLock { VXHeavyLock.release(plan.lockFile, token: token) } }
 
         let folder = logFolder ?? plan.log.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -115,14 +116,26 @@ public enum VXPrepareRunner {
             while process.isRunning {
                 if shouldCancel() {
                     failure = "The warm was cancelled."
-                    terminateTree(process)
+                    let survivor = terminateTree(process)
                     process.waitUntilExit()
+                    if let survivor {
+                        // Do not release the lock while a descendant can still write the cache.
+                        // Name the survivor so the next warm refuses instead of starting beside it.
+                        VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                        releaseLock = false
+                        failure = "The warm was cancelled but process \(survivor) is still alive; the lock was retained. Stop it before warming again."
+                    }
                     break
                 }
                 if Date() >= deadline {
                     failure = "The warm exceeded \(Int(timeout)) seconds."
-                    terminateTree(process)
+                    let survivor = terminateTree(process)
                     process.waitUntilExit()
+                    if let survivor {
+                        VXRunLock.write(plan.lockFile, pid: survivor, token: token)
+                        releaseLock = false
+                        failure = "The warm exceeded \(Int(timeout)) seconds and process \(survivor) is still alive; the lock was retained. Stop it before warming again."
+                    }
                     break
                 }
                 Thread.sleep(forTimeInterval: 0.25)
@@ -218,17 +231,31 @@ public enum VXPrepareRunner {
         return (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
     }
 
-    private static func terminateTree(_ process: Process) {
+    /// Kills the script and its descendants, waits for them, and returns a survivor when one
+    /// could not be reaped. The caller keeps the lock in that case.
+    private static func terminateTree(_ process: Process) -> pid_t? {
         let pid = process.processIdentifier
-        guard pid > 0 else { return }
+        guard pid > 0 else { return nil }
         // Collect descendants before killing the parent, then signal leaves first. This mirrors
         // the launcher's stop path without owning VXPlay's private process-tree helper.
         let children = descendants(of: pid)
         for child in children.reversed() { kill(child, SIGTERM) }
         kill(pid, SIGTERM)
         usleep(250_000)
-        for child in children.reversed() where kill(child, 0) == 0 { kill(child, SIGKILL) }
-        if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        let all = children + [pid]
+        for child in children.reversed() where isAlive(child) { kill(child, SIGKILL) }
+        if isAlive(pid) { kill(pid, SIGKILL) }
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, all.contains(where: isAlive) {
+            usleep(100_000)
+        }
+        return all.first(where: isAlive)
+    }
+
+    private static func isAlive(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
     }
 
     private static func descendants(of pid: pid_t) -> [pid_t] {

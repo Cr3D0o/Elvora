@@ -96,15 +96,14 @@ func performanceRecord(context: Context) throws -> CLIOutcome {
     let log = session.plan.log
     let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
     let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
-    let clean = signals.isClean && !stop.forced && status.titleExit == "0"
+    let clean = signals.isClean && !stop.forced && stop.exited && status.titleExit == "0"
     guard clean, plan.cacheApplied, let cache = plan.cache else {
         throw CLIError.compatibility("The recording run was not clean, so no manifest was archived. Verify the title exited 0; the log is \(log.path).")
     }
-    let manifest = VXManifestRecorder.archive(plan: plan,
-                                              titleID: cache.identity.titleID,
-                                              build: resolved.game.version,
-                                              runToken: plan.runToken,
-                                              clean: true)
+    let manifest = try VXManifestRecorder.archive(plan: plan,
+                                                  build: resolved.game.version,
+                                                  runToken: plan.runToken,
+                                                  clean: true)
     guard let manifest else {
         throw CLIError.compatibility("The clean run produced no early-pipeline list; no manifest was archived.")
     }
@@ -214,10 +213,10 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     let log = session.plan.log
     let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
     let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
-    let clean = signals.isClean && !stop.forced && status.titleExit == "0"
+    let clean = signals.isClean && !stop.forced && stop.exited && status.titleExit == "0"
     let evidence = VXStartupEvidence.read(log: log)
-    _ = try VXManifestRecorder.attachStartup(plan: plan, titleID: cache.identity.titleID,
-                                             log: log, runToken: plan.runToken, clean: clean)
+    _ = try VXManifestRecorder.attachStartup(plan: plan, log: log,
+                                             runToken: plan.runToken, clean: clean)
     let report = VXCache.report(cache: cache.layout.cacheURL, driver: cache.layout.driverCacheURL)
     var data: [String: Any] = ["game_id": resolved.game.id, "title_id": resolved.game.titleID,
                                "log": log.path, "clean": clean,

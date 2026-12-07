@@ -115,6 +115,26 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(recording.environment["VICTORY_PIPELINE_BOOK"], "1")
     }
 
+    func testManifestRecordingUsesTheCacheTitleIDNotTheGameFolder() throws {
+        let plan = try plan(titleID: "XBXF944C", recordPipelines: true)
+        let cache = try XCTUnwrap(plan.cache)
+        XCTAssertTrue(plan.cacheApplied)
+        let early = cache.layout.cacheURL.appendingPathComponent("pipelines/early-pipelines.txt")
+        try manager.createDirectory(at: early.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let key = String(repeating: "a", count: 32)
+        try "\(key)\n".write(to: early, atomically: true, encoding: .utf8)
+
+        let store = VXManifestStore(root: root.appendingPathComponent("manifests"))
+        let manifest = try VXManifestRecorder.archive(plan: plan, build: "1.0.2.1",
+                                                       runToken: "record-token", clean: true,
+                                                       store: store)
+        XCTAssertEqual(manifest?.titleID, "XBXF944C")
+        let mode = VXPrepareRunner.mode(plan)
+        XCTAssertNotNil(try store.load(titleID: "XBXF944C", identity: cache.identity.digest, mode: mode))
+        XCTAssertNil(try store.load(titleID: game.deletingLastPathComponent().lastPathComponent,
+                                    identity: cache.identity.digest, mode: mode))
+    }
+
     func testTheCeilingProbeIsAPlanSwitchOnlyOnTheOptimisedSide() throws {
         let armed = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"],
                              tuning: VXTuningState(ceilingProbe: true))

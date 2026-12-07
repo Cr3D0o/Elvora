@@ -674,6 +674,9 @@ final class AppModel: ObservableObject {
     private var xboxVXTask: Task<Void, Never>?
     private var xboxVXStatusTask: Task<Void, Never>?
     var xboxVXStopTask: Task<Void, Never>?
+    /// Set when Stop had to force the process tree down. A forced stop can still print an exit
+    /// line, so it must not be treated as a clean recording or prepared launch.
+    private var vxForcedStopToken: String?
     var xboxVXWarmTask: Task<Void, Never>?
     var xboxVXWarmCancellation: VXWarmCancellation?
     /// Reads only what the runtime appended since the last poll, so a long run does not make the
@@ -4199,6 +4202,7 @@ final class AppModel: ObservableObject {
                 self.vxTail = VXLogTail()
                 self.vxPollTick = 0
                 self.vxAnalyzed = nil
+                self.vxForcedStopToken = nil
                 self.startVXPressureWatch()
                 self.xboxVX = XboxVXState(gameID: id, phase: .running,
                                                     status: T.text(.xboxPlayRunning), output: nil,
@@ -4293,6 +4297,7 @@ final class AppModel: ObservableObject {
         let duration = max(0, Date().timeIntervalSince(created ?? Date()))
         let plan = session.plan
         let recording = plan.recordPipelines
+        let forcedStop = vxForcedStopToken == token
         Task.detached(priority: .utility) { [weak self] in
             let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
             // One parse of the runtime's frame report, reused by the summary and the governor.
@@ -4307,24 +4312,40 @@ final class AppModel: ObservableObject {
             // OOM or crash leaves the old manifest in place and reports why nothing changed.
             let archived: VXManifest?
             var recordingMessage: String?
+            var recordingFailure: String?
             if recording {
-                let clean = signals.isClean && status.titleExit == "0"
-                archived = VXManifestRecorder.archive(plan: plan, titleID: id, build: build,
-                                                      runToken: token, clean: clean)
+                let clean = signals.isClean && status.titleExit == "0" && !forcedStop
+                do {
+                    archived = try VXManifestRecorder.archive(plan: plan, build: build,
+                                                              runToken: token, clean: clean)
+                } catch {
+                    archived = nil
+                    recordingFailure = error.localizedDescription
+                }
                 if let archived {
                     recordingMessage = "Recorded \(archived.keys.count) pipeline key(s) from a clean run (\(archived.shortFingerprint))\(archived.truncated ? "; first-pass cap reached" : "")."
+                } else if let recordingFailure {
+                    recordingMessage = "The recording run was clean but the manifest could not be saved: \(recordingFailure). The previous manifest was kept."
                 } else if clean {
                     recordingMessage = "The recording run was clean but produced no early-pipeline list; the previous manifest was kept."
                 } else {
-                    recordingMessage = "The recording run was not clean (exit must be 0), so no manifest was archived; the previous manifest was kept."
+                    recordingMessage = "The recording run was not clean (exit must be 0 and no forced stop), so no manifest was archived; the previous manifest was kept."
                 }
             } else {
                 archived = nil
             }
             // A prepared launch gets its first frame attached to the exact warmed manifest. A
             // cold run or a mismatched identity attaches nothing and leaves the result alone.
-            let prepared = try? VXManifestRecorder.attachStartup(plan: plan, titleID: id, log: log,
-                                                                 runToken: token, clean: signals.isClean && status.titleExit == "0")
+            let cleanRun = signals.isClean && status.titleExit == "0" && !forcedStop
+            var preparedFailure: String?
+            let prepared: VXWarmResult?
+            do {
+                prepared = try VXManifestRecorder.attachStartup(plan: plan, log: log,
+                                                                runToken: token, clean: cleanRun)
+            } catch {
+                prepared = nil
+                preparedFailure = error.localizedDescription
+            }
             let store = VXTuningStore()
             // One serialized read-modify-write: a pressure notice or a panel toggle made while
             // this run was settling is not overwritten.
@@ -4344,6 +4365,11 @@ final class AppModel: ObservableObject {
                                                                 message: recordingMessage,
                                                                 manifest: archived ?? self.currentVXManifest(gameID: id),
                                                                 result: archived == nil ? nil : self.currentVXWarmResult(gameID: id))
+                } else if let preparedFailure {
+                    self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .failed,
+                                                                message: "The run finished but its first frame could not be attached: \(preparedFailure)",
+                                                                manifest: self.currentVXManifest(gameID: id),
+                                                                result: self.currentVXWarmResult(gameID: id))
                 } else if let prepared {
                     let ttff = prepared.timeToFirstFrameSeconds.map { String(format: "%.2f s after start", $0) } ?? "not timestamped in this log"
                     self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .idle,
@@ -4433,6 +4459,7 @@ final class AppModel: ObservableObject {
             self.xboxVXStopTask = nil
             // A newer run may have started while the old stop was finishing: never finish it.
             guard self.xboxVXSession?.plan.runToken == token else { return }
+            if outcome.forced { self.vxForcedStopToken = token }
             if outcome.exited {
                 self.finishVX(id: id, status: VXPlay.status(for: session), session: session)
                 self.show(T.text(.xboxPlayStopped), symbol: "stop.circle")
