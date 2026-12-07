@@ -237,11 +237,11 @@ extension AppModel {
                 // A refusal is a real, expected outcome (the runtime cannot translate a compute
                 // pipeline), not a failed run. It stays visible as PARTIAL, not as an error.
                 let partialSuccess = result.completed && result.failure == nil
-                    && !result.succeeded && result.refused > 0
+                    && !result.succeeded && result.partial
                 self.xboxVXPreparation = VXPreparationState(gameID: id,
                                                             phase: result.succeeded || partialSuccess ? .idle : .failed,
                                                             message: partialSuccess
-                                                                ? "Partial: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected pipeline(s) ready; \(result.refused) refused."
+                                                                ? "Partial: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected pipeline(s) ready; \(result.refused) refused; \(max(0, result.matchedKeys - (result.successfulKeys ?? 0))) matched but missing."
                                                                 : result.failure,
                                                             manifest: manifest,
                                                             result: self.currentVXWarmResult(gameID: id),
@@ -261,7 +261,7 @@ extension AppModel {
                                                             manifest: self.currentVXManifest(gameID: id),
                                                             result: self.currentVXWarmResult(gameID: id),
                                                             prebuild: self.currentVXPrebuildResult(gameID: id))
-                self.show("VX host prebuild did not start: \(message)", symbol: "exclamationmark.triangle.fill")
+                self.show("VX host prebuild could not complete: \(message)", symbol: "exclamationmark.triangle.fill")
             case .warmed:
                 break
             }

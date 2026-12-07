@@ -244,6 +244,7 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
                 "library_before": result.libraryBytesBefore ?? NSNull(),
                 "library_after": result.libraryBytesAfter ?? NSNull(),
                 "successful_keys": result.successfulKeys ?? NSNull(),
+                "successful_key_list": result.successfulKeyList ?? NSNull(),
                 "prebuilt_index": result.prebuiltIndexPath ?? NSNull(),
                 "pending_library_promoted": result.pendingLibraryPromoted,
                 "partial": result.partial,

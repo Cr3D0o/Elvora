@@ -211,8 +211,11 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
     public var libraryBytesBefore: Int64?
     public var libraryBytesAfter: Int64?
     public var prebuiltIndexBytes: Int64?
-    /// The number of distinct keys in `prebuilt-pipelines.txt` (its first line is the library tag).
+    /// The number of selected keys present in `prebuilt-pipelines.txt` (its first line is the
+    /// library tag). This is scoped to the exact manifest, never the whole host library.
     public var successfulKeys: Int?
+    /// The exact selected keys present in this run's host library, in runtime index order.
+    public var successfulKeyList: [String]?
     public var prebuiltIndexPath: String?
     public var pendingLibraryPromoted: Bool
     public var backupPath: String?
@@ -240,6 +243,7 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
                 refused: Int = 0, excluded: Int = 0, duplicates: Int = 0, unkeyable: Int = 0,
                 libraryBytesBefore: Int64? = nil, libraryBytesAfter: Int64? = nil,
                 prebuiltIndexBytes: Int64? = nil, successfulKeys: Int? = nil,
+                successfulKeyList: [String]? = nil,
                 prebuiltIndexPath: String? = nil, pendingLibraryPromoted: Bool = false,
                 backupPath: String? = nil,
                 backupVerified: Bool = false, durationSeconds: Double = 0,
@@ -272,6 +276,7 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
         self.libraryBytesAfter = libraryBytesAfter
         self.prebuiltIndexBytes = prebuiltIndexBytes
         self.successfulKeys = successfulKeys
+        self.successfulKeyList = successfulKeyList
         self.prebuiltIndexPath = prebuiltIndexPath
         self.pendingLibraryPromoted = pendingLibraryPromoted
         self.backupPath = backupPath

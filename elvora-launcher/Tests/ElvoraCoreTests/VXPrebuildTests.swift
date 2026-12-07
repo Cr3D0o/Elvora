@@ -202,6 +202,12 @@ final class VXPrebuildTests: XCTestCase {
                                        selectedKeys: 2, matchedKeys: 2, refused: 1,
                                        successfulKeys: 1, logPath: "/l")
         XCTAssertTrue(partial.partial)
+        let short = VXPrebuildResult(manifestFingerprint: "m", mode: "checkout", titleID: "t",
+                                     cacheIdentity: "c", packRoot: "/p", packBytes: 1,
+                                     selectedKeys: 2, matchedKeys: 2, refused: 0,
+                                     successfulKeys: 1, successfulKeyList: [first], logPath: "/l")
+        XCTAssertTrue(short.partial)
+        XCTAssertFalse(short.succeeded)
     }
 
     func testBackupCopiesBothHostFilesAndNeverDeletesTheOriginals() throws {

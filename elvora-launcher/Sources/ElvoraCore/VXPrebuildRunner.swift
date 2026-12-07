@@ -189,8 +189,9 @@ public enum VXPrebuildRunner {
         // The runtime's index describes the whole host library, which may contain pipelines from
         // earlier manifests. Report only keys selected by this exact manifest.
         let selectedKeys = Set(manifest.keys.map { $0.lowercased() })
-        let successfulKeys = VXPrebuildIndex.keys(at: prebuiltIndex)
-            .filter(selectedKeys.contains).count
+        let successfulKeyList = VXPrebuildIndex.keys(at: prebuiltIndex)
+            .filter(selectedKeys.contains)
+        let successfulKeys = successfulKeyList.count
         let status = process.terminationStatus
         if failure == nil, status != 0 {
             failure = "The host prebuild exited with status \(status)."
@@ -234,7 +235,8 @@ public enum VXPrebuildRunner {
         let libraryAfter = hostLibraryBytes(cacheURL)
         let succeeded = failure == nil && status == 0 && parsed != nil
             && (parsed?.matched ?? 0) > 0 && (parsed?.refused ?? 0) == 0
-            && successfulKeys > 0 && memory.sampleCount > 0 && !memory.overBudget
+            && successfulKeys >= (parsed?.matched ?? 0)
+            && memory.sampleCount > 0 && !memory.overBudget
         return VXPrebuildResult(
             manifestFingerprint: manifest.fingerprint,
             mode: mode,
@@ -257,6 +259,7 @@ public enum VXPrebuildRunner {
             libraryBytesAfter: libraryAfter,
             prebuiltIndexBytes: prebuiltIndexBytes,
             successfulKeys: successfulKeys,
+            successfulKeyList: successfulKeyList,
             prebuiltIndexPath: prebuiltIndex.path,
             pendingLibraryPromoted: pendingLibraryPromoted,
             backupPath: backup.folder,

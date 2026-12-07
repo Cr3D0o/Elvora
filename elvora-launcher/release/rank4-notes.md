@@ -1,4 +1,4 @@
-# Elvora 0.9.0-rc.8 — Rank 4 selected host-pipeline prebuild
+# Elvora 0.9.0-rc.9 — Rank 4 selected host-pipeline prebuild
 
 This development prerelease adds an explicit, opt-in host-pipeline prebuild. It is separate
 from the driver-cache warm and never runs on Play.
@@ -21,9 +21,12 @@ from the driver-cache warm and never runs on Play.
   `host-pipelines.next` after a successful run; a failed or cancelled run leaves it out of the
   next launch.
 - Reports selected, matched, unmatched, already-prebuilt, loaded, newly-built, refused and
-  successful-key counts. Successful keys are intersected with this exact manifest, so unrelated
-  pipelines in an older host library are not attributed to this run. A refused compute pipeline
-  is shown as PARTIAL success in the launcher, not as a failed run.
+  successful-key counts, plus `successful_key_list` containing the exact selected keys present
+  in the library. The list is intersected with this exact manifest, so unrelated pipelines in an
+  older host library are not attributed to this run. A refused compute pipeline is shown as
+  PARTIAL success in the launcher, not as a failed run.
+- Success requires every matched key to be present in the library; a short index with zero
+  refusals is still PARTIAL, not a success.
 
 ## GTA VI measurement
 
@@ -37,8 +40,8 @@ The prebuild took 36 s on the first live attempt, with peak RSS 703 MB and peak 
 1,306 MB. It ran with one worker because macOS reported warning-level pressure. A 5-key
 disposable run matched 5/5 and wrote a 500-byte library; repeating it reused all 5 without
 rebuilding. A later prepared launch wrote a 69,432-byte pending library; the rc.8 verification
-settled and promoted it from a verified backup, then reused all 847 keys (8.9 s, peak RSS
-1,018 MB, peak footprint 1,114 MB) with the same 2 refusals.
+settled and promoted it from a verified backup, then reused all 847 keys (8.2 s, peak RSS
+1,030 MB, peak footprint 1,126 MB) with the same 2 refusals.
 
 ### Cold host library vs prepared (driver cache held warm)
 
@@ -59,6 +62,13 @@ The prepared launch did **not** improve time-to-first-frame; it was 0.44 s slowe
 single pair, which is within the noise of these menu runs. The lower peak footprint and
 pressure are observations, not a proven gameplay improvement. No gameplay FPS claim is made.
 
+## Changes since rc.8
+
+- Added a scoped `successful_key_list` and made `succeeded` require every matched key to be
+  present; a short index without refusals is partial, not successful.
+- The launcher now derives partial display from the same result state and says a post-start
+  failure could not complete rather than did not start.
+
 ## Changes since rc.7
 
 - Reject truncated/unknown-schema manifests and symlinked dump folders before launch.
@@ -66,6 +76,16 @@ pressure are observations, not a proven gameplay improvement. No gameplay FPS cl
   before `libraryBefore`.
 - Scope `successfulKeys` to the selected manifest and show a partial result as partial rather
   than failed in the launcher.
+
+## Verification limits
+
+- The applicable Swift suite (core, CLI and Vision) passed: 1,604 core tests (20 skipped),
+  19 CLI tests and 11 Vision tests. One unrelated SharePlay Opus latency test (a 60 ms buffer
+  threshold) failed consistently at 80-110 ms; no Rank 4 file touches SharePlay.
+- Launcher Rust Clippy passed. The vendored runtime's Windows Clippy still fails on pre-existing
+  `victory-gpu` dead-code/unsafe-documentation diagnostics; those are not Rank 4 changes.
+- The launcher UI prebuild button was not clicked through; the same Swift runner was exercised
+  through the real `elvora-cli` against the actual GTA VI cache and pack.
 
 ## Limitations
 
