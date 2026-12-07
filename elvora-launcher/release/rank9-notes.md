@@ -15,18 +15,17 @@ update path, or an owned-runtime selection is added. To test the owned build now
 
 - `177fc2a` adds the same runtime-packaging warning to the tracked rc.17 notes that the published
   rc.17 GitHub body already carried.
-- There are **no source-code, runtime or asset changes** in this release. `Elvora.app` is
-  rebuilt from the same launcher code as rc.17; the commits after rc.17 only add release
-  documentation.
+- There are **no launcher, runtime or asset changes** in this release. `Elvora.app` is rebuilt
+  from the same launcher code as rc.17; the commits after rc.17 only add release documentation
+  and harden the release tooling.
 - No FPS, frame-time, memory, CPU or GPU improvement is claimed. No new game-runtime or gameplay
   capability is claimed.
 
 ## Verification
 
 - Full `swift test` run across every test bundle: **1953 tests executed, 35 skipped, 0 failures**.
-  The run was made on `177fc2a`; the only later change is the release-notes commit, which does not
-  affect executable code. The skipped tests are opt-in integration or window tests whose
-  environment was not supplied.
+  The run was made on `177fc2a`; no later change touches launcher or runtime code. The skipped
+  tests are opt-in integration or window tests whose environment was not supplied.
 - `scripts/test-release-version.sh`: passed.
 - The release is built and signed by `scripts/make-release.sh`; its archive version and bundle
   identifier are checked before publication.
