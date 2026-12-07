@@ -4,11 +4,15 @@ import Foundation
 /// through its own `tools/macos/victory.sh` under CrossOver Wine and Apple's D3DMetal (or
 /// VIctory's own D3D12-on-Metal host when that Wine has it installed). The title still runs on
 /// VIctory's GPL runtime and Metal; no VIctory code is linked into the Elvora process or app.
+/// A verified `VXRuntimeManager` build record lets the script skip Cargo on later launches.
 ///
 /// The launcher owns the lifecycle around the script: one run at a time, a unique log and quit
 /// file outside the checkout, the console/profile choice, a memory- and CPU-conscious profile,
 /// graceful stop through `VICTORY_QUIT_FILE`, and the user-facing reading of the runtime's log.
 public enum VXPlay {
+    /// The environment switch a verified `VXRuntimeManager` record sets so the runtime script
+    /// skips its own Cargo build. This is still a separate GPL runtime process under Wine.
+    public static let runtimeSkipBuildKey = "VICTORY_SKIP_BUILD"
     /// The checkout this user asked the launcher to drive: where the setup instructions clone
     /// VIctory. `VICTORY_ROOT` overrides it; the vendored tree is a fallback for a source
     /// checkout without the external one.
@@ -50,6 +54,10 @@ public enum VXPlay {
         /// True only for the deliberate clean run that records this title's early pipeline
         /// selection. Ordinary Play must not leave the runtime's pipeline book switched on.
         public let recordPipelines: Bool
+        /// True when a verified prebuilt runtime lets this launch skip Cargo.
+        public let runtimePrebuilt: Bool
+        /// The verified-build state for the preparation panel and diagnostics.
+        public let runtimeDetail: String
     }
 
     /// Which side of the VX A/B a run is on: the checkout's own defaults, or the candidate profile.
@@ -514,6 +522,7 @@ public enum VXPlay {
             throw Failure("The VX runtime is not built",
                           "victory.exe is missing at \(victory.path). Run ./setup.sh in \(root.path).")
         }
+        let runtimeStatus = VXRuntimeManager.inspect(root: root, fileManager: manager)
         let startup = gameFolder.appendingPathComponent("appdata0.rpf")
         guard manager.fileExists(atPath: startup.path) else {
             let nested = gameFolder.appendingPathComponent("Game/appdata0.rpf")
@@ -530,6 +539,15 @@ public enum VXPlay {
             environment["WINEPREFIX"] = root.appendingPathComponent("target/wineprefix-play").path
         }
         environment["VICTORY_GAME_DIR"] = gameFolder.path
+        environment["VICTORY_RUNTIME_MANIFEST"] = VXRuntimeManager.manifestURL(root: root).path
+        if case .ready(let runtime) = runtimeStatus {
+            environment["VICTORY_SKIP_BUILD"] = "1"
+            environment["VICTORY_RUNTIME_TARGET_DIR"] = runtime.targetDir.path
+        } else {
+            // A stale or invalid manifest must not leave an inherited skip switch in place.
+            environment.removeValue(forKey: "VICTORY_SKIP_BUILD")
+            environment.removeValue(forKey: "VICTORY_RUNTIME_TARGET_DIR")
+        }
         let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
         let profile = try resolveProfile(profile ?? environment["VICTORY_SET"], root: root, memory: memory,
                                          fileManager: manager)
@@ -644,7 +662,9 @@ public enum VXPlay {
                     source: sourceURL,
                     cache: cache,
                     cacheApplied: cacheApplied,
-                    recordPipelines: recordPipelines)
+                    recordPipelines: recordPipelines,
+                    runtimePrebuilt: runtimeStatus.isReady,
+                    runtimeDetail: runtimeStatus.detail)
     }
 
     /// The only way to prepare a Play: the dump is staged, then readiness and the plan are built

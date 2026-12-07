@@ -1,0 +1,31 @@
+#!/bin/sh
+# Builds the separately licensed VIctory Windows runtime from the vendored GPL source and
+# writes an Elvora verification record beside it. The runtime is still a separate GPL process
+# under Wine; no VIctory code is linked into Elvora.
+#
+#     scripts/build-victory.sh
+#     VICTORY_SOURCE=/path/to/VIctory-macOS scripts/build-victory.sh
+#
+# The first build can take a while. Later Play launches verify the record and skip Cargo.
+set -eu
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+source="${VICTORY_SOURCE:-$root/third_party/victory-macos}"
+script="$source/tools/macos/victory.sh"
+manifest="${VICTORY_RUNTIME_MANIFEST:-$source/target/elvora-victory-runtime.json}"
+
+[ -x "$script" ] || {
+    echo "no VIctory source at $source (missing $script); set VICTORY_SOURCE" >&2
+    exit 1
+}
+
+# A forced build must never inherit a stale skip switch from the caller.
+unset VICTORY_SKIP_BUILD VICTORY_RUNTIME_TARGET_DIR
+VICTORY_BUILD_ONLY=1 VICTORY_RUNTIME_MANIFEST="$manifest" "$script"
+
+[ -s "$manifest" ] || {
+    echo "the build finished without writing $manifest" >&2
+    exit 1
+}
+echo "VIctory runtime build record: $manifest"
+echo "Elvora will verify it before skipping Cargo on the next Play."

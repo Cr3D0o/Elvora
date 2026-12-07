@@ -91,10 +91,19 @@ if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
         export DXC_LIB VICTORY_HELPER_DXC="$helper"
     fi
 fi
-if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
-else
-    cargo build --quiet --release -p victory --target "$TARGET"
+# A verified prebuilt runtime skips Cargo. Elvora writes VICTORY_RUNTIME_MANIFEST and
+# VICTORY_RUNTIME_TARGET_DIR only after checking the executable and source state; a stale build
+# leaves VICTORY_SKIP_BUILD unset so this path rebuilds normally.
+build_runtime=1
+if [ "${VICTORY_SKIP_BUILD:-0}" = 1 ]; then
+    build_runtime=0
+fi
+if [ "$build_runtime" = 1 ]; then
+    if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
+        cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
+    else
+        cargo build --quiet --release -p victory --target "$TARGET"
+    fi
 fi
 # D3D12 and DXGI: D3DMetal's (builtin), or with VICTORY_HOST=metal ours,
 # built beside victory.exe, where Wine finds native DLLs first.
@@ -109,7 +118,9 @@ case "${VICTORY_HOST:-}" in
                 exit 1
             }
         done
-        cargo build --quiet --release -p victory-d3d12 -p victory-dxgi --target "$TARGET"
+        if [ "$build_runtime" = 1 ]; then
+            cargo build --quiet --release -p victory-d3d12 -p victory-dxgi --target "$TARGET"
+        fi
         host_dlls="d3d12,dxgi=n;d3d12core=b"
         # The route's own default; the environment and a set win. Indirect
         # arguments are clamped in group passes: GTA's ~4,600 clamps a world
@@ -137,15 +148,104 @@ case "${VICTORY_HOST:-}" in
         ;;
     *) echo "VICTORY_HOST is metal or d3d12 (the default), not $VICTORY_HOST" >&2; exit 1 ;;
 esac
-# Ask Cargo where it built the executable, including any configured target directory.
-metadata=$(cargo metadata --format-version 1 --no-deps)
-target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+if [ "$build_runtime" = 1 ]; then
+    # Ask Cargo where it built the executable, including any configured target directory.
+    metadata=$(cargo metadata --format-version 1 --no-deps)
+    target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+else
+    target_dir="${VICTORY_RUNTIME_TARGET_DIR:-}"
+    if [ -z "$target_dir" ]; then
+        metadata=$(cargo metadata --format-version 1 --no-deps)
+        target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+    fi
+    [ -x "$target_dir/$TARGET/release/victory.exe" ] || {
+        echo "VICTORY_SKIP_BUILD=1 but victory.exe is missing under $target_dir; unset it to rebuild" >&2
+        exit 1
+    }
+fi
 # The crates build victory_d3d12.dll and victory_dxgi.dll, so that they never
 # stand in for the system's by accident; here they go beside victory.exe
 # under the names Wine loads (D3DMetal's run with d3d12,dxgi=b and ignore them).
-if [ "${VICTORY_HOST:-}" = metal ]; then
+if [ "$build_runtime" = 1 ] && [ "${VICTORY_HOST:-}" = metal ]; then
     cp "$target_dir/$TARGET/release/victory_d3d12.dll" "$target_dir/$TARGET/release/d3d12.dll"
     cp "$target_dir/$TARGET/release/victory_dxgi.dll" "$target_dir/$TARGET/release/dxgi.dll"
+fi
+
+# Elvora-owned build metadata. The launcher verifies this record before it asks for a skip;
+# it records the Windows executable and any Metal host DLLs, the source HEAD and the exact
+# worktree status, so an edited checkout cannot silently keep an old build.
+write_runtime_manifest() {
+    manifest="$VICTORY_RUNTIME_MANIFEST"
+    exe="$target_dir/$TARGET/release/victory.exe"
+    [ -f "$exe" ] || return 0
+    mkdir -p "$(dirname "$manifest")"
+    source_head=unknown
+    worktree_sha=unknown
+    worktree_stamp=unknown
+    if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+        source_head=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+        source_top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$ROOT")
+        # Hash the changed source itself, not just `git status` paths: two different edits
+        # to the same already-dirty file must not produce the same fingerprint. Only changed
+        # files are hashed, so a clean checkout stays cheap. Keep this byte-for-byte in step
+        # with VXRuntimeManager.
+        worktree_sha=$(git -C "$ROOT" status --porcelain 2>/dev/null |
+            while IFS= read -r entry; do
+                [ -n "$entry" ] || continue
+                printf '%s\n' "$entry"
+                path=${entry#???}
+                path=${path##* -> }
+                if [ -f "$source_top/$path" ]; then
+                    shasum -a 256 "$source_top/$path" 2>/dev/null | awk '{print $1}'
+                else
+                    printf 'MISSING\n'
+                fi
+            done | shasum -a 256 | awk '{print $1}')
+        worktree_stamp=$(git -C "$ROOT" status --porcelain 2>/dev/null |
+            while IFS= read -r entry; do
+                [ -n "$entry" ] || continue
+                printf '%s\n' "$entry"
+                path=${entry#???}
+                path=${path##* -> }
+                if [ -f "$source_top/$path" ]; then
+                    stat -f '%m:%z' "$source_top/$path"
+                else
+                    printf 'MISSING\n'
+                fi
+            done | shasum -a 256 | awk '{print $1}')
+    fi
+    d3d12=null
+    [ -f "$target_dir/$TARGET/release/d3d12.dll" ] &&
+        d3d12="\"$(shasum -a 256 "$target_dir/$TARGET/release/d3d12.dll" | awk '{print $1}')\""
+    dxgi=null
+    [ -f "$target_dir/$TARGET/release/dxgi.dll" ] &&
+        dxgi="\"$(shasum -a 256 "$target_dir/$TARGET/release/dxgi.dll" | awk '{print $1}')\""
+    target_dir_json=$(printf '%s' "$target_dir" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    tmp="$manifest.tmp.$$"
+    cat > "$tmp" <<EOF
+{
+  "version": 4,
+  "target": "$TARGET",
+  "targetDir": "$target_dir_json",
+  "executable": "$TARGET/release/victory.exe",
+  "executableBytes": $(stat -f%z "$exe"),
+  "executableSHA256": "$(shasum -a 256 "$exe" | awk '{print $1}')",
+  "executableModifiedAt": $(stat -f%m "$exe"),
+  "d3d12SHA256": $d3d12,
+  "dxgiSHA256": $dxgi,
+  "sourceHead": "$source_head",
+  "worktreeSHA256": "$worktree_sha",
+  "worktreeStamp": "$worktree_stamp",
+  "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
+    mv "$tmp" "$manifest"
+}
+if [ "$build_runtime" = 1 ] && [ -n "${VICTORY_RUNTIME_MANIFEST:-}" ]; then
+    write_runtime_manifest
+fi
+if [ "${VICTORY_BUILD_ONLY:-0}" = 1 ]; then
+    exit 0
 fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 export WINEDEBUG="${WINEDEBUG:--all}"

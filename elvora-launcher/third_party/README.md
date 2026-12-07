@@ -29,6 +29,22 @@ If you want to link these crates directly into an Elvora component, the
 licensor must put that component under GPL-3.0-or-later and convey the combined
 work under GPL-3.0. That decision has not been made here.
 
+## Elvora-owned runtime build
+
+The runtime remains a separate GPL process, but Elvora can own and verify its build:
+
+```sh
+scripts/build-victory.sh
+```
+
+The script builds the vendored source once and writes
+`target/elvora-victory-runtime.json` beside the executable. `VXRuntimeManager` verifies the
+source HEAD, a content/stat fingerprint of the dirty paths, executable size/SHA-256/mtime and
+optional Metal host DLLs before asking `victory.sh` to skip its Cargo build with
+`VICTORY_SKIP_BUILD=1`. A stale or missing record falls back to the normal build. This removes
+a per-launch runtime Cargo build; it does not move the Windows PE runtime into the Elvora
+process and does not change the licence boundary.
+
 ## Provenance and integrity
 
 `victory-macos/ELVORA-PROVENANCE.md` records the upstream commit, the import

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import ElvoraCore
@@ -196,6 +197,52 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(plan.cache?.layout.titleID, "game")
         XCTAssertTrue(plan.cacheApplied)
         XCTAssertEqual(plan.source, game)
+    }
+
+    func testAMissingOrInvalidRuntimeManifestLeavesTheSkipSwitchesUnset() throws {
+        let missing = try plan()
+        XCTAssertFalse(missing.runtimePrebuilt)
+        XCTAssertNil(missing.environment["VICTORY_SKIP_BUILD"])
+        XCTAssertNil(missing.environment["VICTORY_RUNTIME_TARGET_DIR"])
+
+        try Data("not a runtime manifest".utf8).write(to: VXRuntimeManager.manifestURL(root: checkout))
+        let invalid = try plan()
+        XCTAssertFalse(invalid.runtimePrebuilt)
+        XCTAssertNil(invalid.environment["VICTORY_SKIP_BUILD"])
+        XCTAssertNil(invalid.environment["VICTORY_RUNTIME_TARGET_DIR"])
+        XCTAssertTrue(invalid.runtimeDetail.contains("cannot be used"))
+    }
+
+    func testAVerifiedRuntimeManifestMakesTheNextPlanSkipCargo() throws {
+        let target = checkout.appendingPathComponent("target", isDirectory: true)
+        let executable = target.appendingPathComponent("x86_64-pc-windows-gnullvm/release/victory.exe")
+        let data = Data("MZ prebuilt".utf8)
+        try data.write(to: executable)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let manifest = VXRuntimeManifest(targetDir: target.path,
+                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
+                                         executableBytes: Int64(data.count),
+                                         executableSHA256: digest,
+                                         executableModifiedAt: 0,
+                                         sourceHead: "unknown", worktreeSHA256: "unknown",
+                                         worktreeStamp: "unknown",
+                                         builtAt: "2026-12-07T00:00:00Z")
+        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: checkout))
+
+        let prebuiltPlan = try plan()
+        XCTAssertTrue(prebuiltPlan.runtimePrebuilt)
+        XCTAssertEqual(prebuiltPlan.environment["VICTORY_SKIP_BUILD"], "1")
+        XCTAssertEqual(prebuiltPlan.environment["VICTORY_RUNTIME_TARGET_DIR"], target.path)
+        XCTAssertEqual(prebuiltPlan.environment["VICTORY_RUNTIME_MANIFEST"],
+                       VXRuntimeManager.manifestURL(root: checkout).path)
+        XCTAssertTrue(prebuiltPlan.runtimeDetail.contains("its Cargo build is skipped"))
+
+        try Data("MZ changed".utf8).write(to: executable)
+        let stale = try plan()
+        XCTAssertFalse(stale.runtimePrebuilt)
+        XCTAssertNil(stale.environment["VICTORY_SKIP_BUILD"])
+        XCTAssertNil(stale.environment["VICTORY_RUNTIME_TARGET_DIR"])
+        XCTAssertTrue(stale.runtimeDetail.contains("stale"))
     }
 
     func testAFaultTrackedTitleWithoutWideListsLeavesTheCacheUnsetForTheFirstRun() throws {
