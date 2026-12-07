@@ -51,7 +51,7 @@ claimable GTA VI run by themselves. A log whose frame lines are all inside the w
 with its line count, not reported as a log without frames, and frame lines without a positive frame
 time are counted in `unmeasurable_frames` instead of being dropped silently.
 
-VX also records a small **partial host capture** for each launch: once every two seconds it sums
+VX also records a small **partial host capture** for each launch: once every six seconds it sums
 the CPU% and resident memory of the shell/Wine/title process tree under the launch PID. It is
 stored as `source = realOther`, `frameMetricsAvailable = false`, with the launch token as its
 provenance. It is useful for spotting CPU or memory pressure, but it cannot produce an FPS claim

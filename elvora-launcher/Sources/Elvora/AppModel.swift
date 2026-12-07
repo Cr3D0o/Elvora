@@ -1,5 +1,6 @@
 import AstrixVision
 import ElvoraCore
+import Dispatch
 import ElvoraMediaServer
 import ElvoraOnline
 import AppKit
@@ -231,6 +232,10 @@ struct XboxVXState: Equatable {
     var output: String?
     var performance: String?
     var log: URL?
+    /// What the finished run's own frame lines said and what the next launch will apply.
+    var tuning: String? = nil
+    /// The cache identity and placement the run planned, kept after it stops for the panel.
+    var cache: VXCacheState? = nil
 
     var isLive: Bool { phase == .starting || phase == .running || phase == .stopping }
 }
@@ -664,6 +669,15 @@ final class AppModel: ObservableObject {
     private var xboxVXTask: Task<Void, Never>?
     private var xboxVXStatusTask: Task<Void, Never>?
     private var xboxVXStopTask: Task<Void, Never>?
+    /// Reads only what the runtime appended since the last poll, so a long run does not make the
+    /// launcher re-read a growing log every two seconds.
+    private var vxTail: VXLogTail?
+    /// Counts polls; the process-tree sample runs every third one (about six seconds).
+    private var vxPollTick = 0
+    /// The run whose report was already settled, so one run joins the evidence once.
+    private var vxAnalyzed: String?
+    /// macOS memory-pressure notices while a VX run is live.
+    private var vxPressure: DispatchSourceMemoryPressure?
     /// The host-only VX capture for the live run; nil when no launch has produced one.
     var vxCapture: PerformanceCapture?
     var vxCaptureStarted: Date?
@@ -4137,7 +4151,10 @@ final class AppModel: ObservableObject {
                 do {
                     // One owner for stage, readiness and plan: deciding the staging here once
                     // handed `plan` the nested dump it refuses, before any runtime log existed.
-                    let plan = try VXPlay.preparePlay(executable: executable)
+                    let plan = try VXPlay.preparePlay(executable: executable,
+                                                     tuning: VXTuningStore().load(),
+                                                     titleID: game.titleID,
+                                                     build: game.version)
                     return .started(try VXPlay.start(plan))
                 } catch {
                     return .failed((error as? VXPlay.Failure)?.message ?? error.localizedDescription)
@@ -4171,10 +4188,15 @@ final class AppModel: ObservableObject {
             case .started(let session):
                 self.xboxVXSession = session
                 self.startVXCapture(game: game, session: session)
+                self.vxTail = VXLogTail()
+                self.vxPollTick = 0
+                self.vxAnalyzed = nil
+                self.startVXPressureWatch()
                 self.xboxVX = XboxVXState(gameID: id, phase: .running,
                                                     status: T.text(.xboxPlayRunning), output: nil,
                                                     performance: session.plan.performance.summary,
-                                                    log: session.plan.log)
+                                                    log: session.plan.log,
+                                                    cache: session.plan.cache)
                 self.show(T.text(.xboxPlayRunning), symbol: "play.fill")
                 self.pollVX(id: id, session: session)
             case .failed(let message):
@@ -4202,13 +4224,18 @@ final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard let self, self.xboxVXSession?.plan.runToken == session.plan.runToken else { return }
-                let status = await Task.detached(priority: .utility) { VXPlay.status(for: session) }.value
-                guard self.xboxVXSession?.plan.runToken == session.plan.runToken else { return }
-                self.sampleVXCapture(processIdentifier: session.process.processIdentifier)
+                self.vxPollTick += 1
+                self.vxTail?.poll(session.plan.log)
+                let status = VXPlay.status(head: self.vxTail?.head ?? "", tail: self.vxTail?.tail ?? [])
+                // A process-tree sample forks `ps`; every third poll (about six seconds) is
+                // enough for host CPU and resident memory, and leaves the title alone.
+                if self.vxPollTick % 3 == 1 {
+                    self.sampleVXCapture(processIdentifier: session.process.processIdentifier)
+                }
                 self.xboxVX?.status = status.summary
                 self.xboxVX?.output = status.tail.suffix(12).joined(separator: "\n")
                 if !session.process.isRunning {
-                    self.finishVX(id: id, status: status)
+                    self.finishVX(id: id, status: status, session: session)
                     return
                 }
             }
@@ -4216,9 +4243,12 @@ final class AppModel: ObservableObject {
     }
 
     /// Removes the live session but keeps its last report visible, so the panel does not go blank.
-    private func finishVX(id: String, status: VXPlay.Status) {
+    private func finishVX(id: String, status: VXPlay.Status, session: VXPlay.Session) {
         guard xboxVX?.gameID == id else { return }
         finishVXCapture()
+        stopVXPressureWatch()
+        vxTail = nil
+        settleVXRun(id: id, status: status, session: session)
         xboxVXSession = nil
         xboxVXTask = nil
         xboxVXStatusTask = nil
@@ -4227,6 +4257,93 @@ final class AppModel: ObservableObject {
             ?? T.text(.xboxPlayStopped)
         let output = status.tail.suffix(12).joined(separator: "\n")
         if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { xboxVX?.output = output }
+    }
+
+    /// Counts one finished run: its frame report joins the A/B evidence, the resolution governor
+    /// keeps or reverts the lowered scale, and the budget ladder sees a clean or an
+    /// out-of-memory run. It runs off the main actor and never invents a frame the runtime did
+    /// not print.
+    private func settleVXRun(id: String, status: VXPlay.Status, session: VXPlay.Session) {
+        let token = session.plan.runToken
+        guard vxAnalyzed != token else { return }
+        vxAnalyzed = token
+        let log = session.plan.log
+        let optimised = session.plan.performance.mode == .optimised
+        let mode = session.plan.performance.mode.rawValue
+            + (session.plan.performance.tuning.lowDetail ? "-lowdetail" : "")
+            + (session.plan.performance.ceilingProbe ? "-ceiling" : "")
+        let profile = optimised ? session.plan.profile : "checkout-default"
+        let build = status.build ?? "unknown"
+        let ladderRequested = session.plan.environment["VX_GPU_BUDGET_LADDER"] == "1"
+        let plannedBudget = session.plan.performance.gpuBudgetMB
+        let created = (try? log.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+        let duration = max(0, Date().timeIntervalSince(created ?? Date()))
+        Task.detached(priority: .utility) { [weak self] in
+            let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            // One parse of the runtime's frame report, reused by the summary and the governor.
+            let samples = VXFrameLog.samples(in: text)
+            let summary = VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames)
+            let run = summary.map {
+                VXABRun(mode: mode, profile: profile, build: build, titleID: id,
+                        durationSeconds: duration, summary: $0)
+            }
+            let store = VXTuningStore()
+            // One serialized read-modify-write: a pressure notice or a panel toggle made while
+            // this run was settling is not overwritten.
+            let updated = try? store.update { state in
+                state.recordReport(run, samples: samples,
+                                   signals: VXRunSignals(logText: text, titleExit: status.titleExit),
+                                   optimised: optimised,
+                                   ceilingProbe: session.plan.performance.ceilingProbe,
+                                   plannedBudget: plannedBudget,
+                                   ladderRequested: ladderRequested)
+            }
+            let state = updated ?? store.load()
+            let note = Self.vxRunNote(state: state, summary: summary, titleID: id)
+            await MainActor.run { [weak self] in
+                guard let self, self.xboxVX?.gameID == id else { return }
+                self.xboxVX?.tuning = note
+            }
+        }
+    }
+
+    /// The one paragraph the panel keeps after a run: the measured frame report, the tuning that
+    /// survives, and what the A/B still needs.
+    nonisolated static func vxRunNote(state: VXTuningState, summary: VXFrameSummary?,
+                                      titleID: String) -> String {
+        var parts: [String] = []
+        if let summary {
+            parts.append(String(format: "This run: %d report lines, p50 %.1f ms (%.1f fps), p95 %.1f ms, %d draws.",
+                                summary.frames, summary.medianFrameTimeMS, summary.medianFPS,
+                                summary.p95FrameTimeMS, summary.medianDrawsPerFrame))
+        }
+        parts.append(state.summary(titleID: titleID) + ".")
+        parts.append(state.abEvaluation(titleID: titleID).summary)
+        if let next = state.renderScale {
+            parts.append("Next launch renders at scale \(VXTuning.scaleText(next)).")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// macOS memory pressure while the title runs. The live title cannot be resized, so the
+    /// watchdog records the event and the next launch gives host memory up sooner.
+    private func startVXPressureWatch() {
+        stopVXPressureWatch()
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self, self.xboxVX?.isLive == true else { return }
+            let store = VXTuningStore()
+            let state = (try? store.update { $0.recordPressure() }) ?? store.load()
+            self.show("Memory pressure: the next VX launch keeps more memory free.", symbol: "memorychip")
+            self.xboxVX?.tuning = state.summary(titleID: self.xboxVX?.gameID)
+        }
+        source.resume()
+        vxPressure = source
+    }
+
+    private func stopVXPressureWatch() {
+        vxPressure?.cancel()
+        vxPressure = nil
     }
 
     /// Stops the runtime: a start still being prepared is cancelled, a live run is asked through
@@ -4269,7 +4386,7 @@ final class AppModel: ObservableObject {
             // A newer run may have started while the old stop was finishing: never finish it.
             guard self.xboxVXSession?.plan.runToken == token else { return }
             if outcome.exited {
-                self.finishVX(id: id, status: VXPlay.status(for: session))
+                self.finishVX(id: id, status: VXPlay.status(for: session), session: session)
                 self.show(T.text(.xboxPlayStopped), symbol: "stop.circle")
             } else {
                 self.xboxVX?.phase = .running
@@ -4277,6 +4394,15 @@ final class AppModel: ObservableObject {
             }
         }
         xboxVXStopTask = stopTask
+    }
+
+    /// The cache state for the title the panel is actually showing. A stopped run of another
+    /// title must not supply the action target, so the game ID is checked before either source.
+    var currentVXCache: VXCacheState? {
+        guard let game = selectedGame else { return nil }
+        if let state = xboxVX, state.gameID == game.id, let cache = state.cache { return cache }
+        if xboxVXReadinessGameID == game.id { return xboxVXReadiness?.cache }
+        return nil
     }
 
     /// Reads the runtime's prerequisites for the panel without launching it.
@@ -4287,10 +4413,37 @@ final class AppModel: ObservableObject {
         xboxVXReadiness = nil
         Task { [weak self] in
             let readiness = await Task.detached(priority: .utility) {
-                VXPlay.readiness(executable: image.path)
+                VXPlay.readiness(executable: image.path,
+                                 titleID: game.titleID,
+                                 build: game.version)
             }.value
             guard let self, self.xboxVXReadinessGameID == id else { return }
             self.xboxVXReadiness = readiness
+        }
+    }
+
+    /// Moves one title identity's app-owned cache aside. It never deletes anything, never touches
+    /// the Wine prefix, saves or the shared D3DMetal cache, and refuses a live title.
+    func quarantineVXCache() {
+        let cache = currentVXCache
+        guard let cache else {
+            show("No VX cache identity is recorded in this launcher session.", symbol: "archivebox")
+            return
+        }
+        guard xboxVX?.isLive != true else {
+            show("Stop the VX title before quarantining its cache.", symbol: "stop.circle")
+            return
+        }
+        do {
+            if let moved = try cache.layout.quarantine(reason: "user") {
+                show("VX cache moved to \(moved.lastPathComponent); nothing was deleted.",
+                     symbol: "archivebox")
+            } else {
+                show("No VX cache exists yet for this identity.", symbol: "archivebox")
+            }
+        } catch {
+            show("The VX cache was not moved: \(error.localizedDescription)",
+                 symbol: "exclamationmark.triangle.fill")
         }
     }
 
@@ -4298,6 +4451,8 @@ final class AppModel: ObservableObject {
     /// starting is waited for, so the detached start cannot create Wine after the launcher quits.
     func stopVXOnQuit() -> Task<Void, Never>? {
         finishVXCapture()
+        stopVXPressureWatch()
+        vxTail = nil
         xboxVXStatusTask?.cancel()
         xboxVXStatusTask = nil
         if let stopping = xboxVXStopTask {

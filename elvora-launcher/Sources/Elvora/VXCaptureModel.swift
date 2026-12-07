@@ -23,7 +23,7 @@ extension AppModel {
             engine: engine,
             method: "vx-process-tree-ps",
             launcherVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-            sampleIntervalSeconds: 2,
+            sampleIntervalSeconds: 6,
             frameMetricsAvailable: false)
         try? PerformanceLaunchLedger().record(captureID: session.plan.runToken, engine: engine)
         vxCapture = PerformanceCapture(fingerprint: fingerprint, profile: profile,

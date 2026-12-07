@@ -27,8 +27,9 @@ extension AppModel {
                      detail: "The native diagnostic path has no command-list or presenter frame yet. Renderer, JIT, culling, LOD and streaming changes stay gated until a frame path exists.",
                      symbol: "gearshape.2", kind: .info("diagnostic only"), wraps: true),
             PanelRow(id: "performance-vx", title: "VX · Xbox",
-                     detail: "VX drives the separate GPL VIctory process. It starts on the untouched checkout by default; VX_PERFORMANCE_MODE=optimised opts into the candidate profile. Its effect is unmeasured until a real A/B run is compared.",
+                     detail: "VX drives the separate GPL VIctory process. It starts on the untouched checkout by default; VX_PERFORMANCE_MODE=optimised opts into the candidate profile, which on an 8 GB Mac adds 16 MB texture heaps, no empty heap spare, a 30 s idle release and the 420 MiB shader arena. Its effect is unmeasured until a real A/B run is compared.",
                      symbol: "xbox.logo", kind: .info("external runtime"), wraps: true),
+            cacheRow(),
             PanelRow(id: "performance-models", title: "Mathematical models",
                      detail: "Amdahl, cost/break-even, complexity, workload, dependency graph, frame pacing, memory budget, cache and visibility models are in place.",
                      symbol: "function", kind: .info("\(PerformanceLab.techniques.count) techniques")),
@@ -36,17 +37,121 @@ extension AppModel {
                      detail: "\(PerformanceLab.techniques.count) techniques are catalogued and gated. Models are modelled; engine changes are blocked until real frame data exists; comparisons reject synthetic, mismatched, unproven or under-sampled runs.",
                      symbol: "checkmark.shield", kind: .info("\(real.count) claimable sources"), wraps: true),
         ]
+        let tuning = VXTuningStore().load()
+        let titleID = xboxVX?.cache?.identity.titleID
+            ?? xboxVXReadiness?.cache?.identity.titleID
+            ?? xboxVX?.gameID
+        rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VX tuning and A/B evidence",
+                             detail: tuning.summary(titleID: titleID) + ". "
+                                 + tuning.abEvaluation(titleID: titleID).summary,
+                             symbol: "memorychip", kind: .info("\(tuning.runs.count) run(s)"), wraps: true))
+        let sides: [(name: String, mode: VXPlay.PerformanceMode)] = [("Checkout default", .checkout),
+                                                                     ("Optimised 8 GB ladder", .optimised)]
+        rows.append(PanelRow(id: "performance-vx-mode", title: "VX performance side (next launch)",
+                             detail: "Alternate this with the other side for the A/B: five ten-minute runs each, launched alternately. Checkout leaves the runtime's own profile untouched; optimised applies the 8 GB memory ladder. VX_PERFORMANCE_MODE still wins when it is set.",
+                             symbol: "arrow.left.arrow.right",
+                             kind: .choice(options: sides.map { $0.name },
+                                           selected: tuning.mode == "optimised" ? 1 : 0) { [weak self] index in
+                                 self?.setVXPerformanceMode(sides[index].mode)
+                             }, wraps: true))
+        rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VX low-detail draw experiment",
+                             detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. On an M5 Air that cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is an experiment to compare, not a promised gain.",
+                             symbol: "scissors", kind: .toggle(tuning.lowDetail) { [weak self] value in
+                                 self?.setVXLowDetail(value)
+                             }, wraps: true))
+        rows.append(PanelRow(id: "performance-vx-ladder", title: "VX GPU budget ladder",
+                             detail: "On an 8 GB Mac it starts at 2,560 MB, moves up one rung (3,072, then 4,096) after two clean runs, and steps back after an out-of-memory stop. Off by default; 2,048 MB is known to stop this title. A larger Mac seeds the ladder from its own budget.",
+                             symbol: "stairs", kind: .toggle(tuning.ladderEnabled) { [weak self] value in
+                                 self?.setVXBudgetLadder(value)
+                             }, wraps: true))
+        rows.append(PanelRow(id: "performance-vx-governor", title: "VX render-scale governor",
+                             detail: "Off by default. After a GPU-bound run of at least two minutes, the next launch renders at 0.5; if that run is not 5 % faster, the lever reverts and locks. A live title cannot be resized, so this only ever changes the next launch.",
+                             symbol: "arrow.down.right.and.arrow.up.left",
+                             kind: .toggle(tuning.resolutionGovernorEnabled) { [weak self] value in
+                                 self?.setVXResolutionGovernor(value)
+                             }, wraps: true))
+        rows.append(PanelRow(id: "performance-vx-ceiling", title: "VX CPU ceiling probe (one run)",
+                             detail: "Runs the optimised side with VICTORY_NO_DRAWS=1: every draw is dropped and the window stays black, but the title's own CPU work runs, so the frame time is the ceiling no GPU lever can raise. The switch turns itself off after that run; it does not apply to the checkout side.",
+                             symbol: "rectangle.slash",
+                             kind: .toggle(tuning.ceilingProbe) { [weak self] value in
+                                 self?.setVXCeilingProbe(value)
+                             }, wraps: true))
+        rows.append(PanelRow(id: "performance-vx-reset", title: "Reset VX tuning",
+                             detail: "Forgets the GPU budget ladder, the render-scale lock, the pressure thresholds and the A/B history. The next launch is the untouched checkout again.",
+                             symbol: "arrow.counterclockwise",
+                             kind: .action(destructive: true) { [weak self] in self?.resetVXTuning() }))
         if let comparison = latestComparison(in: real) {
             let verdict = comparison.isClaimable ? comparison.verdict.rawValue : "inconclusive"
-            let reasons = comparison.reasons.isEmpty ? "three-run protocol met" : comparison.reasons.joined(separator: "; ")
+            let reasons = comparison.reasons.isEmpty ? "recorded-run gate met" : comparison.reasons.joined(separator: "; ")
             rows.append(PanelRow(id: "performance-comparison", title: "Latest recorded comparison",
                                  detail: "\(comparison.beforeRuns) baseline run(s) vs \(comparison.afterRuns) candidate run(s): \(reasons).",
                                  symbol: "arrow.left.arrow.right", kind: .info(verdict), wraps: true))
         }
         rows.append(PanelRow(id: "performance-protocol", title: "Real-run protocol",
-                             detail: "Same title build, stage and scene; three runs per profile; warm-up excluded. ARCANE and VX samples are never mixed.",
-                             symbol: "list.number", kind: .info("3-run minimum"), wraps: true))
+                             detail: "Same title build, stage and scene; five ten-minute runs per VX profile, warm-up excluded, the two sides launched alternately so the Mac's heat cannot favour one. ARCANE and VX samples are never mixed.",
+                             symbol: "list.number", kind: .info("5-run minimum"), wraps: true))
         return rows
+    }
+
+    /// The cache identity and placement for the last planned run. The quarantine row is an
+    /// explicit move, never a delete; it is omitted until a plan has recorded an identity.
+    private func cacheRow() -> PanelRow {
+        guard let cache = currentVXCache else {
+            return PanelRow(id: "performance-vx-cache", title: "VX cache identity",
+                            detail: "No VX plan is recorded in this launcher session. The next Play keys its shader cache by title, build, runtime, profile and host under ~/Library/Caches/Elvora/Victory/<title>/<identity>/cache.",
+                            symbol: "externaldrive", kind: .info("not planned"), wraps: true)
+        }
+        let report = VXCache.report(cache: cache.layout.cacheURL,
+                                    driver: cache.layout.driverCacheURL,
+                                    limit: 5_000,
+                                    libraryMapped: VXCache.libraryMapped(log: xboxVX?.log))
+        return PanelRow(id: "performance-vx-cache", title: "VX cache identity",
+                        detail: "\(cache.identity.short) · \(cache.layout.cacheURL.path)\n\(report.detail)\nQuarantine moves only this identity's cache into \(cache.layout.quarantineRoot.path); it never deletes it, touches the Wine prefix, saves or the shared D3DMetal cache.",
+                        symbol: "externaldrive",
+                        kind: .action(destructive: false) { [weak self] in self?.quarantineVXCache() },
+                        wraps: true)
+    }
+
+    /// The A/B side is a persisted choice, read at the next launch; a live title is untouched.
+    func setVXPerformanceMode(_ mode: VXPlay.PerformanceMode) {
+        _ = try? VXTuningStore().update { $0.mode = mode.rawValue }
+        show(mode == .optimised ? "Next VX launch: optimised 8 GB ladder."
+                                : "Next VX launch: checkout default.",
+             symbol: "arrow.left.arrow.right")
+    }
+
+    /// The low-detail experiment is a persisted choice, applied at the next launch; changing it
+    /// now cannot alter a title that is already running.
+    func setVXLowDetail(_ on: Bool) {
+        _ = try? VXTuningStore().update { $0.lowDetail = on }
+        show(on ? "VX low-detail draws are on for the next launch." : "VX low-detail draws are off.",
+             symbol: "scissors")
+    }
+
+    /// The budget ladder steps up only after two clean runs; a stop must be explicit.
+    func setVXBudgetLadder(_ on: Bool) {
+        _ = try? VXTuningStore().update { $0.ladderEnabled = on }
+        show(on ? "VX GPU budget ladder is on." : "VX GPU budget ladder is off.", symbol: "stairs")
+    }
+
+    /// The governor is an experiment with an inconclusive own measurement, so it is opt-in.
+    func setVXResolutionGovernor(_ on: Bool) {
+        _ = try? VXTuningStore().update { $0.resolutionGovernorEnabled = on }
+        show(on ? "VX render-scale governor is on." : "VX render-scale governor is off.",
+             symbol: "arrow.down.right.and.arrow.up.left")
+    }
+
+    /// One black-screen run measures the CPU ceiling; it turns itself off when the run settles.
+    func setVXCeilingProbe(_ on: Bool) {
+        _ = try? VXTuningStore().update { $0.ceilingProbe = on }
+        show(on ? "Next VX launch is a CPU ceiling probe (the window stays black)."
+                : "VX CPU ceiling probe is off.",
+             symbol: "rectangle.slash")
+    }
+
+    func resetVXTuning() {
+        VXTuningStore().reset()
+        show("VX tuning reset; the next launch is the checkout default.", symbol: "arrow.counterclockwise")
     }
 
     private func latestComparison(in runs: [PerformanceRun]) -> PerformanceComparison? {

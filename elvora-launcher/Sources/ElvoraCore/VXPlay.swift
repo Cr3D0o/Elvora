@@ -36,6 +36,13 @@ public enum VXPlay {
         public let performance: Performance
         /// Identifies this run in the lock, so a delayed handler cannot delete a newer run's lock.
         public let runToken: String
+        /// The title's real ID when the caller knows it; the cache context falls back to the
+        /// source folder name when it does not.
+        public let titleID: String?
+        /// The untouched source executable. `game` may be a symlink stage for a nested dump.
+        public let source: URL?
+        /// The per-title, per-identity cache placement and its Windows path.
+        public let cache: VXCacheState?
     }
 
     /// Which side of the VX A/B a run is on: the checkout's own defaults, or the candidate profile.
@@ -60,6 +67,10 @@ public enum VXPlay {
         /// Whether the low-memory extras (upscaler and pool step-over) were applied.
         public let memorySaver: Bool
         public let mode: PerformanceMode
+        /// Whether this launch is the one-run no-draws CPU ceiling diagnostic.
+        public let ceilingProbe: Bool
+        /// The extra documented switches applied for this Mac, empty on the checkout side.
+        public let tuning: VXTuning
 
         public var summary: String {
             let gpu = host == "metal" ? "VIctory Metal host" : "D3DMetal"
@@ -67,7 +78,9 @@ public enum VXPlay {
                 return "checkout default · \(console) · \(memoryGB) GB Mac · \(gpu)"
             }
             let extras = memorySaver ? " · low-memory switches" : ""
-            return "\(profile) · \(console) · \(memoryGB) GB Mac · \(gpu) · GPU budget \(gpuBudgetMB) MB\(extras)"
+            let ladder = tuning.summary.isEmpty ? "" : " · \(tuning.summary)"
+            let probe = ceilingProbe ? " · CPU ceiling probe (no draws)" : ""
+            return "\(profile) · \(console) · \(memoryGB) GB Mac · \(gpu) · GPU budget \(gpuBudgetMB) MB\(extras)\(ladder)\(probe)"
         }
     }
 
@@ -133,7 +146,7 @@ public enum VXPlay {
     /// One installation/readiness check, with the path or reason the panel should show.
     public struct Readiness: Equatable, Sendable {
         public enum Requirement: String, CaseIterable, Sendable {
-            case script, wine, wineserver, d3dMetal, victory, profile, title, packages, prefix
+            case script, wine, wineserver, d3dMetal, victory, profile, title, packages, prefix, storage
 
             public var title: String {
                 switch self {
@@ -146,6 +159,7 @@ public enum VXPlay {
                 case .title: return "Game executable"
                 case .packages: return "Flat game packages"
                 case .prefix: return "Wine prefix"
+                case .storage: return "Game storage"
                 }
             }
         }
@@ -157,9 +171,19 @@ public enum VXPlay {
         }
 
         public let items: [Item]
+        /// The identity the plan would use, when the runtime, profile and title were readable.
+        public let cache: VXCacheState?
+
+        public init(items: [Item], cache: VXCacheState? = nil) {
+            self.items = items
+            self.cache = cache
+        }
 
         public var isReady: Bool { items.allSatisfy(\.ready) }
         public var missing: [Item] { items.filter { !$0.ready } }
+        /// A network volume is shown as a warning but does not refuse a Play: the runtime's
+        /// DirectStorage workers are documented for a share, and the user chose the dump.
+        public var blocksPlay: Bool { missing.allSatisfy { $0.requirement == .storage } }
         public var summary: String {
             if isReady { return "All VX runtime prerequisites are ready." }
             return missing.map { "\($0.requirement.title): \($0.detail)" }.joined(separator: "\n")
@@ -286,11 +310,15 @@ public enum VXPlay {
     /// complete checklist before Play. `plan` remains the strict gate and repeats the checks it
     /// needs before starting the script.
     public static func readiness(executable original: URL,
+                                 source: URL? = nil,
+                                 titleID: String? = nil,
+                                 build: String? = nil,
                                  environment: [String: String] = ProcessInfo.processInfo.environment,
                                  script: URL? = nil,
                                  physicalMemory: UInt64? = nil,
                                  home: URL? = nil,
-                                 fileManager: FileManager = .default) -> Readiness {
+                                 fileManager: FileManager = .default,
+                                 driverCacheURL: URL? = nil) -> Readiness {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
         let originalFolder = original.deletingLastPathComponent()
@@ -369,7 +397,43 @@ public enum VXPlay {
         items.append(.init(requirement: .prefix,
                            ready: !hasPrefix || manager.fileExists(atPath: prefix.appendingPathComponent("drive_c").path),
                            detail: hasPrefix ? prefix.path : "\(prefix.path) will be created on the first Wine run."))
-        return Readiness(items: items)
+        // A network volume turns every package read into a wait; a local SSD is what the runtime's
+        // streaming assumes. Low free space is named without blocking a run the user chose.
+        // Report the dump the user picked, not the local stage: a nested network dump must keep
+        // its warning even though the packages are symlinked from a local folder.
+        let host: String = {
+            guard let wine else { return "d3d12" }
+            return resolvedHost(wine: wine, environment: environment, fileManager: manager) ?? "unknown"
+        }()
+        // The cache identity hashes only the title executable, runtime and profile. Readiness
+        // still works when one is missing; the storage row then falls back to the old prefix scan.
+        let cacheContext: VXCacheState? = {
+            guard let root, let victory, let profile, let metalVersion else { return nil }
+            return try? VXCacheState.make(titleID: titleID,
+                                            build: build,
+                                            source: source ?? original,
+                                            runtime: victory,
+                                            host: host,
+                                            d3dMetalVersion: metalVersion,
+                                            profile: profile,
+                                            home: home,
+                                            fileManager: manager,
+                                            driverCacheURL: driverCacheURL)
+        }()
+        let cacheURL = cacheContext?.layout.cacheURL ?? prefix
+        let storage = VXStorage.report(dump: (source ?? original).deletingLastPathComponent(),
+                                       cache: cacheURL, fileManager: manager)
+        // A cold shader cache explains a slow first launch; the scan is bounded so opening the
+        // panel does not walk tens of thousands of files.
+        let cacheReport = cacheContext.map {
+            VXCache.report(cache: $0.layout.cacheURL, driver: $0.layout.driverCacheURL,
+                           limit: 5_000, fileManager: manager)
+        } ?? (hasPrefix ? VXCache.report(prefix: prefix, limit: 5_000, fileManager: manager) : nil)
+        var storageParts = [storage.summary, cacheReport?.summary].compactMap { $0 }
+        if !storage.isReady { storageParts.append("the runtime's VICTORY_DSTORAGE_WORKERS is documented for a share") }
+        let storageDetail = storageParts.joined(separator: " · ")
+        items.append(.init(requirement: .storage, ready: storage.isReady, detail: storageDetail))
+        return Readiness(items: items, cache: cacheContext)
     }
 
     /// The vendored checkout, used only when the external one is absent.
@@ -410,7 +474,12 @@ public enum VXPlay {
                             console: String? = nil,
                             physicalMemory: UInt64? = nil,
                             home: URL? = nil,
-                            fileManager: FileManager = .default) throws -> Plan {
+                            fileManager: FileManager = .default,
+                            tuning: VXTuningState = .none,
+                            titleID: String? = nil,
+                            source: URL? = nil,
+                            build: String? = nil,
+                            cacheContext: VXCacheState? = nil) throws -> Plan {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
         let root = try resolveRoot(environment: environment, explicitScript: script, fileManager: manager)
@@ -464,6 +533,10 @@ public enum VXPlay {
                               "VX_PERFORMANCE_MODE is optimised or checkout, not \(raw).")
             }
             mode = parsed
+        } else if let stored = tuning.mode, let parsed = PerformanceMode(rawValue: stored) {
+            // The panel's persisted side, so the user can alternate checkout and optimised for
+            // the five-run A/B without editing the environment. The environment still wins.
+            mode = parsed
         } else {
             // Until a real GTA VI A/B proves the candidate profile, VX starts on the untouched
             // checkout. The candidate is opt-in, not an assumed improvement.
@@ -471,7 +544,30 @@ public enum VXPlay {
         }
         let performance = try applyPerformance(profile: profile, console: console, memory: memory,
                                                wine: wine, environment: &environment, mode: mode,
-                                               fileManager: manager)
+                                               state: tuning, fileManager: manager)
+        let sourceURL = source ?? executable
+        let cache: VXCacheState
+        if let cacheContext {
+            cache = cacheContext
+        } else {
+            let wineRoot = wine.deletingLastPathComponent().deletingLastPathComponent()
+            let metal = wineRoot.appendingPathComponent("lib/external/D3DMetal.framework")
+            let metalVersion = d3dMetalVersion(metal, fileManager: manager) ?? "unknown"
+            let profileFile = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
+            cache = try VXCacheState.make(titleID: titleID,
+                                            build: build,
+                                            source: sourceURL,
+                                            runtime: victory,
+                                            host: performance.host,
+                                            d3dMetalVersion: metalVersion,
+                                            profile: profileFile,
+                                            home: home,
+                                            fileManager: manager)
+        }
+        // The runtime's cache is app-owned and outside the Wine prefix. The data directory is
+        // intentionally untouched: saves and profiles stay where the runtime put them.
+        VXLaunchEnvironment.apply(cache, to: &environment)
+        try VXLaunchEnvironment.validate(cache, environment: environment)
         let quit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
         environment["VICTORY_QUIT_FILE"] = quit.path
 
@@ -493,7 +589,10 @@ public enum VXPlay {
                     profile: profile,
                     console: console,
                     performance: performance,
-                    runToken: UUID().uuidString)
+                    runToken: UUID().uuidString,
+                    titleID: titleID ?? cache.identity.titleID,
+                    source: sourceURL,
+                    cache: cache)
     }
 
     /// The only way to prepare a Play: the dump is staged, then readiness and the plan are built
@@ -510,16 +609,26 @@ public enum VXPlay {
                                    console: String? = nil,
                                    physicalMemory: UInt64? = nil,
                                    home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                                   fileManager: FileManager = .default) throws -> Plan {
+                                   fileManager: FileManager = .default,
+                                   tuning: VXTuningState = .none,
+                                   titleID: String? = nil,
+                                   build: String? = nil,
+                                   driverCacheURL: URL? = nil) throws -> Plan {
         let staged = try stageGameFiles(for: executable, home: home, fileManager: fileManager)
-        let readiness = readiness(executable: staged, environment: environment, script: script,
-                                  physicalMemory: physicalMemory, home: home, fileManager: fileManager)
-        guard readiness.isReady else {
+        let readiness = readiness(executable: staged, source: executable,
+                                  titleID: titleID, build: build,
+                                  environment: environment, script: script,
+                                  physicalMemory: physicalMemory, home: home,
+                                  fileManager: fileManager,
+                                  driverCacheURL: driverCacheURL)
+        guard readiness.blocksPlay else {
             throw Failure("VX is not ready", readiness.summary)
         }
         return try plan(executable: staged, environment: environment, script: script, log: log,
                         lock: lock, quit: quit, profile: profile, console: console,
-                        physicalMemory: physicalMemory, home: home, fileManager: fileManager)
+                        physicalMemory: physicalMemory, home: home, fileManager: fileManager,
+                        tuning: tuning, titleID: titleID, source: executable, build: build,
+                        cacheContext: readiness.cache)
     }
 
     /// Starts the plan's script with its output appended to the run log. The lock is taken here,
@@ -532,6 +641,9 @@ public enum VXPlay {
             }
             try fileManager.createDirectory(at: plan.log.deletingLastPathComponent(),
                                             withIntermediateDirectories: true)
+            // Session hygiene: logs older than two weeks go, the newest run never does. This
+            // never touches a game file or a save.
+            VXSessionHygiene.pruneLogs(in: plan.log.deletingLastPathComponent(), fileManager: fileManager)
             if !fileManager.fileExists(atPath: plan.log.path) {
                 fileManager.createFile(atPath: plan.log.path, contents: nil)
             }
@@ -609,35 +721,49 @@ public enum VXPlay {
     }
 
     public static func status(log: URL, tailLines: Int = 40) -> Status {
-        var status = Status()
         let text = readHeadAndTail(log)
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var status = Status()
         status.tail = Array(lines.suffix(tailLines))
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("build          ") {
-                status.build = String(trimmed.dropFirst("build          ".count))
-            } else if trimmed.hasPrefix("console        ") {
-                status.console = String(trimmed.dropFirst("console        ".count))
-            } else if trimmed.hasPrefix("title dll      ") {
-                let name = String(trimmed.dropFirst("title dll      ".count))
-                if !name.isEmpty, !status.titleDLLs.contains(name) { status.titleDLLs.append(name) }
-            } else if trimmed.hasPrefix("missing dlls   ") {
-                let names = String(trimmed.dropFirst("missing dlls   ".count))
-                    .split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                for name in names where !status.missingDLLs.contains(name) { status.missingDLLs.append(name) }
-            } else if trimmed.hasPrefix("title exited with ") {
-                status.titleExit = String(trimmed.dropFirst("title exited with ".count))
-            } else if status.titleExit == nil, let exit = exitCode(in: trimmed) {
-                status.titleExit = exit
-            } else if status.host == nil,
-                      let backend = hostBackend(in: trimmed) {
-                status.host = backend
-            }
-        }
+        for line in lines { parse(line, into: &status) }
         return status
+    }
+
+    /// The same reading from a memoized head and the lines an incremental tail already holds. The
+    /// live poll uses this so it does not re-read a growing log every two seconds.
+    public static func status(head: String, tail: [String], tailLines: Int = 40) -> Status {
+        var status = Status()
+        status.tail = Array(tail.suffix(tailLines))
+        for line in head.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            parse(line, into: &status)
+        }
+        for line in tail { parse(line, into: &status) }
+        return status
+    }
+
+    private static func parse(_ line: String, into status: inout Status) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("build          ") {
+            status.build = String(trimmed.dropFirst("build          ".count))
+        } else if trimmed.hasPrefix("console        ") {
+            status.console = String(trimmed.dropFirst("console        ".count))
+        } else if trimmed.hasPrefix("title dll      ") {
+            let name = String(trimmed.dropFirst("title dll      ".count))
+            if !name.isEmpty, !status.titleDLLs.contains(name) { status.titleDLLs.append(name) }
+        } else if trimmed.hasPrefix("missing dlls   ") {
+            let names = String(trimmed.dropFirst("missing dlls   ".count))
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            for name in names where !status.missingDLLs.contains(name) { status.missingDLLs.append(name) }
+        } else if trimmed.hasPrefix("title exited with ") {
+            status.titleExit = String(trimmed.dropFirst("title exited with ".count))
+        } else if status.titleExit == nil, let exit = exitCode(in: trimmed) {
+            status.titleExit = exit
+        } else if status.host == nil,
+                  let backend = hostBackend(in: trimmed) {
+            status.host = backend
+        }
     }
 
     /// The runtime's last line ends `…; exiting with 0`, the only exit form a real log carries;
@@ -785,17 +911,17 @@ public enum VXPlay {
     /// conservative cap for the host GPU heaps, not a measured prediction for the title.
     private static func applyPerformance(profile: String, console: String, memory: UInt64,
                                          wine: URL, environment: inout [String: String],
-                                         mode: PerformanceMode,
+                                         mode: PerformanceMode, state: VXTuningState,
                                          fileManager: FileManager) throws -> Performance {
         let memoryGB = max(1, Int(memory / (1 << 30)))
-        let requestedHost = environment["VICTORY_HOST"]?.trimmingCharacters(in: .whitespaces) ?? ""
-        if !requestedHost.isEmpty, requestedHost != "metal", requestedHost != "d3d12" {
+        let host: String
+        if let resolved = resolvedHost(wine: wine, environment: environment, fileManager: fileManager) {
+            host = resolved
+        } else {
+            let requested = environment["VICTORY_HOST"]?.trimmingCharacters(in: .whitespaces) ?? ""
             throw Failure("No such VX GPU host",
-                          "VICTORY_HOST is metal or d3d12, not \(requestedHost).")
+                          "VICTORY_HOST is metal or d3d12, not \(requested).")
         }
-        let host = requestedHost.isEmpty
-            ? (supportsMetalHost(wine: wine, fileManager: fileManager) ? "metal" : "d3d12")
-            : requestedHost
 
         func setIfUnset(_ key: String, _ value: String) {
             if environment[key]?.trimmingCharacters(in: .whitespaces).isEmpty != false {
@@ -811,16 +937,24 @@ public enum VXPlay {
             default: fraction = 0.40
             }
             let raw = Int(Double(memoryGB) * 1024 * fraction)
-            // Round up to a whole 512 MiB so the cap does not sit just below a useful heap size.
-            return min(49_152, max(2_048, ((raw + 511) / 512) * 512))
+            // Round up to a whole 512 MiB so the cap does not sit just below a useful heap size,
+            // and never start below the floor 2,048 MB is documented to fail.
+            return min(49_152, max(VXGPUBudgetLadder.floor, ((raw + 511) / 512) * 512))
         }()
         if mode == .checkout {
             // The baseline side of a VX A/B: leave every checkout value untouched.
             return Performance(memoryGB: memoryGB, profile: "checkout-default", console: console, host: host,
-                               gpuBudgetMB: 0, memorySaver: false, mode: mode)
+                               gpuBudgetMB: 0, memorySaver: false, mode: mode, ceilingProbe: false,
+                               tuning: .baseline)
         }
         let requestedBudget = environment["VICTORY_GPU_BUDGET_MB"].flatMap { Int($0) }
-        let gpuBudget = requestedBudget.map { max(2_048, min(49_152, $0)) } ?? automaticBudget
+        // The caller's own budget wins, then the ladder the watchdog persisted, then the memory
+        // fraction. The ladder only ever moves one documented rung at a time.
+        // 2,048 MB is documented to stop this title, so neither a stored budget from an older
+        // build nor an environment override may launch below the ladder's floor.
+        let gpuBudget = requestedBudget.map { max(VXGPUBudgetLadder.floor, min(49_152, $0)) }
+            ?? state.gpuBudgetMB.map { max(VXGPUBudgetLadder.floor, min(49_152, $0)) }
+            ?? automaticBudget
         environment["VICTORY_GPU_BUDGET_MB"] = String(gpuBudget)
         setIfUnset("VICTORY_HOST", host)
 
@@ -841,8 +975,18 @@ public enum VXPlay {
             if memoryGB <= 16 { setIfUnset("VICTORY_UPSCALER", "6") }
         }
 
+        // The 8 GB ladder: smaller texture heaps that empty whole, no empty heap kept, unused
+        // host copies given up after 30 s, the 420 MiB shader arena, the written-pipeline cache
+        // and pipelines started when set. A value the caller set wins over every one of these.
+        let lowDetail = state.lowDetail || environment["VX_LOW_DETAIL"] == "1"
+        let tuning = VXTuning.automatic(memoryGB: memoryGB, state: state, lowDetail: lowDetail)
+        for (key, value) in tuning.environment { setIfUnset(key, value) }
+        // A one-run diagnostic: no host draws, so the title's own CPU work is the whole frame.
+        if state.ceilingProbe { setIfUnset("VICTORY_NO_DRAWS", "1") }
+
         return Performance(memoryGB: memoryGB, profile: profile, console: console, host: host,
-                           gpuBudgetMB: gpuBudget, memorySaver: memorySaver, mode: mode)
+                           gpuBudgetMB: gpuBudget, memorySaver: memorySaver, mode: mode,
+                           ceilingProbe: state.ceilingProbe, tuning: tuning)
     }
 
     /// VIctory's own D3D12/DXGI host needs these Wine DLLs; without them the default D3DMetal
@@ -852,6 +996,17 @@ public enum VXPlay {
             .appendingPathComponent("lib/wine/x86_64-windows")
         return ["winemetal.dll", "victorymsc.dll"]
             .allSatisfy { fileManager.fileExists(atPath: dlls.appendingPathComponent($0).path) }
+    }
+
+    /// The one host decision used by both `plan` and `readiness`: an explicit valid host wins,
+    /// otherwise the Wine DLLs decide. Nil means the caller named an invalid host.
+    private static func resolvedHost(wine: URL, environment: [String: String],
+                                     fileManager: FileManager) -> String? {
+        let requested = environment["VICTORY_HOST"]?.trimmingCharacters(in: .whitespaces) ?? ""
+        if !requested.isEmpty {
+            return requested == "metal" || requested == "d3d12" ? requested : nil
+        }
+        return supportsMetalHost(wine: wine, fileManager: fileManager) ? "metal" : "d3d12"
     }
 
     private static func resolveProfile(_ requested: String?, root: URL, memory: UInt64?,

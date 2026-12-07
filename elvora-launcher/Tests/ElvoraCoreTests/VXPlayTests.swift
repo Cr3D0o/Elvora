@@ -11,6 +11,7 @@ final class VXPlayTests: XCTestCase {
     private var log: URL!
     private var lock: URL!
     private var quit: URL!
+    private var driverCache: URL!
     private let manager = FileManager.default
 
     override func setUpWithError() throws {
@@ -22,6 +23,7 @@ final class VXPlayTests: XCTestCase {
         log = root.appendingPathComponent("logs/run.log")
         lock = root.appendingPathComponent("state/run.lock")
         quit = root.appendingPathComponent("state/quit")
+        driverCache = root.appendingPathComponent("driver/d3dm/victory.exe", isDirectory: true)
         try manager.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
         try manager.createDirectory(at: wine.deletingLastPathComponent(), withIntermediateDirectories: true)
         try manager.createDirectory(at: checkout.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources"), withIntermediateDirectories: true)
@@ -60,7 +62,10 @@ final class VXPlayTests: XCTestCase {
                       environment: [String: String] = [:],
                       memory: UInt64 = 8 << 30,
                       profile: String? = nil,
-                      console: String? = nil) throws -> VXPlay.Plan {
+                      console: String? = nil,
+                      tuning: VXTuningState = .none,
+                      titleID: String? = nil,
+                      build: String? = nil) throws -> VXPlay.Plan {
         try VXPlay.plan(executable: executable ?? game,
                              environment: environment,
                              script: script,
@@ -71,7 +76,30 @@ final class VXPlayTests: XCTestCase {
                              console: console,
                              physicalMemory: memory,
                              home: root,
-                             fileManager: manager)
+                             fileManager: manager,
+                             tuning: tuning,
+                             titleID: titleID,
+                             build: build)
+    }
+
+    func testTheCeilingProbeIsAPlanSwitchOnlyOnTheOptimisedSide() throws {
+        let armed = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"],
+                             tuning: VXTuningState(ceilingProbe: true))
+        XCTAssertTrue(armed.performance.ceilingProbe)
+        XCTAssertEqual(armed.environment["VICTORY_NO_DRAWS"], "1")
+        XCTAssertTrue(armed.performance.summary.contains("ceiling"))
+
+        let checkout = try plan(environment: ["VX_PERFORMANCE_MODE": "checkout"],
+                                tuning: VXTuningState(ceilingProbe: true))
+        XCTAssertFalse(checkout.performance.ceilingProbe)
+        XCTAssertNil(checkout.environment["VICTORY_NO_DRAWS"])
+    }
+
+    func testThePlanRaisesAnEnvironmentBudgetBelowTheFloor() throws {
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised",
+                                          "VICTORY_GPU_BUDGET_MB": "2048"])
+        XCTAssertEqual(plan.performance.gpuBudgetMB, 2_560)
+        XCTAssertEqual(plan.environment["VICTORY_GPU_BUDGET_MB"], "2560")
     }
 
     func testThePlanUsesTheScriptAndTheFlatWindowsPath() throws {
@@ -99,6 +127,74 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(plan.environment["VICTORY_ASYNC_SUBMIT"], "1")
         XCTAssertEqual(plan.environment["VICTORY_STEP_OVER"], "pool")
         XCTAssertEqual(plan.environment["VICTORY_UPSCALER"], "6")
+        XCTAssertEqual(plan.environment["VICTORY_CACHE_DIR"], plan.cache?.layout.windowsCachePath)
+        XCTAssertNil(plan.environment["VICTORY_DATA_DIR"])
+        XCTAssertEqual(plan.cache?.layout.titleID, "game")
+        XCTAssertEqual(plan.source, game)
+    }
+
+    func testThePlanCarriesTheRealTitleIdentityAndLeavesTheDataDirectoryAlone() throws {
+        let plan = try plan(environment: ["VICTORY_DATA_DIR": "/saves"],
+                            titleID: "PPSA01234", build: "01.002.000")
+        XCTAssertEqual(plan.titleID, "PPSA01234")
+        XCTAssertEqual(plan.cache?.identity.titleID, "PPSA01234")
+        XCTAssertEqual(plan.cache?.identity.build, "01.002.000")
+        XCTAssertTrue(plan.cache?.layout.cacheURL.path.contains("/PPSA01234/") ?? false)
+        XCTAssertEqual(plan.environment["VICTORY_DATA_DIR"], "/saves")
+    }
+
+    /// The 8 GB ladder is applied on the optimised side only, and every value is one the runtime
+    /// documents; the checkout side stays untouched.
+    func testThe8GBProfileAddsTheDocumentedMemoryLadder() throws {
+        let optimised = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"])
+        XCTAssertEqual(optimised.environment["VICTORY_TEXTURE_HEAP_MB"], "16")
+        XCTAssertEqual(optimised.environment["VICTORY_TEXTURE_HEAP_SPARE"], "0")
+        XCTAssertEqual(optimised.environment["VICTORY_IDLE_RELEASE_S"], "30")
+        XCTAssertEqual(optimised.environment["VICTORY_SHADER_ARENA_420MIB"], "1")
+        XCTAssertEqual(optimised.environment["VICTORY_WRITTEN_CACHE"], "1")
+        XCTAssertEqual(optimised.environment["VICTORY_PIPELINE_AHEAD"], "1")
+        XCTAssertEqual(optimised.performance.tuning.textureHeapMB, 16)
+        XCTAssertTrue(optimised.performance.summary.contains("16 MB texture heaps"), optimised.performance.summary)
+
+        let checkout = try plan()
+        XCTAssertNil(checkout.environment["VICTORY_TEXTURE_HEAP_MB"])
+        XCTAssertNil(checkout.environment["VICTORY_WRITTEN_CACHE"])
+    }
+
+    func testTheStoredPerformanceSideSelectsTheNextLaunch() throws {
+        let optimised = try plan(tuning: VXTuningState(mode: "optimised"))
+        XCTAssertEqual(optimised.performance.mode, .optimised)
+        XCTAssertEqual(optimised.environment["VICTORY_TEXTURE_HEAP_MB"], "16")
+
+        let checkout = try plan(tuning: VXTuningState(mode: "checkout"))
+        XCTAssertEqual(checkout.performance.mode, .checkout)
+
+        // The environment is the explicit override, and a corrupt stored value is not a crash.
+        let explicit = try plan(environment: ["VX_PERFORMANCE_MODE": "checkout"],
+                                tuning: VXTuningState(mode: "optimised"))
+        XCTAssertEqual(explicit.performance.mode, .checkout)
+        let corrupt = try plan(tuning: VXTuningState(mode: "fast"))
+        XCTAssertEqual(corrupt.performance.mode, .checkout)
+    }
+
+    func testAPersistedBudgetAndScaleWinOverTheAutomaticOnes() throws {
+        let state = VXTuningState(gpuBudgetMB: 3_072, renderScale: 0.75, ramLow: 0.2, ramFree: 0.26)
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"], tuning: state)
+        XCTAssertEqual(plan.performance.gpuBudgetMB, 3_072)
+        XCTAssertEqual(plan.environment["VICTORY_GPU_BUDGET_MB"], "3072")
+        XCTAssertEqual(plan.environment["VICTORY_RENDER_SCALE"], "0.75")
+        XCTAssertEqual(plan.environment["VICTORY_RAM_LOW"], "0.2")
+        XCTAssertEqual(plan.environment["VICTORY_RAM_FREE"], "0.26")
+    }
+
+    func testAManualTuningValueAndTheLowDetailOptInWin() throws {
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised",
+                                          "VICTORY_TEXTURE_HEAP_MB": "32",
+                                          "VX_LOW_DETAIL": "1"])
+        XCTAssertEqual(plan.environment["VICTORY_TEXTURE_HEAP_MB"], "32")
+        XCTAssertEqual(plan.environment["VICTORY_LEAVE_OUT"], VXTuning.lowDetailDraws)
+        XCTAssertEqual(plan.environment["VICTORY_RENDER_SCALE"], "0.5")
+        XCTAssertTrue(plan.performance.summary.contains("low-detail draws"), plan.performance.summary)
     }
 
     func testCheckoutModeLeavesTheCheckoutDefaultsUntouched() throws {
@@ -144,7 +240,9 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(chosen.performance.gpuBudgetMB, 4096)
         XCTAssertEqual(chosen.environment["VICTORY_GPU_BUDGET_MB"], "4096")
         XCTAssertFalse(chosen.performance.memorySaver)
-        XCTAssertEqual(try plan(environment: ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_GPU_BUDGET_MB": "512"]).performance.gpuBudgetMB, 2_048)
+        // 2,048 MB is documented to stop this title, so even an explicit lower value is raised
+        // to the ladder's floor.
+        XCTAssertEqual(try plan(environment: ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_GPU_BUDGET_MB": "512"]).performance.gpuBudgetMB, 2_560)
         XCTAssertThrowsError(try plan(environment: ["VICTORY_HOST": "vulkan"])) { error in
             XCTAssertEqual((error as? VXPlay.Failure)?.title, "No such VX GPU host")
         }
@@ -172,17 +270,39 @@ final class VXPlayTests: XCTestCase {
 
     func testReadinessChecksEveryPrerequisiteAndListsWhatIsMissing() throws {
         let ready = VXPlay.readiness(executable: game, environment: [:], script: script,
-                                          physicalMemory: 8 << 30, home: root, fileManager: manager)
+                                          physicalMemory: 8 << 30, home: root, fileManager: manager,
+                                          driverCacheURL: driverCache)
         XCTAssertTrue(ready.isReady, ready.summary)
-        XCTAssertEqual(ready.items.count, 9)
+        XCTAssertEqual(ready.items.count, 10)
+        let storage = ready.items.first { $0.requirement == .storage }
+        XCTAssertEqual(storage?.ready, true)
+        XCTAssertTrue(storage?.detail.contains("free") ?? false)
+        XCTAssertNotNil(ready.cache)
+        XCTAssertTrue(ready.cache?.layout.cacheURL.path.hasPrefix(root.path) ?? false)
+        XCTAssertEqual(ready.cache?.layout.titleID, "game")
 
         try manager.removeItem(at: checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
         try manager.removeItem(at: game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf"))
         let missing = VXPlay.readiness(executable: game, environment: [:], script: script,
-                                            physicalMemory: 8 << 30, home: root, fileManager: manager)
+                                            physicalMemory: 8 << 30, home: root, fileManager: manager,
+                                            driverCacheURL: driverCache)
         XCTAssertFalse(missing.isReady)
         XCTAssertEqual(Set(missing.missing.map(\.requirement)), [.victory, .packages])
         XCTAssertTrue(missing.summary.contains("victory.exe"))
+    }
+
+    func testANetworkVolumeIsAWarningThatStillAllowsPlay() {
+        let share = VXPlay.Readiness(items: [
+            .init(requirement: .storage, ready: false, detail: "the game dump is on a network volume"),
+        ])
+        XCTAssertFalse(share.isReady)
+        XCTAssertTrue(share.blocksPlay)
+        XCTAssertTrue(share.summary.contains("network"))
+        let broken = VXPlay.Readiness(items: [
+            .init(requirement: .wine, ready: false, detail: "no Wine under target/wine-cx"),
+            .init(requirement: .storage, ready: false, detail: "the game dump is on a network volume"),
+        ])
+        XCTAssertFalse(broken.blocksPlay)
     }
 
     func testAMissingVictoryBinaryIsRefused() throws {
@@ -219,7 +339,8 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: stagedRPF), Data("rpf".utf8))
         XCTAssertTrue(manager.fileExists(atPath: nested.appendingPathComponent("appdata0.rpf").path))
         let readiness = VXPlay.readiness(executable: game, environment: [:], script: script,
-                                              physicalMemory: 8 << 30, home: root, fileManager: manager)
+                                              physicalMemory: 8 << 30, home: root, fileManager: manager,
+                                              driverCacheURL: driverCache)
         XCTAssertTrue(readiness.isReady, readiness.summary)
     }
 
@@ -237,14 +358,18 @@ final class VXPlayTests: XCTestCase {
 
         let first = try VXPlay.preparePlay(executable: game, environment: [:], script: script,
                                            log: log, lock: lock, quit: quit,
-                                           physicalMemory: 8 << 30, home: root, fileManager: manager)
+                                           physicalMemory: 8 << 30, home: root, fileManager: manager,
+                                           driverCacheURL: driverCache)
         XCTAssertNotEqual(first.game.deletingLastPathComponent(), game.deletingLastPathComponent())
         XCTAssertEqual(first.game.resolvingSymlinksInPath(), game.resolvingSymlinksInPath())
+        XCTAssertEqual(first.source, game)
+        XCTAssertEqual(first.cache?.layout.titleID, "game")
 
         XCTAssertNotNil(VXPlay.stagedExecutable(for: game, home: root, fileManager: manager))
         let second = try VXPlay.preparePlay(executable: game, environment: [:], script: script,
                                             log: log, lock: lock, quit: quit,
-                                            physicalMemory: 8 << 30, home: root, fileManager: manager)
+                                            physicalMemory: 8 << 30, home: root, fileManager: manager,
+                                            driverCacheURL: driverCache)
         XCTAssertEqual(second.game, first.game)
     }
 

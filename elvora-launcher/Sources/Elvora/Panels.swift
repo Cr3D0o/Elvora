@@ -203,7 +203,7 @@ extension AppModel {
             let victory = xboxVX?.gameID == game.id ? xboxVX : nil
             let arcane = xboxArcane?.gameID == game.id ? xboxArcane : nil
             if let victory, victory.isLive {
-                let detail = [victory.status, victory.performance, victory.output]
+                let detail = [victory.status, victory.performance, victory.tuning, victory.output]
                     .compactMap { $0 }
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n\n")
@@ -241,7 +241,7 @@ extension AppModel {
                                          kind: .info(""), wraps: true))
                 }
                 if let victory {
-                    let detail = [victory.status, victory.performance, victory.output]
+                    let detail = [victory.status, victory.performance, victory.tuning, victory.output]
                         .compactMap { $0 }
                         .filter { !$0.isEmpty }
                         .joined(separator: "\n\n")

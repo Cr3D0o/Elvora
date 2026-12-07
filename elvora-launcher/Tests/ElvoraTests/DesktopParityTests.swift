@@ -118,12 +118,15 @@ final class DesktopParityTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let rows = model.performanceRows(store: PerformanceStore(folder: folder))
         XCTAssertEqual(rows.map(\.id), ["performance-section", "performance-real", "performance-arcane",
-                                        "performance-vx", "performance-models", "performance-gates",
-                                        "performance-protocol"])
-        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("None recorded"))
-        XCTAssertTrue(rows[2].title.contains("ARCANE"))
-        XCTAssertTrue(rows[3].title.contains("VX"))
-        XCTAssertTrue(try XCTUnwrap(rows[5].detail).contains("50 techniques"))
+                                        "performance-vx", "performance-vx-cache", "performance-models",
+                                        "performance-gates", "performance-vx-tuning", "performance-vx-mode",
+                                        "performance-vx-lowdetail", "performance-vx-ladder",
+                                        "performance-vx-governor", "performance-vx-ceiling",
+                                        "performance-vx-reset", "performance-protocol"])
+        XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("None recorded"))
+        XCTAssertTrue(try row(rows, "performance-arcane").title.contains("ARCANE"))
+        XCTAssertTrue(try row(rows, "performance-vx").title.contains("VX"))
+        XCTAssertTrue(try XCTUnwrap(row(rows, "performance-gates").detail).contains("50 techniques"))
     }
 
     func testThePerformanceLabShowsAPartialVXHostCapture() throws {
@@ -141,8 +144,8 @@ final class DesktopParityTests: XCTestCase {
         capture.record(atSeconds: 10, cpuPercent: 50, residentMB: 2_000)
         try store.save(capture.makeRun(warmupSeconds: 5, notes: "host only"))
         let rows = model.performanceRows(store: store)
-        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("partial VX host capture"))
-        XCTAssertTrue(try XCTUnwrap(rows[5].detail).contains("50 techniques"))
+        XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("partial VX host capture"))
+        XCTAssertTrue(try XCTUnwrap(row(rows, "performance-gates").detail).contains("50 techniques"))
     }
 
     func testThePerformanceLabShowsAThreeRunComparisonWhenEvidenceExists() throws {
