@@ -107,9 +107,15 @@ extension AppModel {
                                     driver: cache.layout.driverCacheURL,
                                     limit: 5_000,
                                     libraryMapped: VXCache.libraryMapped(log: log))
-        let pending = currentVXCacheApplied == false
-            ? "\nThis identity has no wide-store lists yet; this run uses the Wine prefix to seed them, and the cache starts on the next run."
-            : ""
+        let pending: String
+        switch currentVXCacheApplied {
+        case false:
+            pending = "\nThis identity has no wide-store lists yet; this run uses the Wine prefix to seed them, and the cache starts on the next run."
+        case nil:
+            pending = "\nFault tracking needs wide-store lists; a first run without them uses the Wine prefix and applies this cache on the next run."
+        case true:
+            pending = ""
+        }
         return PanelRow(id: "performance-vx-cache", title: "VX cache identity",
                         detail: "\(cache.identity.short) · \(cache.layout.cacheURL.path)\n\(report.detail)\(pending)\nQuarantine moves only this identity's cache into \(cache.layout.quarantineRoot.path); it never deletes it, touches the Wine prefix, saves or the shared D3DMetal cache.",
                         symbol: "externaldrive",

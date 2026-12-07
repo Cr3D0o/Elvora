@@ -339,7 +339,7 @@ launch path. The measured run has moved from the older 150 M budget to
 | `cargo test -p arcane-xbox --lib` | 218 passed, 0 failed, including an RX code-patch protection test |
 | `cargo test -p arcane-cpu --lib` | 105 passed, 0 failed, including locked byte ALU |
 | `cargo test --workspace` | 553 passed, 0 failed |
-| `swift test --filter VXPlayTests` | 28 passed, 0 failed (2026-12-05) |
+| `swift test --filter VXPlayTests` | 28 passed, 0 failed at the time (2026-12-05); 42 on the 0.8.3 tree |
 | `swift test --filter ElvoraTests` | 246 passed, 8 skipped, 0 failed (includes the Xbox panel order and localisation keys) |
 | Real title read + provider check | 587 imports, 155/4/335/93, as above |
 | Real title runtime apply | build `Series 1.0.2.1`, 3/3 watchdog patches, startup archive found; 250M limit, 263,231,341 before the `qsort` probe |
@@ -432,7 +432,8 @@ Lifecycle:
 - stdout and stderr go to a per-run log under
   `~/Library/Logs/Elvora/Victory/`;
 - the launcher polls the log every two seconds and shows `build`, `console`,
-  `title dll`, `missing dlls` and `title exited with` markers;
+  `title dll`, `missing dlls` and `title exited with` markers (the host capture is
+  every six seconds since 0.8.3);
 - while any VX runtime is live, starting another title is refused, an
   in-flight report scan is cancelled, and the panel hides the native diagnostic,
   Retry and (once stopping) Stop so no second heavy job can run;
