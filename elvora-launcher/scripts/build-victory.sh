@@ -28,4 +28,5 @@ VICTORY_BUILD_ONLY=1 VICTORY_RUNTIME_MANIFEST="$manifest" "$script"
     exit 1
 }
 echo "VIctory runtime build record: $manifest"
-echo "Elvora will verify it before skipping Cargo on the next Play."
+echo "Host: ${VICTORY_HOST:-d3d12}"
+echo "To use this owned build, point VICTORY_ROOT at $source (or update the external checkout's tools/macos/victory.sh first)."

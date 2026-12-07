@@ -9,10 +9,12 @@ import Foundation
 /// an edited source tree or a replaced binary falls back to a normal build instead of running
 /// stale code.
 public struct VXRuntimeManifest: Codable, Equatable, Sendable {
-    public static let schemaVersion = 4
+    public static let schemaVersion = 5
 
     public let version: Int
     public let target: String
+    /// The GPU host the build targeted: `d3d12` (D3DMetal) or `metal` (VIctory's own D3D12).
+    public let host: String
     public let targetDir: String
     /// Path relative to `targetDir`, for example `x86_64-pc-windows-gnullvm/release/victory.exe`.
     public let executable: String
@@ -34,6 +36,7 @@ public struct VXRuntimeManifest: Codable, Equatable, Sendable {
 
     public init(version: Int = VXRuntimeManifest.schemaVersion,
                 target: String = "x86_64-pc-windows-gnullvm",
+                host: String = "d3d12",
                 targetDir: String,
                 executable: String,
                 executableBytes: Int64,
@@ -47,6 +50,7 @@ public struct VXRuntimeManifest: Codable, Equatable, Sendable {
                 builtAt: String) {
         self.version = version
         self.target = target
+        self.host = host
         self.targetDir = targetDir
         self.executable = executable
         self.executableBytes = executableBytes
@@ -113,6 +117,7 @@ public enum VXRuntimeManager {
     /// a missing or malformed record, a changed source worktree, a replaced executable, or a
     /// symlink means the normal build path is used.
     public static func inspect(root: URL,
+                               expectedHost: String? = nil,
                                fileManager: FileManager = .default) -> VXRuntimeStatus {
         let root = root.standardizedFileURL
         let manifestURL = manifestURL(root: root)
@@ -130,17 +135,22 @@ public enum VXRuntimeManager {
         guard manifest.target == target else {
             return .invalid("the manifest is for \(manifest.target), not \(target)")
         }
+        if let expectedHost, manifest.host != expectedHost {
+            return .invalid("the runtime was built for \(manifest.host), not \(expectedHost)")
+        }
         guard !manifest.executable.hasPrefix("/"),
               !manifest.executable.split(separator: "/").contains("..") else {
             return .invalid("the executable path is not relative")
         }
-        let targetDir = URL(fileURLWithPath: manifest.targetDir).standardizedFileURL
-        let rootPath = root.path
+        let resolvedRoot = root.resolvingSymlinksInPath()
+        let targetDir = URL(fileURLWithPath: manifest.targetDir).resolvingSymlinksInPath()
+        let rootPath = resolvedRoot.path
         let targetPath = targetDir.path
         guard targetPath == rootPath || targetPath.hasPrefix(rootPath + "/") else {
             return .invalid("the target directory is outside the checkout")
         }
-        let executable = targetDir.appendingPathComponent(manifest.executable).standardizedFileURL
+        let executable = targetDir.appendingPathComponent(manifest.executable)
+            .resolvingSymlinksInPath()
         guard executable.path.hasPrefix(targetPath + "/") else {
             return .invalid("the executable is outside the target directory")
         }
@@ -174,21 +184,29 @@ public enum VXRuntimeManager {
                 return .stale("dxgi.dll changed after its build")
             }
         }
-        // A source edit invalidates the build. When git is unavailable, the manifest hash and
-        // size checks still guard the executable; the build script records `unknown`.
-        if let state = gitState(root: root) {
-            guard manifest.sourceHead == state.head else {
-                return .stale("the source checkout changed after its build")
+        // A source edit invalidates the build. A record written without git is explicitly
+        // `unknown`; a known source record that cannot be checked now is stale instead.
+        guard let state = gitState(root: root) else {
+            // A record written without git is explicitly marked unknown and may be used; a
+            // record that claims a known source but cannot be checked is not trusted.
+            if manifest.sourceHead == "unknown", manifest.worktreeSHA256 == "unknown",
+               manifest.worktreeStamp == "unknown" {
+                return .ready(VXRuntime(manifest: manifest, manifestURL: manifestURL,
+                                        targetDir: targetDir, executable: executable))
             }
-            if manifest.worktreeStamp != state.stamp {
-                // The cheap stamp changed (a file was touched or edited). Re-read only the
-                // dirty files; a touch with unchanged content is still safe to reuse.
-                let top = gitOutput(root: root, arguments: ["rev-parse", "--show-toplevel"])
-                    .flatMap { URL(fileURLWithPath: $0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? root
-                guard let content = sourceFingerprint(status: state.status, root: top),
-                      content == manifest.worktreeSHA256 else {
-                    return .stale("the source checkout changed after its build")
-                }
+            return .stale("source state cannot be verified; the next launch rebuilds it")
+        }
+        guard manifest.sourceHead == state.head else {
+            return .stale("the source checkout changed after its build")
+        }
+        if manifest.worktreeStamp != state.stamp {
+            // The cheap stamp changed (a file was touched or edited). Re-read only the
+            // dirty files; a touch with unchanged content is still safe to reuse.
+            let top = gitOutput(root: root, arguments: ["rev-parse", "--show-toplevel"])
+                .flatMap { URL(fileURLWithPath: $0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? root
+            guard let content = sourceFingerprint(status: state.status, root: top),
+                  content == manifest.worktreeSHA256 else {
+                return .stale("the source checkout changed after its build")
             }
         }
         return .ready(VXRuntime(manifest: manifest, manifestURL: manifestURL,

@@ -39,8 +39,8 @@ scripts/build-victory.sh
 
 The script builds the vendored source once and writes
 `target/elvora-victory-runtime.json` beside the executable. `VXRuntimeManager` verifies the
-source HEAD, a content/stat fingerprint of the dirty paths, executable size/SHA-256/mtime and
-optional Metal host DLLs before asking `victory.sh` to skip its Cargo build with
+source HEAD, the GPU host, a content/stat fingerprint of the dirty paths, executable
+size/SHA-256/mtime and optional Metal host DLLs before asking `victory.sh` to skip its Cargo build with
 `VICTORY_SKIP_BUILD=1`. A stale or missing record falls back to the normal build. This removes
 a per-launch runtime Cargo build; it does not move the Windows PE runtime into the Elvora
 process and does not change the licence boundary.

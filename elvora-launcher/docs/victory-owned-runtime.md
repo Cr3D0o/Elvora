@@ -16,6 +16,7 @@ This runs the updated `tools/macos/victory.sh` with `VICTORY_BUILD_ONLY=1`, then
 `target/elvora-victory-runtime.json` with:
 
 - source HEAD and a content/stat fingerprint of every dirty path;
+- the GPU host (`d3d12` or `metal`) the build targeted;
 - Cargo target and relative executable path;
 - executable size, SHA-256 and mtime;
 - optional `d3d12.dll`/`dxgi.dll` hashes for `VICTORY_HOST=metal`.
@@ -23,7 +24,8 @@ This runs the updated `tools/macos/victory.sh` with `VICTORY_BUILD_ONLY=1`, then
 The default source is the vendored checkout. To use that owned runtime from the launcher,
 point `VICTORY_ROOT` at `third_party/victory-macos` (or update the external checkout's
 `tools/macos/victory.sh` first). An older external checkout does not understand the skip
-variables. `VXRuntimeManager.inspect(root:)` verifies that record again before a launch. Only a verified
+variables. `VXRuntimeManager.inspect(root:)` verifies that record again before a launch,
+including that its host matches the host the next launch would use. Only a verified
 record sets `VICTORY_SKIP_BUILD=1` and `VICTORY_RUNTIME_TARGET_DIR`; otherwise `victory.sh`
 builds normally. This avoids the runtime Cargo build invocation on every Play and falls back
 safely after a source or binary change. It does not bypass the separate `cargo xtask
@@ -35,6 +37,16 @@ On this checkout, a `VICTORY_BUILD_ONLY=1` no-op Cargo pass took **0.10–0.19 s
 runs; the verified skip path took **0.01–0.02 s** before the build-record check. The check
 itself stats the dirty paths and the executable, so it is not free; this is launch overhead,
 not a claim about frame times.
+
+## Trust model
+
+The launch check is an integrity cache, not a security boundary. A changed executable mtime
+falls back to its SHA-256; an unchanged mtime/size is trusted so a Play does not read 100 MB.
+Dirty source files are checked with a whole-second mtime/size stamp first and a content hash
+only when that stamp changes. A same-second, same-size edit can therefore evade the cheap
+check. If git is unavailable at launch, a record with a known source is stale; a record
+explicitly written without git (`unknown` source fields) is the only unverified build accepted.
+Target and executable paths are resolved through symlinks before containment is checked.
 
 ## Boundary
 

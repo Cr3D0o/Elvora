@@ -85,6 +85,54 @@ final class VXRuntimeManagerTests: XCTestCase {
         XCTAssertTrue(invalid.contains("unsupported"))
     }
 
+    func testASymlinkedTargetOutsideTheCheckoutIsRejected() throws {
+        let root = try temporaryRoot()
+        let outside = manager.temporaryDirectory.appendingPathComponent("elvora-outside-\(UUID().uuidString)",
+                                                                        isDirectory: true)
+        defer {
+            try? manager.removeItem(at: root)
+            try? manager.removeItem(at: outside)
+        }
+        try manager.createDirectory(at: outside.appendingPathComponent("x86_64-pc-windows-gnullvm/release"),
+                                    withIntermediateDirectories: true)
+        try manager.removeItem(at: root.appendingPathComponent("target"))
+        try manager.createSymbolicLink(at: root.appendingPathComponent("target"), withDestinationURL: outside)
+        let data = Data("MZ fake victory runtime".utf8)
+        try data.write(to: outside.appendingPathComponent("x86_64-pc-windows-gnullvm/release/victory.exe"))
+        let manifest = VXRuntimeManifest(targetDir: root.appendingPathComponent("target").path,
+                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
+                                         executableBytes: Int64(data.count),
+                                         executableSHA256: sha256(data),
+                                         sourceHead: "unknown", worktreeSHA256: "unknown",
+                                         worktreeStamp: "unknown",
+                                         builtAt: "2026-12-07T00:00:00Z")
+        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: root))
+        guard case .invalid(let reason) = VXRuntimeManager.inspect(root: root) else {
+            return XCTFail("a target symlinked outside the checkout must be rejected")
+        }
+        XCTAssertTrue(reason.contains("outside"))
+    }
+
+    func testAManifestForAnotherHostIsRejected() throws {
+        let root = try temporaryRoot()
+        defer { try? manager.removeItem(at: root) }
+        let data = Data("MZ fake victory runtime".utf8)
+        try data.write(to: root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+        let manifest = VXRuntimeManifest(host: "metal",
+                                         targetDir: root.appendingPathComponent("target").path,
+                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
+                                         executableBytes: Int64(data.count),
+                                         executableSHA256: sha256(data),
+                                         sourceHead: "unknown", worktreeSHA256: "unknown",
+                                         worktreeStamp: "unknown",
+                                         builtAt: "2026-12-07T00:00:00Z")
+        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: root))
+        guard case .invalid(let reason) = VXRuntimeManager.inspect(root: root, expectedHost: "d3d12") else {
+            return XCTFail("a runtime built for another host must not be reused")
+        }
+        XCTAssertTrue(reason.contains("metal"))
+    }
+
     func testAManifestOutsideTheCheckoutIsRejected() throws {
         let root = try temporaryRoot()
         defer { try? manager.removeItem(at: root) }

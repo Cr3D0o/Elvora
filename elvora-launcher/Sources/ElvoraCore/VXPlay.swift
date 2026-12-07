@@ -56,7 +56,7 @@ public enum VXPlay {
         public let recordPipelines: Bool
         /// True when a verified prebuilt runtime lets this launch skip Cargo.
         public let runtimePrebuilt: Bool
-        /// The verified-build state for the preparation panel and diagnostics.
+        /// The verified-build state for diagnostics and for callers that show the runtime build.
         public let runtimeDetail: String
     }
 
@@ -522,7 +522,6 @@ public enum VXPlay {
             throw Failure("The VX runtime is not built",
                           "victory.exe is missing at \(victory.path). Run ./setup.sh in \(root.path).")
         }
-        let runtimeStatus = VXRuntimeManager.inspect(root: root, fileManager: manager)
         let startup = gameFolder.appendingPathComponent("appdata0.rpf")
         guard manager.fileExists(atPath: startup.path) else {
             let nested = gameFolder.appendingPathComponent("Game/appdata0.rpf")
@@ -540,14 +539,6 @@ public enum VXPlay {
         }
         environment["VICTORY_GAME_DIR"] = gameFolder.path
         environment["VICTORY_RUNTIME_MANIFEST"] = VXRuntimeManager.manifestURL(root: root).path
-        if case .ready(let runtime) = runtimeStatus {
-            environment["VICTORY_SKIP_BUILD"] = "1"
-            environment["VICTORY_RUNTIME_TARGET_DIR"] = runtime.targetDir.path
-        } else {
-            // A stale or invalid manifest must not leave an inherited skip switch in place.
-            environment.removeValue(forKey: "VICTORY_SKIP_BUILD")
-            environment.removeValue(forKey: "VICTORY_RUNTIME_TARGET_DIR")
-        }
         let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
         let profile = try resolveProfile(profile ?? environment["VICTORY_SET"], root: root, memory: memory,
                                          fileManager: manager)
@@ -576,6 +567,18 @@ public enum VXPlay {
         let performance = try applyPerformance(profile: profile, console: console, memory: memory,
                                                wine: wine, environment: &environment, mode: mode,
                                                state: tuning, fileManager: manager, lever: lever)
+        // The runtime build is host-specific. Check the record against the host this launch
+        // actually applies, not against a default that could reuse the other variant.
+        let runtimeStatus = VXRuntimeManager.inspect(root: root, expectedHost: performance.host,
+                                                     fileManager: manager)
+        if case .ready(let runtime) = runtimeStatus {
+            environment[VXPlay.runtimeSkipBuildKey] = "1"
+            environment["VICTORY_RUNTIME_TARGET_DIR"] = runtime.targetDir.path
+        } else {
+            // A stale, invalid or wrong-host manifest must not leave an inherited skip switch.
+            environment.removeValue(forKey: "VICTORY_SKIP_BUILD")
+            environment.removeValue(forKey: "VICTORY_RUNTIME_TARGET_DIR")
+        }
         let sourceURL = source ?? executable
         let cache: VXCacheState
         if let cacheContext {
