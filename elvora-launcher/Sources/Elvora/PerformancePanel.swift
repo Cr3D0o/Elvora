@@ -59,13 +59,13 @@ extension AppModel {
                                            selected: tuning.mode == "optimised" ? 1 : 0) { [weak self] index in
                                  self?.setVXPerformanceMode(sides[index].mode)
                              }, wraps: true))
-        let leverOptions = ["Automatic 8 GB bundle"] + VXMemoryLever.selectableCases.map(\.title)
+        let leverOptions = ["Automatic 8 GB bundle"] + VXMemoryLever.allCases.map(\.title)
         rows.append(PanelRow(id: "performance-vx-lever", title: "VX single memory lever (next launch)",
                              detail: "Opt in to exactly one documented memory switch over the checkout base. A candidate is kept only after comparable runs show lower RSS or pressure without a p50 regression; the automatic bundle remains the default. The next launch switches to the optimised side.",
                              symbol: "slider.horizontal.3",
                              kind: .choice(options: leverOptions,
-                                           selected: tuning.selectedLever.flatMap { VXMemoryLever.selectableCases.firstIndex(of: $0).map { $0 + 1 } } ?? 0) { [weak self] index in
-                                 self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.selectableCases[index - 1])
+                                           selected: tuning.selectedLever.flatMap { VXMemoryLever.allCases.firstIndex(of: $0).map { $0 + 1 } } ?? 0) { [weak self] index in
+                                 self?.setVXMemoryLever(index == 0 ? nil : VXMemoryLever.allCases[index - 1])
                              }, wraps: true))
         rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VX low-detail draw experiment",
                              detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. On an M5 Air that cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is an experiment to compare, not a promised gain.",

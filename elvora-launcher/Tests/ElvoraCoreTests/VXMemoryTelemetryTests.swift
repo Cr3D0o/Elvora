@@ -91,7 +91,8 @@ final class VXMemoryTelemetryTests: XCTestCase {
         let candidate = (0..<3).map { _ -> VXABRun in
             VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta",
                     frames: 120, p50MS: 99, p95MS: 119, maxMS: 198,
-                    medianGPUMS: 10, draws: 100, lever: "texture-heap",
+                    medianGPUMS: 10, draws: 100, lever: "idle-release",
+                    leverSwitches: ["VICTORY_IDLE_RELEASE_S"],
                     peakResidentMB: 900, pressureEvents: 0)
         }
         let evaluation = VXSingleLeverAB.evaluate(baseline: baseline, candidate: candidate)
@@ -122,7 +123,7 @@ final class VXMemoryTelemetryTests: XCTestCase {
         let switchEvaluation = VXSingleLeverAB.evaluate(baseline: baseline,
                                                         candidate: twoSwitches)
         XCTAssertEqual(switchEvaluation.verdict, .invalid)
-        XCTAssertTrue(switchEvaluation.reasons.contains { $0.contains("exactly one environment switch") })
+        XCTAssertTrue(switchEvaluation.reasons.contains { $0.contains("single environment switch") })
     }
 
     func testSingleLeverEvaluatorRejectsBundleAndFrameRegression() {
@@ -141,7 +142,8 @@ final class VXMemoryTelemetryTests: XCTestCase {
         let slower = (0..<3).map { _ -> VXABRun in
             VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta",
                     frames: 120, p50MS: 110, p95MS: 130, maxMS: 210,
-                    medianGPUMS: 10, draws: 100, lever: "texture-heap",
+                    medianGPUMS: 10, draws: 100, lever: "idle-release",
+                    leverSwitches: ["VICTORY_IDLE_RELEASE_S"],
                     peakResidentMB: 900, pressureEvents: 0)
         }
         let regression = VXSingleLeverAB.evaluate(baseline: baseline, candidate: slower)
@@ -150,12 +152,11 @@ final class VXMemoryTelemetryTests: XCTestCase {
     }
 
     func testSelectedLeverProducesExactlyItsSwitchAndForcesCandidateTuning() {
-        let state = VXTuningState(selectedLever: .textureHeap)
+        let state = VXTuningState(selectedLever: .writtenCache)
         let tuning = VXTuning.automatic(memoryGB: 8, state: state)
-        XCTAssertEqual(tuning.lever, .textureHeap)
-        XCTAssertEqual(tuning.environment["VICTORY_TEXTURE_HEAP_MB"], "16")
-        XCTAssertEqual(tuning.environment["VICTORY_TEXTURE_HEAP_SPARE"], "0")
-        XCTAssertNil(tuning.environment["VICTORY_WRITTEN_CACHE"])
+        XCTAssertEqual(tuning.lever, .writtenCache)
+        XCTAssertEqual(tuning.environment["VICTORY_WRITTEN_CACHE"], "1")
+        XCTAssertNil(tuning.environment["VICTORY_TEXTURE_HEAP_MB"])
         XCTAssertNil(tuning.environment["VICTORY_SHADER_ARENA_420MIB"])
         XCTAssertTrue(tuning.summary.contains("single lever"))
     }

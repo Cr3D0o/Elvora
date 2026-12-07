@@ -140,73 +140,42 @@ public struct VXTuning: Equatable, Sendable {
 /// one-at-a-time experiments: `VXSingleLeverAB` refuses to pool a run that changed more than one.
 public enum VXMemoryLever: String, Codable, CaseIterable, Sendable, Identifiable {
     case writtenCache = "written-cache"
-    case textureHeap = "texture-heap"
     case idleRelease = "idle-release"
-    case shaderArena = "shader-arena"
     case pipelineAhead = "pipeline-ahead"
-    case renderScale = "render-scale"
-    case lowDetail = "low-detail"
 
     public var id: String { rawValue }
-
-    /// Only levers that are both memory-specific and a single runtime switch are offered. The
-    /// rejected texture-heap, pressure-regressing shader-arena, render-scale and low-detail
-    /// experiments stay in the enum for evidence/tests but are not selectable in the app or CLI.
-    public static let selectableCases: [VXMemoryLever] = [.writtenCache, .idleRelease, .pipelineAhead]
 
     public var title: String {
         switch self {
         case .writtenCache: return "Written-pipeline cache"
-        case .textureHeap: return "Texture heaps"
         case .idleRelease: return "Idle host-copy release"
-        case .shaderArena: return "Shader arena"
         case .pipelineAhead: return "Pipeline ahead"
-        case .renderScale: return "Render scale"
-        case .lowDetail: return "Low-detail draws"
         }
     }
 
     public var detail: String {
         switch self {
         case .writtenCache: return "Keep the table-UAV write analysis beside each translation instead of rebuilding it."
-        case .textureHeap: return "Rejected in Rank 3: it raised peak RSS by 1.2 % and touched critical pressure on the 8 GB M3."
         case .idleRelease: return "Release an unused host texture copy after 30 seconds."
-        case .shaderArena: return "Tested in Rank 3: lower peak RSS but critical pressure appeared; an experimental trade-off, not a selected lever."
         case .pipelineAhead: return "Start a pipeline when the title sets it, not at its first draw."
-        case .renderScale: return "Render at 0.5 and let the runtime upscale; a frame-pacing trade-off."
-        case .lowDetail: return "Leave out CascadeShadows, HairStrand and VisHair at 0.5 scale; a visual trade-off."
         }
     }
 
-    /// Exactly one lever over the checkout base. Shared render scale and RAM thresholds are copied
-    /// from state only where the lever does not own them; they are configuration, not candidates.
+    /// Exactly one lever over the checkout base. The rejected texture-heap, shader-arena and
+    /// visual experiments are intentionally not represented here: they are not selectable.
     public func tuning(state: VXTuningState, lowDetail: Bool = false) -> VXTuning {
         switch self {
         case .writtenCache:
             return VXTuning(writtenCache: true, renderScale: state.renderScale,
                             lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
                             lever: self)
-        case .textureHeap:
-            return VXTuning(textureHeapMB: 16, textureHeapSpare: 0, renderScale: state.renderScale,
-                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
-                            lever: self)
         case .idleRelease:
             return VXTuning(idleReleaseSeconds: 30, renderScale: state.renderScale,
-                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
-                            lever: self)
-        case .shaderArena:
-            return VXTuning(shaderArena420MiB: true, renderScale: state.renderScale,
                             lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
                             lever: self)
         case .pipelineAhead:
             return VXTuning(pipelineAhead: true, renderScale: state.renderScale,
                             lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
-                            lever: self)
-        case .renderScale:
-            return VXTuning(renderScale: state.renderScale ?? 0.5, lowDetail: lowDetail,
-                            ramLow: state.ramLow, ramFree: state.ramFree, lever: self)
-        case .lowDetail:
-            return VXTuning(lowDetail: true, ramLow: state.ramLow, ramFree: state.ramFree,
                             lever: self)
         }
     }
@@ -640,14 +609,17 @@ public enum VXSingleLeverAB {
         var reasons: [String] = []
         let baselineLevers = Set(baseline.compactMap(\.lever).filter { !$0.isEmpty })
         let candidateLevers = Set(candidate.compactMap(\.lever).filter { !$0.isEmpty })
-        let baselineSwitches = Set(baseline.compactMap(\.leverSwitches).flatMap { $0 })
-        let candidateSwitches = Set(candidate.compactMap(\.leverSwitches).flatMap { $0 })
         if baseline.isEmpty || candidate.isEmpty { reasons.append("both sides need a run") }
         if !baselineLevers.isEmpty { reasons.append("baseline runs name a lever") }
-        if !baselineSwitches.isEmpty { reasons.append("baseline runs set a candidate switch") }
+        if baseline.contains(where: { !($0.leverSwitches ?? []).isEmpty }) {
+            reasons.append("baseline runs set a candidate switch")
+        }
         if candidateLevers.count != 1 { reasons.append("candidate must name exactly one lever") }
-        if let switches = candidate.first?.leverSwitches, switches.count != 1 {
-            reasons.append("candidate must set exactly one environment switch")
+        let candidateSwitchSets = candidate.map { Set($0.leverSwitches ?? []) }
+        if candidateSwitchSets.contains(where: \.isEmpty) {
+            reasons.append("candidate has no switch evidence")
+        } else if Set(candidateSwitchSets).count != 1 || (candidateSwitchSets.first?.count ?? 0) != 1 {
+            reasons.append("every candidate run must set the same single environment switch")
         }
         if let first = baseline.first {
             let mismatched = (baseline + candidate).contains { run in

@@ -201,9 +201,8 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     let seconds = min(max(context.options.int("seconds") ?? 30, 5), 300)
     let lever: VXMemoryLever?
     if let raw = context.options.value("lever") {
-        guard let parsed = VXMemoryLever(rawValue: raw),
-              VXMemoryLever.selectableCases.contains(parsed) else {
-            throw CLIError.invalidArguments("--lever must be one of " + VXMemoryLever.selectableCases.map(\.rawValue).joined(separator: ", "))
+        guard let parsed = VXMemoryLever(rawValue: raw) else {
+            throw CLIError.invalidArguments("--lever must be one of " + VXMemoryLever.allCases.map(\.rawValue).joined(separator: ", "))
         }
         lever = parsed
     } else {

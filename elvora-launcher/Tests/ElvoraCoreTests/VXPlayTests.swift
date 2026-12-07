@@ -87,12 +87,12 @@ final class VXPlayTests: XCTestCase {
     }
 
     func testASingleLeverPlanForcesTheCandidateSideAndAppliesOnlyThatSwitch() throws {
-        let plan = try plan(tuning: VXTuningState(mode: "checkout"), lever: .shaderArena)
+        let plan = try plan(tuning: VXTuningState(mode: "checkout"), lever: .writtenCache)
         XCTAssertEqual(plan.performance.mode, .optimised)
-        XCTAssertEqual(plan.performance.tuning.lever, .shaderArena)
-        XCTAssertEqual(plan.environment["VICTORY_SHADER_ARENA_420MIB"], "1")
+        XCTAssertEqual(plan.performance.tuning.lever, .writtenCache)
+        XCTAssertEqual(plan.environment["VICTORY_WRITTEN_CACHE"], "1")
         XCTAssertNil(plan.environment["VICTORY_TEXTURE_HEAP_MB"])
-        XCTAssertNil(plan.environment["VICTORY_WRITTEN_CACHE"])
+        XCTAssertNil(plan.environment["VICTORY_SHADER_ARENA_420MIB"])
     }
 
     func testPipelineHistoryIsMergedFromThePrefixWithoutChangingThePrefix() throws {

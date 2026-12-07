@@ -1,8 +1,8 @@
-# Elvora 0.9.0-rc.4 — VX memory telemetry and single-lever controls
+# Elvora 0.9.0-rc.5 — VX memory telemetry and single-lever controls
 
 This is a development prerelease for the Rank 3 pass on the VX path. It does not replace the
-stable 0.8.3 release, and it supersedes 0.9.0-rc.2 and rc.3 for testing. Rank 4 and Rank 5 are not
-part of this release.
+stable 0.8.3 release, and it supersedes 0.9.0-rc.2, rc.3 and rc.4 for testing. Rank 4 and Rank 5
+are not part of this release.
 
 ## What changed
 
@@ -51,6 +51,24 @@ lowered peak RSS and TTFF in this pair, but it also reached critical pressure; i
 presence is pre-existing Rank 2 behaviour, not a Rank 3 acceptance. One pair is screening evidence,
 not a three-pair claim.
 
+### Operation-level audit from the runtime log
+
+The runtime's own startup/menu summary gives one real snapshot of the heavy operations on this
+title (the automatic bundle; not a gameplay trace):
+
+- title memory committed **3,068 MB**, with zero-copy aliasing off — the dominant commitment;
+- host textures: **7 (119 MB)**, with **0** texture heaps, 0 MB shared and 0 replaced;
+- host copies: **0.2 MB** tracked, **0.0 MB** of title copies per frame, 0.2 MB refreshed;
+- pipeline library: **774 loaded**, 0 made in this run, 60,688 started early, 60,616 distinct;
+- shader cache: **947 hits, 0 misses**; alias and texture heaps were not used.
+
+That points at the 3 GB title commitment as the real memory weight; the 119 MB host texture set is
+too small for a texture-heap reduction to matter, which is consistent with that lever's rejection.
+The pipeline library is large but prebuilt and loaded, not re-created. No in-repo allocation-reuse
+change could safely target those runtime-owned buffers without modifying the external runtime or
+the game, both outside Rank 3's restrictions. The code change therefore bounds the work Elvora
+owns instead of claiming an external allocation refactor.
+
 The baseline swap used rose from 652.50 MB to 2,237.56 MB over the run. The later runs started
 from a different swap state (about 2 GB used), so their swap deltas are not a controlled
 comparison. The baseline did not have a comparable physical-footprint capture; the shader-arena
@@ -75,7 +93,7 @@ This exercises the budget and sampler, but it is not a before/after claim agains
 
 - Swift full suite: **1,597 tests, 20 skipped, 0 failures**. The separate CLI, SharePlay, online,
   media-server, Astrix and app targets also passed in the same run.
-- Focused Rank 3 tests: 12 telemetry/lever tests, 12 warm tests and 46 VX Play tests passed.
+- Focused Rank 3 tests: 13 telemetry/lever tests, 12 warm tests and 46 VX Play tests passed.
 - Rust workspace tests passed; `cargo clippy --workspace --all-targets -- -D warnings` passed.
 - The packaged app is built and launched as part of the release check. The final rerun is after
 the pressure-escalation, hard-budget, selector and label fixes.
