@@ -92,6 +92,9 @@ public struct CLIError: Error, Sendable {
     static let unsupported = { (message: String) in CLIError("UNSUPPORTED", message, exit: 4) }
     static let permission = { (message: String) in CLIError("PERMISSION_DENIED", message, exit: 5) }
     static let compatibility = { (message: String) in CLIError("COMPATIBILITY_FAILURE", message, exit: 6) }
+    /// A bounded runtime job that ran but did not succeed, without a more specific classification.
+    /// The exit code is the documented general failure (1), not the compatibility code (6).
+    static let jobFailed = { (message: String) in CLIError("JOB_FAILED", message, exit: 1) }
     static let timeout = { (message: String) in CLIError("TIMEOUT", message, exit: 7) }
     static let cancelled = { (message: String) in CLIError("CANCELLED", message, exit: 8) }
     static let internalError = { (message: String) in CLIError("INTERNAL_ERROR", message, exit: 9) }

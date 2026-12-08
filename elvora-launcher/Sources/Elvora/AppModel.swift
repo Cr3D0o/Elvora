@@ -684,14 +684,34 @@ final class AppModel: ObservableObject {
     /// Reads only what the runtime appended since the last poll, so a long run does not make the
     /// launcher re-read a growing log every two seconds.
     private var vxTail: VXLogTail?
+    /// The measured report windows and host sample for the live overlay. It is deliberately not
+    /// `@Published`: a two-second frame report must not redraw the launcher's home screen.
+    var vxLiveStats = VXLiveStats()
+    /// The click-through panel above the running VORTEX title, when its existing overlay setting
+    /// is on. It observes its own small model, not `AppModel`.
+    var vxPerformanceOverlay: VXPerformanceOverlayPanel?
+    /// The preparation counts the picker asks about, loaded once per game instead of reading the
+    /// manifest, warm and prebuild stores from a SwiftUI body.
+    @Published var vxPreparationProgressByGame: [String: VXPreparationProgress] = [:]
+    /// Invalidates an older off-main preparation read when a newer refresh starts for the same
+    /// title, even if both are for the same cache identity.
+    var vxPreparationRefreshGeneration: [String: Int] = [:]
     /// Counts polls; the process-tree sample runs every third one (about six seconds).
     private var vxPollTick = 0
     /// The run whose report was already settled, so one run joins the evidence once.
     private var vxAnalyzed: String?
+    /// When the title asked for its player (`XUserAddAsync`), and whether the launcher has
+    /// already typed the account picker's A for it. The picker is the title's first screen and
+    /// lists no profiles in VORTEX, so the only local player is chosen once, automatically.
+    private var vxUserRequestedAt: Date?
+    private var vxPlayerConfirmed = false
     /// macOS memory-pressure notices while a VORTEX run is live.
     private var vxPressure: DispatchSourceMemoryPressure?
     /// The host-only VORTEX capture for the live run; nil when no launch has produced one.
     var vxCapture: PerformanceCapture?
+    /// The runtime tree's process IDs from the latest host sample. The overlay uses them to find
+    /// the Wine title window without ever claiming an unrelated Wine application's window.
+    var vxProcessIdentifiers: [pid_t] = []
     var vxCaptureStarted: Date?
     var vxCaptureSampling = false
     /// Peaks retained after the host capture is finished, so the settled A/B run can carry the
@@ -1779,6 +1799,9 @@ final class AppModel: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             self.backdropID = nil
             self.measureSelected()
+            if let game = self.selectedGame, game.xbox != nil {
+                self.refreshVXPreparationProgress(for: game)
+            }
         }
     }
 
@@ -1849,9 +1872,22 @@ final class AppModel: ObservableObject {
     func update(_ game: Game, _ change: (inout GameSettings) -> Void) {
         var value = settings(for: game)
         let language = value.language
+        let overlay = value.overlay
+        let overlayStyle = value.overlayStyle
         change(&value)
         preferences.games[game.id] = value
         if value.language != language { loadTrophies(game, again: true) }
+        // The Performance Overlay setting and its corner/style apply to a title that is already
+        // running too, not only the next launch: off closes the panel, on opens it over the game.
+        if value.overlay != overlay || value.overlayStyle != overlayStyle,
+           xboxVX?.gameID == game.id, xboxVX?.isLive == true,
+           let session = xboxVXSession {
+            if value.overlay == .off {
+                stopVXPerformanceOverlay()
+            } else {
+                startVXPerformanceOverlay(game: game, session: session)
+            }
+        }
     }
 
     /// Where a game's keyboard and mouse layout is written before it starts.
@@ -4163,6 +4199,14 @@ final class AppModel: ObservableObject {
 
         let id = game.id
         let executable = image.path
+        // The runtime's key file for GTA VI's empty account picker. Each launch gets a fresh
+        // file; `start` empties it and `finish` removes it, so no key outlives its run. Other
+        // titles pass no file and are never sent input by the launcher.
+        let accountKeys = !recordPipelines && VXPlay.selectsOnlyPlayer(titleID: game.titleID)
+            ? FileManager.default.temporaryDirectory
+                .appendingPathComponent("Elvora", isDirectory: true)
+                .appendingPathComponent("vx-account-\(UUID().uuidString).keys")
+            : nil
         // One heavy title job at a time: a report scan must not compete with the runtime's CPU.
         xboxReportTask?.cancel()
         xboxReportRun?.cancel()
@@ -4184,7 +4228,8 @@ final class AppModel: ObservableObject {
                                                      titleID: game.titleID,
                                                      build: game.version,
                                                      scene: tuning.scene ?? .unknown,
-                                                     recordPipelines: recordPipelines)
+                                                     recordPipelines: recordPipelines,
+                                                     accountKeys: accountKeys)
                     let baseline = VXEvidenceCollector.baseline(plan: plan)
                     return .started(try VXPlay.start(plan), baseline)
                 } catch {
@@ -4222,7 +4267,11 @@ final class AppModel: ObservableObject {
                 self.startVXCapture(game: game, session: session)
                 self.vxTail = VXLogTail()
                 self.vxPollTick = 0
+                self.vxLiveStats = VXLiveStats()
+                self.vxProcessIdentifiers = []
                 self.vxAnalyzed = nil
+                self.vxUserRequestedAt = nil
+                self.vxPlayerConfirmed = false
                 self.vxForcedStopToken = nil
                 self.startVXPressureWatch()
                 self.xboxVX = XboxVXState(gameID: id, phase: .running,
@@ -4231,6 +4280,7 @@ final class AppModel: ObservableObject {
                                                     log: session.plan.log,
                                                     cache: session.plan.cache,
                                                     cacheApplied: session.plan.cacheApplied)
+                self.startVXPerformanceOverlay(game: game, session: session)
                 self.show(T.text(.xboxPlayRunning), symbol: "play.fill")
                 self.pollVX(id: id, session: session)
             case .failed(let message):
@@ -4263,7 +4313,9 @@ final class AppModel: ObservableObject {
                 try? await Task.sleep(for: .seconds(2))
                 guard let self, self.xboxVXSession?.plan.runToken == session.plan.runToken else { return }
                 self.vxPollTick += 1
-                self.vxTail?.poll(session.plan.log)
+                let fresh = self.vxTail?.poll(session.plan.log) ?? []
+                self.vxLiveStats.append(fresh)
+                self.updateVXPerformanceOverlay()
                 let status = VXPlay.status(head: self.vxTail?.head ?? "", tail: self.vxTail?.tail ?? [])
                 // A process-tree sample forks `ps`; every third poll (about six seconds) is
                 // enough for host CPU and resident memory, and leaves the title alone.
@@ -4276,6 +4328,20 @@ final class AppModel: ObservableObject {
                     self.finishVX(id: id, status: status, session: session)
                     return
                 }
+                // The account picker is the title's first screen. VORTEX returns one offline
+                // local user, so the picker has exactly one choice and draws no profile list to
+                // click; choosing it after the picker has settled turns the blank screen into the
+                // game's own loading screen. The plan has no key file when the user already set
+                // VICTORY_KEYS_FILE, so their scripted keys are never joined.
+                if session.plan.accountKeys != nil, self.vxTail?.sawUserRequest == true,
+                   self.vxUserRequestedAt == nil {
+                    self.vxUserRequestedAt = Date()
+                }
+                if let requested = self.vxUserRequestedAt, !self.vxPlayerConfirmed,
+                   Date().timeIntervalSince(requested) >= VXPlay.accountPickerConfirmDelay,
+                   VXPlay.confirmDefaultPlayer(session.plan) {
+                    self.vxPlayerConfirmed = true
+                }
             }
         }
     }
@@ -4283,6 +4349,7 @@ final class AppModel: ObservableObject {
     /// Removes the live session but keeps its last report visible, so the panel does not go blank.
     private func finishVX(id: String, status: VXPlay.Status, session: VXPlay.Session) {
         guard xboxVX?.gameID == id else { return }
+        stopVXPerformanceOverlay()
         finishVXCapture()
         stopVXPressureWatch()
         vxTail = nil
@@ -4472,6 +4539,7 @@ final class AppModel: ObservableObject {
                                                                 manifest: self.currentVXManifest(gameID: id),
                                                                 result: prepared)
                 }
+                self.refreshVXPreparationProgress(gameID: id)
             }
         }
     }
@@ -4628,6 +4696,9 @@ final class AppModel: ObservableObject {
             }.value
             guard let self, self.xboxVXReadinessGameID == id else { return }
             self.xboxVXReadiness = readiness
+            // The picker's preparation bar needs the exact cache identity before it can find the
+            // matching manifest, warm and prebuild records.
+            self.refreshVXPreparationProgress(gameID: id)
         }
     }
 

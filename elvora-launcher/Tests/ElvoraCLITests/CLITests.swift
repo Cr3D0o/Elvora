@@ -88,6 +88,26 @@ final class CLITests: XCTestCase {
         XCTAssertEqual((error["error"] as? [String: Any])?["code"] as? String, "GAME_NOT_FOUND")
     }
 
+    func testBoundedJobFailureCarriesAnErrorEnvelopeAndGeneralExit() {
+        let outcome = boundedJobOutcome(data: ["partial": true], human: "job output",
+                                        succeeded: false,
+                                        failure: "The runtime did not report ledger v2.")
+        XCTAssertNotNil(outcome.error)
+        XCTAssertEqual(outcome.error?.code, "JOB_FAILED")
+        XCTAssertEqual(outcome.error?.exit, 1)
+        XCTAssertEqual(outcome.exit, 1)
+        XCTAssertEqual(outcome.human, "job output")
+        XCTAssertNotNil(outcome.data)
+    }
+
+    func testBoundedJobTimeoutKeepsTheTimeoutCodeAndExitSeven() {
+        let outcome = boundedJobOutcome(data: [:], human: "timed out", succeeded: false,
+                                        failure: "The host prebuild exceeded 30 seconds.")
+        XCTAssertEqual(outcome.error?.code, "TIMEOUT")
+        XCTAssertEqual(outcome.error?.exit, 7)
+        XCTAssertEqual(outcome.exit, 7)
+    }
+
     func testSettingsParsingRejectsOutOfRangeAndUnknownChoices() throws {
         let theme = try XCTUnwrap(SettingsCatalogue.find("theme"))
         XCTAssertEqual(try SettingsCatalogue.parse("aurora", as: theme) as? Int, 1)

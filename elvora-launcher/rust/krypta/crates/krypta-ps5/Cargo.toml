@@ -1,0 +1,16 @@
+[package]
+name = "krypta-ps5"
+description = "Read-only PS5 SELF inspection for KRYPTA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+elvora-self = { path = "../../../engine/crates/elvora-self" }
+krypta-core = { path = "../krypta-core" }
+serde.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

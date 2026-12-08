@@ -135,6 +135,14 @@ final class VXPerformanceTests: XCTestCase {
                                                     manifest: manifest, warm: partial,
                                                     cacheReport: report, mode: "optimised",
                                                     cacheURL: root).enabled)
+        var partialPrebuild = report
+        partialPrebuild.prebuildPartial = true
+        let partialDecision = VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
+                                                           manifest: manifest, warm: warm,
+                                                           cacheReport: partialPrebuild, mode: "optimised",
+                                                           cacheURL: root)
+        XCTAssertFalse(partialDecision.enabled)
+        XCTAssertTrue(partialDecision.reason.contains("partial"), partialDecision.reason)
         var noPrebuild = report
         noPrebuild.prebuilt = false
         XCTAssertFalse(VXPipelineAheadPolicy.decide(requested: true, cacheApplied: true,
@@ -813,6 +821,36 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertTrue(report.detail.contains("state partial"), report.detail)
     }
 
+    func testAPartialPrebuildMarkerBlocksACompletePrebuildClaim() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vx-partial-prebuild-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = root.appendingPathComponent("cache", isDirectory: true)
+        let pipelines = cache.appendingPathComponent("pipelines", isDirectory: true)
+        try FileManager.default.createDirectory(at: pipelines, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4_096).write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
+        try "tag\n\(String(repeating: "a", count: 32))\n".write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"),
+                                                         atomically: true, encoding: .utf8)
+
+        let complete = VXCache.report(cache: cache)
+        XCTAssertTrue(complete.prebuilt)
+        XCTAssertFalse(complete.prebuildPartial)
+        XCTAssertNil(VXPrebuildPartialMarker.fingerprint(cache: cache))
+
+        try VXPrebuildPartialMarker.write(cache: cache, fingerprint: "fingerprint-1")
+        XCTAssertEqual(VXPrebuildPartialMarker.fingerprint(cache: cache), "fingerprint-1")
+        let partial = VXCache.report(cache: cache)
+        XCTAssertFalse(partial.prebuilt)
+        XCTAssertTrue(partial.prebuildPartial)
+        XCTAssertEqual(partial.cacheState, .partial)
+        XCTAssertTrue(partial.detail.contains("prebuild partial marker present"), partial.detail)
+
+        try VXPrebuildPartialMarker.clear(cache: cache)
+        let cleared = VXCache.report(cache: cache)
+        XCTAssertTrue(cleared.prebuilt)
+        XCTAssertFalse(cleared.prebuildPartial)
+    }
+
     func testTheRunLogNamesWhetherTheHostLibraryWasMapped() throws {
         let log = FileManager.default.temporaryDirectory
             .appendingPathComponent("vx-library-\(UUID().uuidString).log")
@@ -875,6 +913,39 @@ final class VXPerformanceTests: XCTestCase {
         try rest.write(contentsOf: Data("-line\n".utf8))
         try rest.close()
         XCTAssertEqual(tail.poll(log), ["half-line"])
+    }
+
+    func testTheTailLatchesThePlayerRequestEvenAfterItScrollsOut() throws {
+        let log = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vx-user-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: log) }
+        try "build          Series 1.0.2.1\n".write(to: log, atomically: true, encoding: .utf8)
+        var tail = VXLogTail(lineLimit: 40)
+        _ = tail.poll(log)
+        XCTAssertFalse(tail.sawUserRequest)
+        for line in ["2026 INFO victory_hle::modules::xuser: XUserAddAsync: the offline local user options=1"]
+            + (1...100).map({ "noise \($0)" }) {
+            let handle = try FileHandle(forWritingTo: log)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data((line + "\n").utf8))
+            try handle.close()
+            _ = tail.poll(log)
+        }
+        XCTAssertFalse(tail.tail.contains { $0.contains("XUserAddAsync") })
+        XCTAssertTrue(tail.sawUserRequest)
+    }
+
+    func testTheTailFindsARequestInTheMiddleOfALongExistingLog() throws {
+        let log = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vx-middle-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: log) }
+        var text = String(repeating: "head\n", count: 30_000)
+        text += "2026 INFO victory_hle::modules::xuser: XUserAddAsync: the offline local user options=1\n"
+        text += String(repeating: "tail\n", count: 70_000)
+        try text.write(to: log, atomically: true, encoding: .utf8)
+        var tail = VXLogTail(lineLimit: 40)
+        _ = tail.poll(log)
+        XCTAssertTrue(tail.sawUserRequest)
     }
 
     func testATruncatedLogResetsTheTail() throws {

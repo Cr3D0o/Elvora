@@ -200,14 +200,19 @@ func performanceWarm(context: Context) throws -> CLIOutcome {
 }
 
 /// A bounded runtime job that was stopped by its wall-clock limit gets the documented timeout
-/// code and an error envelope, not a successful response with a misleading zero exit. The result
-/// data is still carried so the partial run can be inspected.
-private func boundedJobOutcome(data: Any, human: String, succeeded: Bool,
-                               failure: String?) -> CLIOutcome {
-    if !succeeded, let failure, isTimeoutFailure(failure) {
-        return CLIOutcome(data: data, human: human, error: CLIError.timeout(failure), exit: 7)
+/// code and an error envelope, not a successful response with a misleading zero exit. Any other
+/// failed job also gets a non-nil error envelope with the general-failure `JOB_FAILED` code and
+/// exit 1. The result data is still carried so the partial run can be inspected.
+func boundedJobOutcome(data: Any, human: String, succeeded: Bool,
+                       failure: String?) -> CLIOutcome {
+    if !succeeded {
+        if let failure, isTimeoutFailure(failure) {
+            return CLIOutcome(data: data, human: human, error: CLIError.timeout(failure), exit: 7)
+        }
+        return CLIOutcome(data: data, human: human,
+                          error: CLIError.jobFailed(failure ?? "The job did not succeed."), exit: 1)
     }
-    return CLIOutcome(data: data, human: human, exit: succeeded ? 0 : 1)
+    return CLIOutcome(data: data, human: human, exit: 0)
 }
 
 private func isTimeoutFailure(_ failure: String) -> Bool {

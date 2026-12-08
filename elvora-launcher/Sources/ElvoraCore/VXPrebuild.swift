@@ -458,6 +458,52 @@ public enum VXPrebuildIndex {
     }
 }
 
+/// The launcher-owned marker that says the runtime's `prebuilt-pipelines.txt` came from a partial
+/// or failed prebuild. The index can still list keys the library already held, so its presence
+/// alone is not evidence that the selected manifest is fully prepared. A separate marker lets the
+/// cache report and the pipeline-ahead gate refuse that partial state without deleting the useful
+/// keys or touching the game dump.
+public enum VXPrebuildPartialMarker {
+    public static let fileName = "prebuild-partial.txt"
+    public static let maximumBytes = 4 << 10
+
+    public static func url(cache: URL) -> URL {
+        cache.appendingPathComponent("pipelines", isDirectory: true)
+            .appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    public static func isPresent(cache: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: url(cache: cache).path)
+    }
+
+    /// Writes the exact manifest fingerprint that failed. The fingerprint is diagnostic; the
+    /// marker's presence is the safety gate, so a malformed marker still blocks a complete claim.
+    public static func write(cache: URL, fingerprint: String,
+                             fileManager: FileManager = .default) throws {
+        let marker = url(cache: cache)
+        try fileManager.createDirectory(at: marker.deletingLastPathComponent(),
+                                        withIntermediateDirectories: true)
+        try Data((fingerprint + "\n").utf8).write(to: marker, options: .atomic)
+    }
+
+    public static func clear(cache: URL, fileManager: FileManager = .default) throws {
+        let marker = url(cache: cache)
+        if fileManager.fileExists(atPath: marker.path) {
+            try fileManager.removeItem(at: marker)
+        }
+    }
+
+    public static func fingerprint(cache: URL, fileManager: FileManager = .default) -> String? {
+        let marker = url(cache: cache)
+        guard let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size <= maximumBytes,
+              let text = try? String(contentsOf: marker, encoding: .utf8) else { return nil }
+        let fingerprint = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fingerprint.isEmpty ? nil : fingerprint
+    }
+}
+
 /// A verified copy of the selected host-cache files and their digests. It is made before the
 /// runtime is allowed to save a new library; no existing cache is deleted or moved by this type.
 /// The content-addressed shader caches are not copied: their entries are derived, written

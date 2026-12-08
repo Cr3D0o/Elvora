@@ -149,6 +149,10 @@ struct Scanner<'a, S> {
     base: u64,
     buffer: Vec<u8>,
     length: usize,
+    /// Reused by every stream: allocating and zeroing a 64 KiB pair per stream made capture
+    /// noticeably slower than the scan itself.
+    input: Vec<u8>,
+    output: Vec<u8>,
 }
 
 impl<'a, S: Read + Seek> Scanner<'a, S> {
@@ -160,6 +164,8 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
             base: start,
             buffer: vec![0u8; CHUNK],
             length: 0,
+            input: vec![0u8; INFLATE_CHUNK],
+            output: vec![0u8; INFLATE_CHUNK],
         }
     }
 
@@ -210,31 +216,45 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
             && ((u16::from(cmf) << 8) | u16::from(flg)) % 31 == 0)
     }
 
-    /// Inflates the stream at `at` to measure it. `None` when it is not a valid zlib stream.
-    fn stream_at(&mut self, at: u64, limit: u64) -> Result<Option<(u64, u64, Vec<u8>)>, ReadError> {
+    /// Inflates the stream at `at` to measure it. `capture` also retains the decoded bytes so a
+    /// one-pass extractor can avoid inflating the same stream again. `None` when it is not a
+    /// valid zlib stream.
+    fn stream_at(
+        &mut self,
+        at: u64,
+        limit: u64,
+        capture: bool,
+        bytes: &mut Vec<u8>,
+    ) -> Result<Option<(u64, u64, &'static str)>, ReadError> {
         let mut decompressor = Decompress::new(true);
-        let mut input = vec![0u8; INFLATE_CHUNK];
-        let mut output = vec![0u8; INFLATE_CHUNK];
-        let mut head = Vec::with_capacity(32);
+        let mut head = [0u8; 32];
+        let mut head_len = 0usize;
+        bytes.clear();
         let mut from = at;
         loop {
             if from + 2 > limit {
                 return Ok(None);
             }
-            let length = ((limit - from).min(input.len() as u64)) as usize;
-            self.reader.read_exact_at(from, &mut input[..length])?;
+            let length = ((limit - from).min(self.input.len() as u64)) as usize;
+            self.reader.read_exact_at(from, &mut self.input[..length])?;
             let before_in = decompressor.total_in();
             let before_out = decompressor.total_out();
-            let status =
-                match decompressor.decompress(&input[..length], &mut output, FlushDecompress::None)
-                {
-                    Ok(status) => status,
-                    Err(_) => return Ok(None),
-                };
+            let status = match decompressor.decompress(
+                &self.input[..length],
+                &mut self.output,
+                FlushDecompress::None,
+            ) {
+                Ok(status) => status,
+                Err(_) => return Ok(None),
+            };
             let produced = (decompressor.total_out() - before_out) as usize;
-            if head.len() < 32 {
-                let take = produced.min(32 - head.len());
-                head.extend_from_slice(&output[..take]);
+            if head_len < head.len() {
+                let take = produced.min(head.len() - head_len);
+                head[head_len..head_len + take].copy_from_slice(&self.output[..take]);
+                head_len += take;
+            }
+            if capture {
+                bytes.extend_from_slice(&self.output[..produced]);
             }
             let consumed = decompressor.total_in() - before_in;
             match status {
@@ -242,7 +262,7 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
                     return Ok(Some((
                         decompressor.total_in(),
                         decompressor.total_out(),
-                        head,
+                        kind_of(&head[..head_len]),
                     )))
                 }
                 _ => {
@@ -343,6 +363,72 @@ pub fn carve<S: Read + Seek>(
     header: &Header,
     max_bytes: u64,
 ) -> Result<Carve, ReadError> {
+    carve_inner(
+        reader,
+        header,
+        max_bytes,
+        false,
+        &mut |_, _| {},
+        &mut || None,
+    )
+}
+
+/// Like [`carve`], but also hands each stream and its already-inflated bytes to `on_stream`.
+/// This lets an extractor reuse the inflation the scanner already performed instead of reading
+/// and inflating every stream a second time.
+pub fn carve_with<S, F>(
+    reader: &mut BinaryReader<S>,
+    header: &Header,
+    max_bytes: u64,
+    mut on_stream: F,
+) -> Result<Carve, ReadError>
+where
+    S: Read + Seek,
+    F: FnMut(Stream, Vec<u8>),
+{
+    carve_inner(reader, header, max_bytes, true, &mut on_stream, &mut || {
+        None
+    })
+}
+
+/// Like [`carve_with`], but reuses buffers returned by `recycle`. A one-pass extractor can hand
+/// each stream's buffer back after it has been decoded and written, so the producer does not
+/// allocate (and the allocator does not fault in) a fresh buffer for every stream.
+pub fn carve_with_recycle<S, F, R>(
+    reader: &mut BinaryReader<S>,
+    header: &Header,
+    max_bytes: u64,
+    mut on_stream: F,
+    mut recycle: R,
+) -> Result<Carve, ReadError>
+where
+    S: Read + Seek,
+    F: FnMut(Stream, Vec<u8>),
+    R: FnMut() -> Option<Vec<u8>>,
+{
+    carve_inner(
+        reader,
+        header,
+        max_bytes,
+        true,
+        &mut on_stream,
+        &mut recycle,
+    )
+}
+
+fn carve_inner<S, F, R>(
+    reader: &mut BinaryReader<S>,
+    header: &Header,
+    max_bytes: u64,
+    capture: bool,
+    on_stream: &mut F,
+    recycle: &mut R,
+) -> Result<Carve, ReadError>
+where
+    S: Read + Seek,
+    F: FnMut(Stream, Vec<u8>),
+    R: FnMut() -> Option<Vec<u8>>,
+{
     let start = header.payload_start();
     let end = header.payload_end();
     let span = end.saturating_sub(start);
@@ -362,6 +448,7 @@ pub fn carve<S: Read + Seek>(
     let mut scanner = Scanner::new(reader, start, scan_end);
     let mut gap_start = start;
     let mut at = start;
+    let mut spare: Option<Vec<u8>> = None;
     while at < scan_end {
         let Some(candidate) = scanner.find(at, 0x78)? else {
             break;
@@ -370,7 +457,20 @@ pub fn carve<S: Read + Seek>(
             at = candidate + 1;
             continue;
         }
-        let Some((stored, inflated, head)) = scanner.stream_at(candidate, scan_end)? else {
+        let mut bytes = if capture {
+            match spare.take() {
+                Some(bytes) => bytes,
+                None => recycle().unwrap_or_default(),
+            }
+        } else {
+            Vec::new()
+        };
+        let Some((stored, inflated, kind)) =
+            scanner.stream_at(candidate, scan_end, capture, &mut bytes)?
+        else {
+            if capture {
+                spare = Some(bytes);
+            }
             at = candidate + 1;
             continue;
         };
@@ -380,12 +480,14 @@ pub fn carve<S: Read + Seek>(
         }
         result.stored += stored;
         result.inflated += inflated;
-        result.streams.push(Stream {
+        let stream = Stream {
             offset: candidate,
             stored,
             inflated,
-            kind: kind_of(&head),
-        });
+            kind,
+        };
+        on_stream(stream.clone(), bytes);
+        result.streams.push(stream);
         at = candidate + stored.max(2);
         gap_start = at;
     }
@@ -462,7 +564,12 @@ pub fn continues(streams: &[Stream], index: usize) -> bool {
     let Some(next) = streams.get(index + 1) else {
         return false;
     };
-    let end = streams[index].offset + streams[index].stored;
+    continues_after(&streams[index], next)
+}
+
+/// Whether `next` is the continuation stream after `stream`, without requiring the full index.
+pub fn continues_after(stream: &Stream, next: &Stream) -> bool {
+    let end = stream.offset + stream.stored;
     next.offset == (end + 15) & !15 && next.kind == "other"
 }
 
@@ -473,6 +580,51 @@ pub fn carve_path(path: &Path, max_bytes: u64) -> Result<Option<Carve>, ReadErro
         return Ok(None);
     };
     Ok(Some(carve(&mut reader, &header, max_bytes)?))
+}
+
+/// Like [`carve_path`], but hands each stream and its inflated bytes to `on_stream`.
+pub fn carve_path_with<F>(
+    path: &Path,
+    max_bytes: u64,
+    on_stream: F,
+) -> Result<Option<Carve>, ReadError>
+where
+    F: FnMut(Stream, Vec<u8>),
+{
+    let mut reader = BinaryReader::open(path)?;
+    let Some(header) = rpf::read_at(&mut reader, 0)? else {
+        return Ok(None);
+    };
+    Ok(Some(carve_with(
+        &mut reader,
+        &header,
+        max_bytes,
+        on_stream,
+    )?))
+}
+
+/// Like [`carve_path_with`], but reuses buffers returned by `recycle`.
+pub fn carve_path_with_recycle<F, R>(
+    path: &Path,
+    max_bytes: u64,
+    on_stream: F,
+    recycle: R,
+) -> Result<Option<Carve>, ReadError>
+where
+    F: FnMut(Stream, Vec<u8>),
+    R: FnMut() -> Option<Vec<u8>>,
+{
+    let mut reader = BinaryReader::open(path)?;
+    let Some(header) = rpf::read_at(&mut reader, 0)? else {
+        return Ok(None);
+    };
+    Ok(Some(carve_with_recycle(
+        &mut reader,
+        &header,
+        max_bytes,
+        on_stream,
+        recycle,
+    )?))
 }
 
 #[cfg(test)]

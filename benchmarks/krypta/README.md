@@ -186,8 +186,154 @@ reading the archive, inflating, decoding and writing. Peak RSS was noisy across 
 is not evidence of a memory improvement. Two earlier paired runs measured 17.76/17.95 s and
 10.31/13.96 s; the direction of both wall and RSS differences changed between pairs. An unpaced
 pair measured 10.52 s for the existing tool and 8.94 s for KRYPTA, but repeated runs did not
-reproduce that difference. **No stable speedup or 2× result is claimed.** The exact parity is a
-same-logic port, not an independent semantic oracle.
+reproduce that difference. **No stable speedup or 2× result is claimed.** Both front ends now
+share one `xbox-detect` implementation and parser; the exact parity is an output comparison, not
+an independent semantic oracle.
+
+### Extraction-only recheck (2026-12-07)
+
+The harness now has an extraction-only mode that does not require or invoke the external
+Toolkit:
+
+```sh
+benchmarks/krypta/run-baseline.sh --extract --json --out /tmp/krypta-rpf9.json
+```
+
+It asserts the preserved manifest fingerprint for both tools: **21,918 decoded files**,
+**303,430,691 decoded bytes**, a **1,250,608-byte** manifest and SHA-256
+`165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338`. It fails on a tree,
+file-count, byte-count, manifest-size or manifest-hash mismatch. The full 21,918-row manifest is
+not committed because it contains game-derived names; the fingerprint is the preserved
+reference.
+
+The isolation check was repeated with `TOOLKIT`, `XBOX_SCAN` and `ELVORA_BACKEND` set to
+nonexistent paths; `--extract` still passed, confirming it does not depend on those tools.
+
+Four sequential extraction-only pairs, each with fresh output directories and the existing
+extractor first:
+
+| Pair | Existing wall | KRYPTA wall | Existing peak RSS | KRYPTA peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 11.33 s | 10.70 s | 354,811,904 B | 329,039,872 B |
+| 2 | 10.81 s | 9.54 s | 385,859,584 B | 339,673,088 B |
+| 3 | 12.02 s | 9.68 s | 276,611,072 B | 373,473,280 B |
+| 4 | 11.12 s | 10.39 s | 356,974,592 B | 315,654,144 B |
+| **Median** | **11.23 s** | **10.04 s** | **355,893,248 B** | **334,356,480 B** |
+
+The medians imply **1,952.8 files/s and 25.78 MiB/s** for the existing extractor and **2,186.9
+files/s and 28.87 MiB/s** for KRYPTA. Every pair matched the preserved fingerprint exactly.
+KRYPTA had the lower wall time in all four pairs, but peak RSS was lower in three and higher in
+one. This is one machine and four runs, so it is not a universal speedup or memory result; the
+historical pairs above show the run-to-run variation. No 2× claim is made for that increment.
+
+### One-pass extraction optimization (2026-12-08)
+
+Profiling the extraction phase found the avoidable cost: the carver inflated every one of the
+**28,358** streams to find its boundary (about **2.8 s** on this archive), and the extractor then
+opened and inflated the selected streams again (about **6.25 s** in the extraction phase). zlib
+work was roughly 60% of all samples. The default output selects 21,918 files; 5,957 other
+streams (524 MiB inflated) still had to be inflated by the carver to find their boundaries, but
+were not decoded on the second pass.
+
+The implementation now carries the bytes the carver already inflated to an ordered consumer
+(`carve_with_recycle`), overlaps carving and writing on separate threads, returns each stream
+buffer to the carver for reuse, and writes through one lazily started writer thread. Resource
+joining, naming, collision suffixes, blank handling, manifest order and `--max-bytes` remain the
+shared `xbox-detect` rules; the harness still requires an exact tree and byte-identical manifest.
+The writer is created on the first file, so a run that writes nothing starts no writer.
+`xbox-extract` uses the shared implementation synchronously: a file-write error is returned at
+the failing write and stops later files and `manifest.tsv`, as it did before the one-pass change.
+KRYPTA uses the one-pass path and its writer; its output bytes and manifest are unchanged.
+
+Eight sequential extraction-only pairs from the earlier per-directory-writer implementation,
+same command and fresh directories:
+
+| Pair | Existing wall | KRYPTA wall | Existing peak RSS | KRYPTA peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 8.51 s | 4.98 s | 395,624,448 B | 383,614,976 B |
+| 2 | 9.40 s | 4.92 s | 389,758,976 B | 408,666,112 B |
+| 3 | 10.16 s | 5.36 s | 388,202,496 B | 381,337,600 B |
+| 4 | 9.90 s | 4.95 s | 351,535,104 B | 390,627,328 B |
+| 5 | 10.17 s | 6.52 s | 386,351,104 B | 267,239,424 B |
+| 6 | 9.23 s | 5.13 s | 444,579,840 B | 348,815,360 B |
+| 7 | 8.96 s | 5.24 s | 425,050,112 B | 430,309,376 B |
+| 8 | 9.42 s | 6.15 s | 453,754,880 B | 331,579,392 B |
+| **Median** | **9.41 s** | **5.19 s** | **392,691,712 B** | **382,476,288 B** |
+
+These eight pairs span the final optimization rounds rather than one frozen binary; the later
+audit revisions changed only error/lifecycle and malformed-XML handling, not normal extraction or
+writing. They are therefore a batch observation, not a controlled single-build benchmark.
+
+The eight-run batch has a median pair of **1.81×**. Against the three pre-change KRYPTA runs
+recorded earlier (9.54 s, 9.45 s and 9.09 s; median 9.45 s) the 5.19 s median is **1.82×**. Two
+later audit runs under higher background load measured 11.15/6.90 s and 9.72/6.04 s (1.62× and
+1.61×), so the observed band is about **1.6–1.8×**, not a stable figure. A warm direct run without
+the paired existing-tool extraction measured 3.8–5.5 s across batches. Those direct numbers are
+not interchangeable with the paired harness table because the harness keeps two output trees and
+runs the existing extractor first.
+
+**This is not a 2× result.** It is about 1.6–1.8× on this one machine and archive. The remaining
+residual is the single-threaded zlib walk required to discover every stream boundary, plus
+filesystem metadata work for 21,918 files; both output trees and page-cache state affect the
+paired wall time. No universal speed or memory claim is made, and peak RSS did not improve
+consistently (it was higher in three of the eight pairs).
+
+### Writer lifecycle recheck (2026-12-08)
+
+The six eager per-directory writer threads were replaced by one writer started on the first
+asynchronously written file. `xbox-extract` now uses synchronous writes, so a file-write error is
+returned at the failing write and stops later files and `manifest.tsv`; KRYPTA keeps the one-pass
+async path. A run that writes no files starts no writer thread. Four sequential extraction-only
+pairs on the current release binaries, with fresh output directories and the existing extractor
+first:
+
+| Pair | Existing wall | KRYPTA wall | Existing peak RSS | KRYPTA peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 7.21 s | 3.31 s | 440,025,088 B | 554,909,696 B |
+| 2 | 7.21 s | 3.24 s | 452,509,696 B | 372,342,784 B |
+| 3 | 7.30 s | 3.19 s | 452,509,696 B | 605,863,936 B |
+| 4 | 7.35 s | 3.34 s | 452,214,784 B | 545,341,440 B |
+| **Median** | **7.255 s** | **3.275 s** | **452,362,240 B** | **550,125,568 B** |
+
+Every pair matched the preserved fingerprint exactly: 21,918 decoded files, 303,430,691 decoded
+bytes, a 1,250,608-byte manifest and SHA-256
+`165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338`. The medians imply
+**3,021.2 files/s and 39.89 MiB/s** for `xbox-extract` and **6,693.3 files/s and 88.37 MiB/s**
+for KRYPTA. KRYPTA was faster in all four pairs and peak RSS was higher for KRYPTA in three of
+four, so this is not a memory result.
+
+This run is not an A/B of the writer count: the current release also uses the zlib-rs backend and
+the paired harness shape differs from the earlier direct zlib-rs runs. The 2.22× median is
+therefore a current one-machine observation, not a claim that the single writer caused a speedup.
+It does show the writer consolidation kept parity and the current KRYPTA time near the earlier
+**3.00 s** zlib-rs direct-run median. The JSON is preserved in
+[`results/2026-12-08-writer-recheck.json`](results/2026-12-08-writer-recheck.json).
+
+A separate local A/B used a temporary six-writer control built from the same source. After a
+warm-up for both binaries, six alternating rounds measured **3.242 s** median for one writer and
+**3.280 s** for six, with exact tree and manifest parity in every round. That is within about 1%
+and is supporting evidence that the collapse did not trade away KRYPTA throughput; the temporary
+control binary is not part of the repository and this is not a new benchmark claim. The zlib-rs backend
+used by this build is described in the next section.
+
+### zlib-rs extraction backend (2026-12-08)
+
+The extractor's zlib work used `flate2`'s `miniz_oxide` backend. The same `flate2` API with its
+`zlib-rs` backend was built and measured on the real GTA VI `data.rpf`, with a fresh output
+directory and the preserved tree/manifest checks each run:
+
+| Run | miniz wall | miniz user | zlib-rs wall | zlib-rs user |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 5.42 s | 4.62 s | 3.31 s | 3.85 s |
+| 2 | 3.82 s | 4.66 s | 3.00 s | 3.83 s |
+| 3 | 3.62 s | 4.66 s | 2.98 s | 3.82 s |
+| **Median** | **3.82 s** | **4.66 s** | **3.00 s** | **3.83 s** |
+
+Every run produced the exact same **21,919-file** output tree and manifest SHA-256
+`165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338`. The median wall time fell
+by about **21%** and user CPU by about **18%** on this archive and machine. The first miniz run
+was cold and is included as measured; no memory improvement is claimed (peak RSS was noisy and
+zlib-rs was higher in this batch). This is one machine and three runs, not a universal result.
 
 ## KRYPTA first increment
 
@@ -273,16 +419,17 @@ cd "$TMP/source"
 
 - The real GTA VI archive passed all 8 RPF9 header checks.
 - Extraction produced exactly 21,918 decoded files. KRYPTA's tree, file bytes and
-  `manifest.tsv` matched `xbox-extract` exactly on the real archive. This is a same-logic port,
-  not an independent semantic oracle, and it does not validate every decoded byte against the
-  original game's intent.
+  `manifest.tsv` matched `xbox-extract` exactly on the real archive. Both front ends now share
+  one `xbox-detect` implementation and parser, so this is an output comparison, not an
+  independent semantic oracle, and it does not validate every decoded byte against the original
+  game's intent.
 - The PvZ relink produced 10 files; two independent runs matched byte-for-byte by SHA-256.
 - The GTA V failure was reproduced with the exact unsupported-instruction text above.
 - PS5 outputs were not executed as games. No frame, gameplay or runtime-compatibility claim is
   made.
 - Xbox extraction was not compared against an independent reference extractor; the existing
-  Toolkit has no such reference for this RPF9 path. The KRYPTA comparison is against the
-  same-logic `xbox-extract` implementation, not an independent semantic oracle.
+  Toolkit has no such reference for this RPF9 path. The KRYPTA comparison is against the shared
+  `xbox-extract` implementation, not an independent semantic oracle.
 
 ## Reproduce
 
@@ -294,9 +441,16 @@ separately by `scan-medians.py`, so the preserved harness keeps its single-run b
 benchmarks/krypta/run-baseline.sh --light
 ```
 
-Full mode adds the 21,918-file extraction with both tools (and verifies their trees match),
-plus both PS5 relink cases. It is intentionally opt-in because it writes several hundred MiB
-under a temporary directory and the PS5 runs take about 30 seconds plus setup.
+Extraction-only mode compares the 21,918-file extraction with both tools, asserts the preserved
+fingerprint, and never invokes the external Toolkit:
+
+```sh
+benchmarks/krypta/run-baseline.sh --extract --json
+```
+
+Full mode adds both PS5 relink cases to the extraction check. It is intentionally opt-in because
+it writes several hundred MiB under a temporary directory and the PS5 runs take about 30 seconds
+plus setup.
 
 ```sh
 benchmarks/krypta/run-baseline.sh --full --json
@@ -307,11 +461,12 @@ The runner accepts:
 - `DATASET_ROOT` (default `/Volumes/T7 Shield/PS5`)
 - `TOOLKIT` (default the installed `0.2.42...` directory)
 - `XBOX_SCAN`, `XBOX_EXTRACT`, `ELVORA_BACKEND` and `KRYPTA`
+- `--light`, `--extract` or `--full` mode selection
 - `--out FILE` to save the machine-readable result instead of printing it
 
 It refuses missing game inputs and missing existing tools. The KRYPTA binary is optional in
-light mode and required in full mode. It never runs `sudo` and never writes to the mounted
-volume.
+light mode and required in extract and full modes. It never runs `sudo` and never writes to the
+mounted volume.
 
 ## Limitations
 
@@ -328,8 +483,13 @@ volume.
 - **One machine, few runs.** These figures are not universal, and cold/warm is not a controlled
   storage benchmark. The PvZ relink and RPF extraction runs have noticeable run-to-run wall-time
   and RSS variation.
-- **KRYPTA extraction has parity but no demonstrated speedup.** Its RPF9 output matched the existing extractor byte-for-byte, but one paired run measured 17.95 s versus 17.76 s and higher peak RSS; repeated runs were noisy. Its scan increment measured 0.99–1.11× on the PvZ folder and 0.95–1.07× on the GTA VI `Game` folder. No stable lower-memory result or 2× claim is made. The harness records the KRYPTA scan rows when the binary is present and both extraction rows in full mode.
+- **KRYPTA extraction has parity; its speed result is a one-machine observation.** The
+  one-pass change reduced the extraction-only median to 5.19 s versus 9.41 s for `xbox-extract`
+  (about 1.8×) across eight paired runs; two later under-load pairs measured about 1.6×. Peak RSS
+  crossed over and this is one machine. No stable speedup, lower-memory result or 2× claim is
+  made. The scan increment measured 0.99–1.11× on the PvZ folder and 0.95–1.07× on the GTA VI
+  `Game` folder.
 - **No GUI launch.** These measurements exercise command-line tools only.
 
-The preserved JSON is in [`results/2026-12-08-baseline.json`](results/2026-12-08-baseline.json);
-provenance is described in [`results/README.md`](results/README.md).
+The preserved JSON is in [`results/`](results/); provenance is described in
+[`results/README.md`](results/README.md).

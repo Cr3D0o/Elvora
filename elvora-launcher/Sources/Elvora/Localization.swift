@@ -80,6 +80,7 @@ enum T {
             PT.Key.allCases.map(\.rawValue),
             TPow.Key.allCases.map(\.rawValue),
             TPrep.Key.allCases.map(\.rawValue),
+            TVX.Key.allCases.map(\.rawValue),
             TUnlock.Key.allCases.map(\.rawValue),
             TPro.Key.allCases.map(\.rawValue),
             TC.Key.allCases.map(\.rawValue),
@@ -100,7 +101,7 @@ enum T {
         case titleID, version, size, status, folder
         case gameSettings, resolution, resolutionDefault, display, windowed, fullscreen, windowSize, vsync, on, off, onboardingStep
         case displayDefaults, displayDefaultsDetail, displayBorderless, followDefault, useDisplayDefaults, useDisplayDefaultsDetail, startAnimation, startAnimationDetail
-        case overlay, overlayOff, overlayTopLeft, overlayTopRight, overlayBottomLeft, overlayBottomRight, overlayStyle, overlayMinimal, overlayDetailed, frameGeneration, frameGenerationDetail, frameGenerationLowPower, upscaling, upscalingDetail, upscalingBilinear, upscalingFsr1, fsrSharpness, fsrSharpnessDetail, linkNoGame, folderNoGames, useGamesFolder, useGamesFolderDetail, useGamesFolderConfirm, addFolder, addFolderDetail, removeFolder, removeFolderAsk, folderRemoved, folderNotConnected, folderGames, folderOneGame, copyLink, linkCopied, saveSync, saveSyncDetail, saveSyncNoFolder, syncFolder, syncFolderICloud, syncFolderNone, savesSyncedFrom, saveSyncFailed, clips, clipsDetail, clipLength, seconds, clipsNeedPermission, clipsNeedPermissionDetail, clipsOff, clipsOffDetail, clipSaved = "clipSavedTitle", clipSavedDetail, clipFailed, lowPowerTitle, lowPowerFrameGeneration, lowPowerRefresh, gameLanguage, followLauncher
+        case overlay, overlayDetail, overlayOff, overlayTopLeft, overlayTopRight, overlayBottomLeft, overlayBottomRight, overlayStyle, overlayMinimal, overlayDetailed, frameGeneration, frameGenerationDetail, frameGenerationLowPower, upscaling, upscalingDetail, upscalingBilinear, upscalingFsr1, fsrSharpness, fsrSharpnessDetail, linkNoGame, folderNoGames, useGamesFolder, useGamesFolderDetail, useGamesFolderConfirm, addFolder, addFolderDetail, removeFolder, removeFolderAsk, folderRemoved, folderNotConnected, folderGames, folderOneGame, copyLink, linkCopied, saveSync, saveSyncDetail, saveSyncNoFolder, syncFolder, syncFolderICloud, syncFolderNone, savesSyncedFrom, saveSyncFailed, clips, clipsDetail, clipLength, seconds, clipsNeedPermission, clipsNeedPermissionDetail, clipsOff, clipsOffDetail, clipSaved = "clipSavedTitle", clipSavedDetail, clipFailed, lowPowerTitle, lowPowerFrameGeneration, lowPowerRefresh, gameLanguage, followLauncher
         case newGame, newGames, newGameDetail
         case reinstall, showInFinder, openLog, uninstall, clearShaderCache, uninstallConfirm, uninstallDone, uninstallKeeps, uninstallFailed, cacheCleared
         case deleteGame, deleteGameDetail, deleteGameTitle, deleteGameGoes, deleteGameGoesForever, deleteGameWith, deleteGameStays, deleteGameDone, deleteGameDoneForever

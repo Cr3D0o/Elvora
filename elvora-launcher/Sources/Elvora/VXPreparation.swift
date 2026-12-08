@@ -46,6 +46,106 @@ private enum VXPreparationOutcome: Sendable {
 }
 
 extension AppModel {
+    /// The preparation counts for the picker. The dictionary is refreshed when the selection
+    /// settles and after every warm, prebuild or recording outcome; the view never reads the
+    /// manifest or result stores from its body.
+    func vxPreparationProgress(for gameID: String) -> VXPreparationProgress? {
+        vxPreparationProgressByGame[gameID]
+    }
+
+    /// Reads the exact manifest, warm and prebuild records for one Xbox title and combines them
+    /// into the bar's measured counts. Only an exact-fingerprint warm and prebuild count. The JSON
+    /// stores are read off the main actor so a large warm history cannot stall the picker while it
+    /// settles on a title.
+    func refreshVXPreparationProgress(for game: Game) {
+        guard game.xbox != nil else {
+            if vxPreparationProgressByGame[game.id] != nil {
+                vxPreparationProgressByGame[game.id] = nil
+            }
+            return
+        }
+        let id = game.id
+        let generation = (vxPreparationRefreshGeneration[id] ?? 0) + 1
+        vxPreparationRefreshGeneration[id] = generation
+        let preparation = xboxVXPreparation?.gameID == id ? xboxVXPreparation : nil
+        let activity: VXPreparationActivity
+        switch preparation?.phase {
+        case .recording: activity = .recording
+        case .warming: activity = .warming
+        case .prebuilding: activity = .prebuilding
+        default: activity = .idle
+        }
+        let cache = vxCacheState(for: id)
+        // The active cache is authoritative. A preparation state left from an older build, runtime
+        // or performance side must not lend its manifest to the new cold identity.
+        let currentManifest: VXManifest? = {
+            guard let manifest = preparation?.manifest else { return nil }
+            guard let cache else { return manifest }
+            guard manifest.identity == cache.identity.digest,
+                  manifest.titleID == cache.identity.titleID else { return nil }
+            return manifest
+        }()
+        let immediateWarm = preparation?.result
+        let immediatePrebuild = preparation?.prebuild
+        guard currentManifest != nil || cache != nil else {
+            let progress = VXPreparationProgress.make(manifest: nil, warm: nil, prebuild: nil,
+                                                      activity: activity)
+            if vxPreparationProgressByGame[id] != progress {
+                vxPreparationProgressByGame[id] = progress
+            }
+            return
+        }
+        guard let titleID = cache?.identity.titleID ?? currentManifest?.titleID,
+              let identity = cache?.identity.digest ?? currentManifest?.identity else { return }
+        Task { [weak self] in
+            let progress = await Task.detached(priority: .utility) { () -> VXPreparationProgress in
+                let manifest = currentManifest ?? VXManifestStore().loadLatest(titleID: titleID,
+                                                                              identity: identity)
+                let warm = immediateWarm ?? manifest.flatMap {
+                    (try? VXWarmStore().load())?.result(for: $0)
+                }
+                let prebuild = immediatePrebuild ?? manifest.flatMap {
+                    VXPrebuildStore().result(for: $0)
+                }
+                return VXPreparationProgress.make(manifest: manifest, warm: warm,
+                                                  prebuild: prebuild, activity: activity)
+            }.value
+            guard let self else { return }
+            // Only the newest refresh for this title may publish, and only while its cache
+            // identity is still the current one. Both checks are needed: the same identity can be
+            // refreshed while warm or prebuild moves to another stage.
+            guard self.vxPreparationRefreshGeneration[id] == generation,
+                  self.vxPreparationIdentity(for: id) == identity else { return }
+            if self.vxPreparationProgressByGame[id] != progress {
+                self.vxPreparationProgressByGame[id] = progress
+            }
+            if self.vxPerformanceOverlay != nil, self.xboxVX?.gameID == id {
+                self.updateVXPerformanceOverlay()
+            }
+        }
+    }
+
+    /// The cache identity the picker should count against. An explicit preparation state with a
+    /// manifest wins; otherwise the live run or readiness for exactly this title. A different
+    /// selected game's cache is never borrowed for another game ID.
+    func vxCacheState(for gameID: String) -> VXCacheState? {
+        if let state = xboxVX, state.gameID == gameID { return state.cache }
+        if xboxVXReadinessGameID == gameID { return xboxVXReadiness?.cache }
+        return nil
+    }
+
+    func vxPreparationIdentity(for gameID: String) -> String? {
+        if let cache = vxCacheState(for: gameID) { return cache.identity.digest }
+        if let preparation = xboxVXPreparation, preparation.gameID == gameID,
+           let manifest = preparation.manifest { return manifest.identity }
+        return nil
+    }
+
+    func refreshVXPreparationProgress(gameID: String) {
+        guard let game = games.first(where: { $0.id == gameID }) else { return }
+        refreshVXPreparationProgress(for: game)
+    }
+
     /// Starts the one deliberate recording run. The runtime book is only enabled for this plan.
     func recordVXManifest(_ game: Game) {
         guard xboxVX?.isLive != true, xboxVXStopTask == nil,
@@ -58,22 +158,17 @@ extension AppModel {
                                                message: "Recording the early pipeline selection; this run is not an A/B measurement.",
                                                manifest: currentVXManifest(gameID: game.id),
                                                result: nil)
+        refreshVXPreparationProgress(for: game)
         show("Recording VORTEX pipeline selection. A clean title exit is required.", symbol: "record.circle")
+        // A pipeline recording is evidence: it must reproduce the title's own first screen and
+        // must not receive a synthetic player choice.
         playViaVX(game, recordPipelines: true)
     }
 
     /// Reads the manifest and exact warm result for the title's current cache. This is display
     /// only; the warm action builds a fresh plan and reloads its own mode.
     func currentVXManifest(gameID: String) -> VXManifest? {
-        let cache: VXCacheState?
-        if let state = xboxVX, state.gameID == gameID {
-            cache = state.cache
-        } else if xboxVXReadinessGameID == gameID {
-            cache = xboxVXReadiness?.cache
-        } else {
-            cache = currentVXCache
-        }
-        guard let cache else { return nil }
+        guard let cache = vxCacheState(for: gameID) else { return nil }
         return VXManifestStore().loadLatest(titleID: cache.identity.titleID,
                                             identity: cache.identity.digest)
     }
@@ -113,6 +208,7 @@ extension AppModel {
                                                message: "Warming the recorded selection only; the host pipeline library is not rebuilt.",
                                                manifest: currentVXManifest(gameID: game.id),
                                                result: currentVXWarmResult(gameID: game.id))
+        refreshVXPreparationProgress(for: game)
         show("Warming VORTEX driver cache from the recorded manifest.", symbol: "flame")
         let id = game.id
         xboxVXWarmTask = Task { [weak self] in
@@ -159,6 +255,7 @@ extension AppModel {
                                                             message: result.failure,
                                                             manifest: manifest,
                                                             result: result)
+                self.refreshVXPreparationProgress(gameID: id)
                 if result.succeeded {
                     let growth = result.driverCacheGrowthBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "unknown"
                     self.show("VORTEX warmed \(result.made) selected pipeline(s) in \(Int(result.durationSeconds)) s; driver cache grew \(growth).",
@@ -171,6 +268,7 @@ extension AppModel {
                 self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .failed, message: message,
                                                             manifest: self.currentVXManifest(gameID: id),
                                                             result: self.currentVXWarmResult(gameID: id))
+                self.refreshVXPreparationProgress(gameID: id)
                 self.show("VORTEX warm did not start: \(message)", symbol: "exclamationmark.triangle.fill")
             case .prebuilt:
                 break
@@ -204,6 +302,7 @@ extension AppModel {
                                                manifest: currentVXManifest(gameID: game.id),
                                                result: currentVXWarmResult(gameID: game.id),
                                                prebuild: currentVXPrebuildResult(gameID: game.id))
+        refreshVXPreparationProgress(for: game)
         show("Prebuilding VORTEX host pipelines from the recorded selection.", symbol: "shippingbox")
         let id = game.id
         xboxVXPrebuildTask = Task { [weak self] in
@@ -259,6 +358,7 @@ extension AppModel {
                                                             manifest: manifest,
                                                             result: self.currentVXWarmResult(gameID: id),
                                                             prebuild: result)
+                self.refreshVXPreparationProgress(gameID: id)
                 if result.succeeded {
                     self.show("VORTEX host prebuild matched \(result.matchedKeys)/\(result.requestedKeys) key(s); \(result.newlyBuilt) newly built.",
                               symbol: "shippingbox")
@@ -274,6 +374,7 @@ extension AppModel {
                                                             manifest: self.currentVXManifest(gameID: id),
                                                             result: self.currentVXWarmResult(gameID: id),
                                                             prebuild: self.currentVXPrebuildResult(gameID: id))
+                self.refreshVXPreparationProgress(gameID: id)
                 self.show("VORTEX host prebuild could not complete: \(message)", symbol: "exclamationmark.triangle.fill")
             case .warmed:
                 break

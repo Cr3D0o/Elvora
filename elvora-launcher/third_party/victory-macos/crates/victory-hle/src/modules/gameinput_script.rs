@@ -847,6 +847,7 @@ mod tests {
             },
             look_x: 0.5,
             look_y: -0.5,
+            fresh: true,
         };
         let host = Arc::new(Mutex::new(MockHost {
             mouse: Some(mouse),

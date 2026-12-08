@@ -1,8 +1,9 @@
 # Preserved baseline results
 
-`2026-12-08-baseline.json` and `2026-12-07-rpf9-extraction.json` are records of measurements
-actually observed on the machine described in [`../README.md`](../README.md). They are not
-universal benchmarks and are not KRYPTA-vs-Toolkit speedup claims.
+`2026-12-08-baseline.json`, `2026-12-07-rpf9-extraction.json`,
+`2026-12-07-rpf9-extraction-recheck.json` and `2026-12-08-writer-recheck.json` are records of
+measurements actually observed on the machine described in [`../README.md`](../README.md). They are not universal benchmarks and are
+not KRYPTA-vs-Toolkit speedup claims.
 
 ## Provenance
 
@@ -36,23 +37,49 @@ universal benchmarks and are not KRYPTA-vs-Toolkit speedup claims.
   operations. Wall time still includes page-cache effects, but bytes read/written were not
   independently measured.
 - KRYPTA's scan increment was measured after the original baseline with 21 randomized warm runs: the latest direct-timing batch measured 13.94 ms median with 8 jobs versus 15.43 ms for `xbox-scan` on the PvZ folder (1.11×), and 15.03 ms versus 14.24 ms on GTA VI `Game` (0.95×). Earlier 21-run batches measured 0.99–1.07× and 0.98–1.07×, so the difference is not stable. Per-run samples, medians and RSS samples are preserved in [`2026-12-08-scan-medians.json`](2026-12-08-scan-medians.json).
+- These extraction records predate the consolidation of both front ends onto one shared
+  `xbox-detect` implementation and parser. They remain historical same-logic parity checks, still
+  output comparisons rather than independent semantic oracles.
 - The RPF9 extraction record in [`2026-12-07-rpf9-extraction.json`](2026-12-07-rpf9-extraction.json)
   is a same-logic parity check: 21,918 decoded files and a byte-identical manifest, plus three
   paired timings (17.76/17.95 s, 10.31/13.96 s and 10.30/10.38 s). CPU times differed by less
   than half a second and the direction of the wall/RSS differences changed between pairs. No
   speedup or lower-memory claim is made.
+- The extraction-only recheck in
+  [`2026-12-07-rpf9-extraction-recheck.json`](2026-12-07-rpf9-extraction-recheck.json) records four
+  sequential `--extract` pairs made without invoking the external Toolkit. Every pair matched the
+  preserved fingerprint (21,918 files, 303,430,691 bytes, 1,250,608-byte manifest, SHA-256
+  `165d57…7338`). Medians were 11.23 s / 355,893,248 B for the existing extractor and 10.04 s /
+  334,356,480 B for KRYPTA. KRYPTA was faster in all four pairs, but RSS crossed over in one and
+  this remains a one-machine observation, not a stable speed or memory claim.
+- After the one-pass extraction change, eight `--extract` paired runs ranged from 8.51 to
+  10.17 s for the existing extractor and 4.92 to 6.52 s for KRYPTA; medians were 9.41/5.19 s.
+  The median pair is 1.81×, and the median against the earlier 9.45 s KRYPTA baseline is 1.82×.
+  Two later under-load pairs measured about 1.6×, so the observed band is 1.6–1.8×. The eight
+  pairs span the final optimization rounds (later audit fixes touched only error/lifecycle and
+  malformed-XML paths), not one frozen binary. The run-to-run spread and peak-RSS crossover mean
+  this is not a stable 2× or memory claim.
+- The writer-lifecycle recheck in
+  [`2026-12-08-writer-recheck.json`](2026-12-08-writer-recheck.json) records four sequential
+  extraction-only pairs after replacing the six eager per-directory writers with one lazily
+  started writer. Every pair matched the preserved fingerprint. Medians were 7.255 s /
+  452,362,240 B for the existing extractor and 3.275 s / 550,125,568 B for KRYPTA. KRYPTA was
+  faster in all four pairs, but its peak RSS was higher in three; the 2.22× median is a
+  current-build observation, not an isolated writer-speedup claim.
 - [`2026-12-08-baseline.json`](2026-12-08-baseline.json) is preserved as the original snapshot;
   its note that KRYPTA extraction was not yet measured is superseded by the extraction record.
 
 ## Reproducing
 
 The main harness is [`../run-baseline.sh`](../run-baseline.sh). Light mode re-runs the scans;
-full mode also performs extraction with both tools (and verifies their trees match) and both
-PS5 relink cases. Full mode is opt-in because it writes several hundred MiB and takes longer.
+extract mode performs extraction with both tools, asserts the preserved fingerprint and does not
+use the Toolkit; full mode adds both PS5 relink cases. Full mode is opt-in because it writes
+several hundred MiB and takes longer.
 The 21-run scan medians are reproduced by [`../scan-medians.py`](../scan-medians.py).
 
 ```sh
 benchmarks/krypta/run-baseline.sh --light
+benchmarks/krypta/run-baseline.sh --extract --json --out /tmp/krypta-extract.json
 benchmarks/krypta/run-baseline.sh --full --json --out /tmp/krypta-result.json
 ```
 

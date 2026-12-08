@@ -58,6 +58,9 @@ const RIGHT_STICK: u32 = 0x2000;
 /// GameInput mouse button bits (the documented v0 flags).
 const MOUSE_LEFT: u32 = 0x1;
 const MOUSE_RIGHT: u32 = 0x2;
+/// The mouse buttons the stand-in maps: left fire, right aim. Other buttons
+/// stay on the direct mouse reading and must not request the fallback.
+const FALLBACK_MOUSE_BUTTONS: u32 = MOUSE_LEFT | MOUSE_RIGHT;
 #[cfg(windows)]
 const MOUSE_MIDDLE: u32 = 0x4;
 #[cfg(windows)]
@@ -167,6 +170,10 @@ pub(crate) struct MouseInput {
     pub(crate) state: MouseState,
     pub(crate) look_x: f32,
     pub(crate) look_y: f32,
+    /// This poll carried new pointer motion or a newly pressed fallback button.
+    /// A held button, a release, an unmapped button, or a decaying look value
+    /// is not fresh and cannot hand a used receiver slot to the stand-in.
+    pub(crate) fresh: bool,
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
@@ -262,6 +269,12 @@ fn merge_mouse(base: PadState, mouse: MouseInput) -> PadState {
             ..Default::default()
         },
     )
+}
+
+/// A mouse poll asks for the fallback when the pointer moved or a button was
+/// newly pressed. A held button, a release, and a decaying look value do not.
+fn fresh_mouse_input(dx: i64, dy: i64, buttons: u32, previous: u32) -> bool {
+    dx != 0 || dy != 0 || buttons & !previous & FALLBACK_MOUSE_BUTTONS != 0
 }
 
 /// Applies `scripted` keys to the first connected host pad, so `VICTORY_KEYS`
@@ -610,8 +623,16 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // A wireless receiver answers for a switched-off pad with an all-zero
-        // report; ignore a slot until its current connection reports input.
+        // XInput reports the same all-zero state for a connected pad at rest
+        // and for a wireless receiver whose pad was switched off. The state
+        // alone cannot tell them apart. Mouse input is the
+        // disambiguator when it is a new movement or button press: it is the
+        // user asking for the stand-in, so a used slot that is now all-zero
+        // hands over for this poll. A held button or a decaying look value is
+        // stale and does not hand over. With no fresh mouse input, a resting
+        // pad stays connected. A non-zero pad report always wins and reconnects
+        // the slot.
+        let fallback_input = mouse.is_some_and(|mouse| mouse.fresh);
         let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| {
             let Some(pad) = pads[slot] else {
                 self.seen_input[slot] = false;
@@ -619,6 +640,8 @@ impl State {
             };
             if pad != PadState::default() {
                 self.seen_input[slot] = true;
+            } else if self.seen_input[slot] && fallback_input {
+                self.seen_input[slot] = false;
             }
             self.seen_input[slot].then_some(pad)
         });
@@ -2046,6 +2069,8 @@ mod host {
         wheel_y: i64,
         look_x: f32,
         look_y: f32,
+        /// Buttons at the previous poll, for a newly pressed button.
+        last_buttons: u32,
         was_focused: bool,
         last_cursor: Option<(i64, i64)>,
     }
@@ -2059,6 +2084,7 @@ mod host {
                 wheel_y: 0,
                 look_x: 0.0,
                 look_y: 0.0,
+                last_buttons: 0,
                 was_focused: false,
                 last_cursor: None,
             }
@@ -2069,6 +2095,7 @@ mod host {
         fn reset(&mut self) {
             self.look_x = 0.0;
             self.look_y = 0.0;
+            self.last_buttons = 0;
             self.last_cursor = None;
         }
     }
@@ -2304,6 +2331,7 @@ mod host {
                 },
                 look_x: 0.0,
                 look_y: 0.0,
+                fresh: false,
             }
         }
     }
@@ -2358,6 +2386,10 @@ mod host {
                     // make a title see a mouse hot-plug on every focus trip.
                     return Some(self.inactive());
                 }
+                // A button held across the focus change is the baseline, not
+                // a new press; otherwise refocus would look like a fresh
+                // fallback request and could steal a resting controller.
+                self.mouse.last_buttons = mouse_buttons();
             }
             let (dx, dy, wheel_x, wheel_y) = if RAW_ACTIVE.load(Ordering::Relaxed) {
                 raw_take()
@@ -2371,9 +2403,15 @@ mod host {
                 self.focus_epoch = after;
                 self.mouse.reset();
                 reset();
+                // Seed the button baseline even when the race leaves the
+                // window focused; the next poll must not call a held button
+                // a new fallback request.
+                self.mouse.last_buttons = mouse_buttons();
                 return Some(self.inactive());
             }
             let buttons = mouse_buttons();
+            let fresh = fresh_mouse_input(dx, dy, buttons, self.mouse.last_buttons);
+            self.mouse.last_buttons = buttons;
             self.mouse.position_x += dx;
             self.mouse.position_y += dy;
             self.mouse.wheel_x += wheel_x;
@@ -2397,6 +2435,7 @@ mod host {
                 },
                 look_x: if look { self.mouse.look_x } else { 0.0 },
                 look_y: if look { self.mouse.look_y } else { 0.0 },
+                fresh,
             })
         }
 
@@ -2868,6 +2907,7 @@ mod tests {
             state,
             look_x: 0.5,
             look_y: -0.25,
+            fresh: false,
         });
         hub.poll();
 
@@ -2901,6 +2941,7 @@ mod tests {
             },
             look_x: 1.0,
             look_y: 0.0,
+            fresh: false,
         });
         hub.poll();
         assert_eq!(
@@ -3169,6 +3210,164 @@ mod tests {
         let back = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(back).buttons, A);
         release(back);
+    }
+
+    fn mouse_input(fresh: bool) -> MouseInput {
+        MouseInput {
+            state: MouseState {
+                buttons: MOUSE_LEFT | MOUSE_RIGHT,
+                ..Default::default()
+            },
+            look_x: 0.5,
+            look_y: -0.25,
+            fresh,
+        }
+    }
+
+    #[test]
+    fn fresh_mouse_input_requires_motion_or_a_new_button_press() {
+        assert!(fresh_mouse_input(1, 0, 0, 0));
+        assert!(fresh_mouse_input(0, -2, 0, 0));
+        assert!(!fresh_mouse_input(0, 0, 0, 0));
+        assert!(fresh_mouse_input(0, 0, MOUSE_LEFT, 0));
+        assert!(!fresh_mouse_input(0, 0, MOUSE_LEFT, MOUSE_LEFT));
+        assert!(
+            !fresh_mouse_input(0, 0, 0x4, 0),
+            "a middle button is not mapped by the stand-in"
+        );
+        assert!(
+            !fresh_mouse_input(0, 0, 0, MOUSE_LEFT),
+            "a release is not a fallback request"
+        );
+    }
+
+    #[test]
+    fn used_wireless_receiver_hands_off_to_fresh_mouse_input_and_takes_control_back() {
+        let (hub, host) = fake();
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+
+        // Use the pad once: slot 0 connects and the stand-in goes away.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        let used = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(used).buttons, A);
+        release(used);
+        assert_eq!(
+            current(hub, GAMEPAD_KIND, FALLBACK),
+            Err(DEVICE_DISCONNECTED)
+        );
+
+        // All-zero with no fallback input is a connected pad at rest, not a
+        // switched-off pad: keep the slot connected and the stand-in away.
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let idle = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(idle), PadState::default());
+        release(idle);
+        assert_eq!(
+            current(hub, GAMEPAD_KIND, FALLBACK),
+            Err(DEVICE_DISCONNECTED)
+        );
+
+        // A fresh mouse movement or button press is the disambiguator: the used
+        // all-zero slot hands over, with the look and triggers carried through.
+        host.lock().unwrap().mouse = Some(mouse_input(true));
+        let before = log.lock().unwrap().len();
+        hub.poll();
+        assert_eq!(
+            log.lock().unwrap()[before..],
+            [(0, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)],
+            "one slot disconnect and one stand-in connect"
+        );
+        assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
+        let fallback = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(
+            pad(fallback),
+            PadState {
+                left_trigger: 1.0,
+                right_trigger: 1.0,
+                right_x: 0.5,
+                right_y: -0.25,
+                ..Default::default()
+            }
+        );
+        release(fallback);
+
+        // A new physical report wins over the still-active mouse. The pad
+        // reading has no mouse look or triggers merged into it.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(
+            current(hub, GAMEPAD_KIND, FALLBACK),
+            Err(DEVICE_DISCONNECTED)
+        );
+        let back = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(
+            pad(back),
+            PadState {
+                buttons: B,
+                ..Default::default()
+            }
+        );
+        release(back);
+
+        // Continuous fresh mouse movement while the pad goes all-zero is a
+        // new request, not stale input: hand off again.
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
+        let continuous = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(continuous).right_x, 0.5);
+        release(continuous);
+
+        // A held button and decaying look without a new press are stale: an
+        // all-zero pad stays connected rather than flapping to the stand-in.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            ..Default::default()
+        });
+        hub.poll();
+        host.lock().unwrap().mouse = Some(mouse_input(false));
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let resting = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(resting), PadState::default());
+        release(resting);
+        assert_eq!(
+            current(hub, GAMEPAD_KIND, FALLBACK),
+            Err(DEVICE_DISCONNECTED),
+            "held or decaying mouse input is not fresh"
+        );
+
+        // A fresh press then hands off.
+        host.lock().unwrap().mouse = Some(mouse_input(true));
+        hub.poll();
+        assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
+        let fresh = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(fresh).right_x, 0.5);
+        release(fresh);
+
+        // The next physical report takes control back without mouse merge.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            ..Default::default()
+        });
+        host.lock().unwrap().mouse = None;
+        hub.poll();
+        let final_pad = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(final_pad).buttons, B);
+        assert_eq!(
+            current(hub, GAMEPAD_KIND, FALLBACK),
+            Err(DEVICE_DISCONNECTED)
+        );
+        release(final_pad);
     }
 
     #[test]

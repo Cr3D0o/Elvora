@@ -12,15 +12,20 @@ public struct VXMemorySnapshot: Equatable, Sendable {
     public var processCount: Int
     public var swapUsedMB: Int?
     public var pressureLevel: Int
+    /// The tree's process IDs, sorted. The in-game overlay uses them to identify the title's
+    /// window without claiming a window owned by another application.
+    public var processIdentifiers: [pid_t]
 
     public init(residentMB: Double, footprintMB: Double?, cpuPercent: Double,
-                processCount: Int, swapUsedMB: Int?, pressureLevel: Int) {
+                processCount: Int, swapUsedMB: Int?, pressureLevel: Int,
+                processIdentifiers: [pid_t] = []) {
         self.residentMB = max(0, residentMB)
         self.footprintMB = footprintMB.map { max(0, $0) }
         self.cpuPercent = max(0, cpuPercent)
         self.processCount = max(0, processCount)
         self.swapUsedMB = swapUsedMB.map { max(0, $0) }
         self.pressureLevel = max(0, pressureLevel)
+        self.processIdentifiers = processIdentifiers.sorted()
     }
 
     /// The larger of RSS and physical footprint, so a budget cannot be hidden by RSS alone.
@@ -124,7 +129,8 @@ public enum VXMemoryTelemetry {
                                 cpuPercent: selected.reduce(0) { $0 + $1.cpu },
                                 processCount: selected.count,
                                 swapUsedMB: systemSwapUsedMB(),
-                                pressureLevel: pressureLevel())
+                                pressureLevel: pressureLevel(),
+                                processIdentifiers: descendants.sorted())
     }
 }
 

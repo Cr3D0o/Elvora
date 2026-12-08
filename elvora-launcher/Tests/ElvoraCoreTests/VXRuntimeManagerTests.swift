@@ -18,6 +18,23 @@ final class VXRuntimeManagerTests: XCTestCase {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    @discardableResult
+    private func git(_ arguments: [String], at root: URL) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["-C", root.path] + arguments
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "git", code: Int(process.terminationStatus))
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     private func writeManifest(root: URL, data: Data, version: Int = VXRuntimeManifest.schemaVersion) throws {
         let targetDir = root.appendingPathComponent("target", isDirectory: true)
         let executable = "x86_64-pc-windows-gnullvm/release/victory.exe"
@@ -42,6 +59,52 @@ final class VXRuntimeManagerTests: XCTestCase {
         }
         let status = VXRuntimeManager.inspect(root: URL(fileURLWithPath: path))
         XCTAssertTrue(status.isReady, status.detail)
+    }
+
+    func testAnUnrelatedDirtyFileDoesNotInvalidateANestedRuntimeRecord() throws {
+        let repo = manager.temporaryDirectory
+            .appendingPathComponent("elvora-runtime-git-\(UUID().uuidString)", isDirectory: true)
+        let vendor = repo.appendingPathComponent("vendor", isDirectory: true)
+        let root = vendor
+        defer { try? manager.removeItem(at: repo) }
+        try manager.createDirectory(at: root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release"),
+                                    withIntermediateDirectories: true)
+        try "target/\n".write(to: repo.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "one\n".write(to: root.appendingPathComponent("source.txt"), atomically: true, encoding: .utf8)
+        let data = Data("MZ fake victory runtime".utf8)
+        try data.write(to: root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+        try git(["init"], at: repo)
+        try git(["add", "."], at: repo)
+        try git(["-c", "user.name=Elvora", "-c", "user.email=elvora@example.invalid",
+                 "commit", "-m", "runtime"], at: repo)
+        let head = try git(["rev-parse", "HEAD"], at: repo)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let empty = sha256(Data())
+        let manifest = VXRuntimeManifest(targetDir: root.appendingPathComponent("target").path,
+                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
+                                         executableBytes: Int64(data.count),
+                                         executableSHA256: sha256(data),
+                                         executableModifiedAt: 0,
+                                         sourceHead: head,
+                                         worktreeSHA256: empty, worktreeStamp: empty,
+                                         builtAt: "2026-12-07T00:00:00Z")
+        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: root))
+        XCTAssertTrue(VXRuntimeManager.inspect(root: root).isReady)
+
+        // An unrelated launcher file, even after it is committed, must not stale the runtime.
+        try "unrelated\n".write(to: repo.appendingPathComponent("launcher.swift"),
+                                atomically: true, encoding: .utf8)
+        try git(["add", "launcher.swift"], at: repo)
+        try git(["-c", "user.name=Elvora", "-c", "user.email=elvora@example.invalid",
+                 "commit", "-m", "launcher only"], at: repo)
+        XCTAssertTrue(VXRuntimeManager.inspect(root: root).isReady)
+
+        // A change inside the runtime checkout must stale it.
+        try "two\n".write(to: root.appendingPathComponent("source.txt"), atomically: true, encoding: .utf8)
+        guard case .stale(let reason) = VXRuntimeManager.inspect(root: root) else {
+            return XCTFail("an edited runtime source must be stale")
+        }
+        XCTAssertTrue(reason.contains("source checkout changed"))
     }
 
     func testAVerifiedManifestSuppliesTheSkipBuildEnvironment() throws {

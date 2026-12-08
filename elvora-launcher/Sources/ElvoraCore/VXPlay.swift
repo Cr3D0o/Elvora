@@ -23,8 +23,22 @@ public enum VXPlay {
 
     public static let supportedProfiles = ["16gb", "24gb", "m1max", "m5pro", "m5air-16gb", "fps30", "zerocopy"]
 
+    /// GTA VI's Xbox identifier. Its first screen is the account picker, and VORTEX exposes one
+    /// offline local user, so the picker has no profile list to choose from. Other titles are
+    /// left alone: an unconditional Enter would also confirm a main menu they did not ask about.
+    public static let emptyAccountPickerTitleID = "XBXF944C"
+
+    /// Whether this launch should choose the only local player after the title asks for its
+    /// user. Only the known empty-picker title opts in.
+    public static func selectsOnlyPlayer(titleID: String?) -> Bool {
+        titleID?.uppercased() == emptyAccountPickerTitleID
+    }
+
     public struct Plan: Equatable, Sendable {
         public let root: URL
+        /// The checkout that supplied the runtime executable and its build record. It is the
+        /// launch root unless a verified vendored target is overlaid on an older external one.
+        public let runtimeRoot: URL
         public let script: URL
         public let wine: URL
         public let game: URL
@@ -60,6 +74,11 @@ public enum VXPlay {
         /// True only for the deliberate clean run that records this title's early pipeline
         /// selection. Ordinary Play must not leave the runtime's pipeline book switched on.
         public let recordPipelines: Bool
+        /// The file `VICTORY_KEYS_FILE` points at, when this launch lets a caller type into the
+        /// title without the OS input APIs. GTA VI's empty account picker is the first user: the
+        /// launcher writes one `Enter` there to choose the only offline player. Nil for runs that
+        /// do not ask for it (the CLI, evidence runs and tests).
+        public let accountKeys: URL?
         /// True when a verified prebuilt runtime lets this launch skip Cargo.
         public let runtimePrebuilt: Bool
         /// The verified-build state for diagnostics and for callers that show the runtime build.
@@ -125,6 +144,11 @@ public enum VXPlay {
         public let plan: Plan
         public let process: Process
     }
+
+    /// How long after a title asks for its user the account picker has to be interactive before
+    /// the launcher types Enter. The picker is the title's first screen, but it arrives a few
+    /// seconds after `XUserAddAsync`; on the measured GTA VI run the picker accepted A 19 s later.
+    public static let accountPickerConfirmDelay: TimeInterval = 20
 
     /// What the runtime's own log says so far. `tail` is the last lines, for a failure.
     public struct Status: Equatable, Sendable {
@@ -210,10 +234,14 @@ public enum VXPlay {
         public let items: [Item]
         /// The identity the plan would use, when the runtime, profile and title were readable.
         public let cache: VXCacheState?
+        /// A non-blocking warning, such as an older external runtime that could not use the
+        /// mouse-capable vendored target. The panel shows it even when every item is ready.
+        public let warning: String?
 
-        public init(items: [Item], cache: VXCacheState? = nil) {
+        public init(items: [Item], cache: VXCacheState? = nil, warning: String? = nil) {
             self.items = items
             self.cache = cache
+            self.warning = warning
         }
 
         public var isReady: Bool { items.allSatisfy(\.ready) }
@@ -222,7 +250,7 @@ public enum VXPlay {
         /// DirectStorage workers are documented for a share, and the user chose the dump.
         public var blocksPlay: Bool { missing.allSatisfy { $0.requirement == .storage } }
         public var summary: String {
-            if isReady { return "All VIctory runtime prerequisites are ready." }
+            if isReady { return warning ?? "All VIctory runtime prerequisites are ready." }
             return missing.map { "\($0.requirement.title): \($0.detail)" }.joined(separator: "\n")
         }
     }
@@ -355,7 +383,9 @@ public enum VXPlay {
                                  physicalMemory: UInt64? = nil,
                                  home: URL? = nil,
                                  fileManager: FileManager = .default,
-                                 driverCacheURL: URL? = nil) -> Readiness {
+                                 driverCacheURL: URL? = nil,
+                                 externalCheckout: URL? = nil,
+                                 runtimeSource: URL? = nil) -> Readiness {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
         let originalFolder = original.deletingLastPathComponent()
@@ -370,11 +400,12 @@ public enum VXPlay {
             roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
         }
-        roots.append(userCheckout)
+        roots.append(externalCheckout ?? userCheckout)
         roots.append(sourceRoot)
         if let resources = Bundle.main.resourceURL {
             roots.append(resources.appendingPathComponent("victory", isDirectory: true))
         }
+        let explicitScript = script
         let script = script ?? roots.map { $0.appendingPathComponent("tools/macos/victory.sh") }
             .first { manager.isExecutableFile(atPath: $0.path) }
         let root = script?.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -392,7 +423,23 @@ public enum VXPlay {
         let wineRoot = wine?.deletingLastPathComponent().deletingLastPathComponent()
         let metal = wineRoot?.appendingPathComponent("lib/external/D3DMetal.framework")
         let metalVersion = metal.flatMap { d3dMetalVersion($0, fileManager: manager) }
-        let victory = root?.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
+        let host: String = {
+            guard let wine else { return "d3d12" }
+            return resolvedHost(wine: wine, environment: environment, fileManager: manager) ?? "unknown"
+        }()
+        let explicitRuntime = explicitScript != nil || isExplicitRuntime(environment: environment)
+        let runtime: RuntimeSelection? = {
+            guard let root, let script else { return nil }
+            return chooseRuntimeRoot(launchRoot: root,
+                                     script: script,
+                                     expectedHost: host,
+                                     expectedDiagnostics: environment["VICTORY_DIAGNOSTICS"] == "1",
+                                     explicit: explicitRuntime,
+                                     runtimeSource: runtimeSource,
+                                     fileManager: manager)
+        }()
+        let runtimeRoot = runtime?.root ?? root
+        let victory = runtimeRoot?.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
         let profileName: String = {
             if let set = environment["VICTORY_SET"], !set.isEmpty { return set }
             let gb = (physicalMemory ?? ProcessInfo.processInfo.physicalMemory) / (1 << 30)
@@ -417,8 +464,11 @@ public enum VXPlay {
                            ready: metalVersion.map(supportsD3DMetal) ?? false,
                            detail: metalVersion.map { "GPTK \($0) at \(metal?.path ?? "")" }
                                ?? "D3DMetal is missing or unreadable. Install Apple's Game Porting Toolkit 4.0 beta 3 or newer."))
+        let victoryDetail: String? = victory.map { path in
+            runtime.map { $0.detail } ?? path.path
+        }
         items.append(.init(requirement: .victory, ready: victory.map { manager.isExecutableFile(atPath: $0.path) } ?? false,
-                           detail: victory?.path ?? "victory.exe is missing. Run ./setup.sh."))
+                           detail: victoryDetail ?? "victory.exe is missing. Run ./setup.sh."))
         items.append(.init(requirement: .profile,
                            ready: profile.map { manager.fileExists(atPath: $0.path) && ((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0 } ?? false,
                            detail: profile?.path ?? "No VIctory profile was found."))
@@ -438,18 +488,15 @@ public enum VXPlay {
         // streaming assumes. Low free space is named without blocking a run the user chose.
         // Report the dump the user picked, not the local stage: a nested network dump must keep
         // its warning even though the packages are symlinked from a local folder.
-        let host: String = {
-            guard let wine else { return "d3d12" }
-            return resolvedHost(wine: wine, environment: environment, fileManager: manager) ?? "unknown"
-        }()
         // The cache identity hashes only the title executable, runtime and profile. Readiness
         // still works when one is missing; the storage row then falls back to the old prefix scan.
         let cacheContext: VXCacheState? = {
-            guard let root, let victory, let profile, let metalVersion else { return nil }
+            guard let victory, let profile, let metalVersion else { return nil }
             return try? VXCacheState.make(titleID: titleID,
                                             build: build,
                                             source: source ?? original,
                                             runtime: victory,
+                                            runtimeHash: runtime?.status.verifiedExecutableSHA256,
                                             host: host,
                                             d3dMetalVersion: metalVersion,
                                             profile: profile,
@@ -470,10 +517,21 @@ public enum VXPlay {
         if !storage.isReady { storageParts.append("the runtime's VICTORY_DSTORAGE_WORKERS is documented for a share") }
         let storageDetail = storageParts.joined(separator: " · ")
         items.append(.init(requirement: .storage, ready: storage.isReady, detail: storageDetail))
-        return Readiness(items: items, cache: cacheContext)
+        // A normal launch that has to keep an older external runtime must say so; otherwise the
+        // ready checklist looks identical to a successful mouse-runtime overlay.
+        let runtimeWarning: String? = {
+            guard !explicitRuntime, let root, let runtime,
+                  runtime.root.standardizedFileURL == root.standardizedFileURL,
+                  !hasMouseRuntime(root: root, fileManager: manager) else { return nil }
+            return runtime.detail
+        }()
+        return Readiness(items: items, cache: cacheContext, warning: runtimeWarning)
     }
 
-    /// The vendored checkout, used only when the external one is absent.
+    /// The vendored checkout beside this package: a launch-root fallback when no external
+    /// checkout exists, and the source of the verified target overlaid on an older external
+    /// runtime. It is absent in a shipped app, which is why the build/packaging scripts must
+    /// keep a runtime beside the app.
     public static var sourceRoot: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -519,13 +577,19 @@ public enum VXPlay {
                             scene: VXScene = .unknown,
                             cacheContext: VXCacheState? = nil,
                             recordPipelines: Bool = false,
+                            accountKeys: URL? = nil,
                             lever: VXMemoryLever? = nil,
                             requirePreparedPipelineAhead: Bool = true,
                             manifestStore: VXManifestStore = VXManifestStore(),
-                            warmStore: VXWarmStore = VXWarmStore()) throws -> Plan {
+                            warmStore: VXWarmStore = VXWarmStore(),
+                            externalCheckout: URL? = nil,
+                            runtimeSource: URL? = nil) throws -> Plan {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
-        let root = try resolveRoot(environment: environment, explicitScript: script, fileManager: manager)
+        let externalCheckout = externalCheckout ?? userCheckout
+        let explicitRuntime = script != nil || isExplicitRuntime(environment: environment)
+        let root = try resolveRoot(environment: environment, explicitScript: script,
+                                   externalCheckout: externalCheckout, fileManager: manager)
         let script = script ?? root.appendingPathComponent("tools/macos/victory.sh")
         guard manager.isExecutableFile(atPath: script.path) else {
             throw Failure("The VIctory runtime is not set up",
@@ -533,6 +597,17 @@ public enum VXPlay {
         }
         let wine = try resolveWine(root: root, environment: environment, home: home, fileManager: manager)
         try checkD3DMetal(wine: wine, root: root, fileManager: manager)
+        // The external checkout is the launch, Wine, prefix and profile root. If it predates
+        // the mouse runtime, a verified vendored target can be overlaid without changing any
+        // of those paths or writing into the external checkout.
+        let host = resolvedHost(wine: wine, environment: environment, fileManager: manager) ?? "d3d12"
+        let runtime = chooseRuntimeRoot(launchRoot: root,
+                                        script: script,
+                                        expectedHost: host,
+                                        expectedDiagnostics: environment["VICTORY_DIAGNOSTICS"] == "1",
+                                        explicit: explicitRuntime,
+                                        runtimeSource: runtimeSource,
+                                        fileManager: manager)
 
         guard manager.isReadableFile(atPath: executable.path) else {
             throw Failure("The Xbox title cannot be read",
@@ -543,7 +618,7 @@ public enum VXPlay {
             throw Failure("The game folder is inside the runtime checkout",
                           "Move the dump outside \(root.path); the runtime refuses paths below its own repository.")
         }
-        let victory = root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
+        let victory = runtime.root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
         guard manager.isExecutableFile(atPath: victory.path) else {
             throw Failure("The VIctory runtime is not built",
                           "victory.exe is missing at \(victory.path). Run ./setup.sh in \(root.path).")
@@ -564,7 +639,7 @@ public enum VXPlay {
             environment["WINEPREFIX"] = root.appendingPathComponent("target/wineprefix-play").path
         }
         environment["VICTORY_GAME_DIR"] = gameFolder.path
-        environment["VICTORY_RUNTIME_MANIFEST"] = VXRuntimeManager.manifestURL(root: root).path
+        environment["VICTORY_RUNTIME_MANIFEST"] = VXRuntimeManager.manifestURL(root: runtime.root).path
         let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
         let profile = try resolveProfile(profile ?? environment["VICTORY_SET"], root: root, memory: memory,
                                          fileManager: manager)
@@ -593,14 +668,11 @@ public enum VXPlay {
         var performance = try applyPerformance(profile: profile, console: console, memory: memory,
                                                wine: wine, environment: &environment, mode: mode,
                                                state: tuning, fileManager: manager, lever: lever)
-        // The runtime build is host-specific. Check the record against the host this launch
-        // actually applies, not against a default that could reuse the other variant.
-        let runtimeStatus = VXRuntimeManager.inspect(root: root, expectedHost: performance.host,
-                                                     expectedDiagnostics: environment["VICTORY_DIAGNOSTICS"] == "1",
-                                                     fileManager: manager)
+        // The selected runtime was verified against the same host before it was chosen. Only a
+        // verified record may hand victory.sh the skip-build and target-directory switches.
         environment.removeValue(forKey: VXPlay.runtimeSkipBuildKey)
         environment.removeValue(forKey: "VICTORY_RUNTIME_TARGET_DIR")
-        for (key, value) in VXRuntimeManager.environment(for: runtimeStatus) {
+        for (key, value) in VXRuntimeManager.environment(for: runtime.status) {
             environment[key] = value
         }
         let sourceURL = source ?? executable
@@ -616,11 +688,22 @@ public enum VXPlay {
                                             build: build,
                                             source: sourceURL,
                                             runtime: victory,
+                                            runtimeHash: runtime.status.verifiedExecutableSHA256,
                                             host: performance.host,
                                             d3dMetalVersion: metalVersion,
                                             profile: profileFile,
                                             home: home,
                                             fileManager: manager)
+        }
+        // A launch that asks for a key file gets one before the title starts. The runtime reads
+        // its Windows path, so the environment carries the Z: form while this process writes the
+        // Mac file. A caller's own VICTORY_KEYS_FILE wins: its keys are not ours to append to.
+        var keyFile = accountKeys
+        if keyFile != nil, let existing = environment["VICTORY_KEYS_FILE"], !existing.isEmpty {
+            keyFile = nil
+        }
+        if let keyFile {
+            environment["VICTORY_KEYS_FILE"] = windowsPath(keyFile)
         }
         // The runtime's cache is app-owned and outside the Wine prefix. The data directory is
         // intentionally untouched: saves and profiles stay where the runtime put them.
@@ -724,6 +807,7 @@ public enum VXPlay {
             .appendingPathComponent("Library/Application Support/Elvora/victory-run.lock")
 
         return Plan(root: root,
+                    runtimeRoot: runtime.root,
                     script: script,
                     wine: wine,
                     game: executable,
@@ -744,8 +828,9 @@ public enum VXPlay {
                     cache: cache,
                     cacheApplied: cacheApplied,
                     recordPipelines: recordPipelines,
-                    runtimePrebuilt: runtimeStatus.isReady,
-                    runtimeDetail: runtimeStatus.detail,
+                    accountKeys: keyFile,
+                    runtimePrebuilt: runtime.status.isReady,
+                    runtimeDetail: runtime.detail,
                     pipelineAhead: pipelineAhead)
     }
 
@@ -770,16 +855,21 @@ public enum VXPlay {
                                    scene: VXScene = .unknown,
                                    driverCacheURL: URL? = nil,
                                    recordPipelines: Bool = false,
+                                   accountKeys: URL? = nil,
                                    lever: VXMemoryLever? = nil,
                                    manifestStore: VXManifestStore = VXManifestStore(),
-                                   warmStore: VXWarmStore = VXWarmStore()) throws -> Plan {
+                                   warmStore: VXWarmStore = VXWarmStore(),
+                                   externalCheckout: URL? = nil,
+                                   runtimeSource: URL? = nil) throws -> Plan {
         let staged = try stageGameFiles(for: executable, home: home, fileManager: fileManager)
         let readiness = readiness(executable: staged, source: executable,
                                   titleID: titleID, build: build,
                                   environment: environment, script: script,
                                   physicalMemory: physicalMemory, home: home,
                                   fileManager: fileManager,
-                                  driverCacheURL: driverCacheURL)
+                                  driverCacheURL: driverCacheURL,
+                                  externalCheckout: externalCheckout,
+                                  runtimeSource: runtimeSource)
         guard readiness.blocksPlay else {
             throw Failure("VORTEX is not ready", readiness.summary)
         }
@@ -789,8 +879,10 @@ public enum VXPlay {
                                 tuning: tuning, titleID: titleID, source: executable, build: build,
                                 scene: scene,
                                 cacheContext: readiness.cache, recordPipelines: recordPipelines,
+                                accountKeys: accountKeys,
                                 lever: lever, requirePreparedPipelineAhead: true,
-                                manifestStore: manifestStore, warmStore: warmStore)
+                                manifestStore: manifestStore, warmStore: warmStore,
+                                externalCheckout: externalCheckout, runtimeSource: runtimeSource)
         if let cache = prepared.cache {
             VXPipelineAheadPolicy.clearPause(cacheURL: cache.layout.cacheURL, fileManager: fileManager)
         }
@@ -812,6 +904,23 @@ public enum VXPlay {
             VXSessionHygiene.pruneLogs(in: plan.log.deletingLastPathComponent(), fileManager: fileManager)
             if !fileManager.fileExists(atPath: plan.log.path) {
                 fileManager.createFile(atPath: plan.log.path, contents: nil)
+            }
+            // The key file starts empty on every run: a line left by an earlier run must not be
+            // replayed into this one. Creating it also proves the path is writable before the
+            // title can reach its account picker; if it cannot be created, fail the launch rather
+            // than leaving the picker blank with no explanation.
+            if let keys = plan.accountKeys {
+                do {
+                    try fileManager.createDirectory(at: keys.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+                    if fileManager.fileExists(atPath: keys.path) {
+                        try fileManager.removeItem(at: keys)
+                    }
+                    try Data().write(to: keys)
+                } catch {
+                    throw Failure("The account picker file could not be created",
+                                  "\(keys.path): \(error.localizedDescription)")
+                }
             }
             let log = try FileHandle(forWritingTo: plan.log)
             try log.seekToEnd()
@@ -845,6 +954,7 @@ public enum VXPlay {
             }
             return Session(plan: plan, process: process)
         } catch {
+            removeAccountKeys(plan, fileManager: fileManager)
             releaseLock(plan)
             throw error
         }
@@ -879,6 +989,24 @@ public enum VXPlay {
             finish(session.plan, pid: session.process.processIdentifier)
         }
         return StopOutcome(forced: forced, exited: exited, quitWritten: quitWritten)
+    }
+
+    /// Types one Enter into the title through its key file: the account picker's A button. Called
+    /// by the launcher after the title's request has been seen long enough for the picker to be
+    /// interactive. The runtime consumes the complete line and logs that it asked for the key;
+    /// a plan without a key file (the CLI, evidence runs) is left alone.
+    @discardableResult
+    public static func confirmDefaultPlayer(_ plan: Plan) -> Bool {
+        guard let keys = plan.accountKeys else { return false }
+        guard let handle = try? FileHandle(forWritingTo: keys) else { return false }
+        defer { try? handle.close() }
+        do {
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data("Enter\n".utf8))
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// The last lines the runtime wrote, parsed into the few markers the launcher shows.
@@ -972,8 +1100,90 @@ public enum VXPlay {
 
     // MARK: Paths and prerequisites
 
+    private struct RuntimeSelection {
+        let root: URL
+        let status: VXRuntimeStatus
+        let detail: String
+    }
+
+    /// Whether the caller deliberately named the runtime checkout. A deliberate selection keeps
+    /// the old precedence exactly; automatic overlay is only for the normal external-first path.
+    private static func isExplicitRuntime(environment: [String: String]) -> Bool {
+        ["VICTORY_ROOT", "ELVORA_VICTORY_ROOT", "ELVORA_VICTORY_SCRIPT"].contains {
+            environment[$0]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
+    }
+
+    /// A source checkout has the mouse implementation when its HLE module carries both the
+    /// switch and the stand-in-pad merge. A binary-only checkout is treated as not capable, which
+    /// falls back to the external runtime rather than inferring a capability from a path name.
+    private static func hasMouseRuntime(root: URL, fileManager: FileManager) -> Bool {
+        let source = root.appendingPathComponent("crates/victory-hle/src/modules/gameinput.rs")
+        guard let text = try? String(contentsOf: source, encoding: .utf8) else { return false }
+        return text.contains("VICTORY_MOUSE") && text.contains("merge_mouse")
+    }
+
+    /// Older checkouts may predate the skip-build protocol; never hand them a trust switch they
+    /// do not understand. The bundled external script is checked as text, before launch.
+    private static func scriptSupportsRuntimeTarget(_ script: URL, fileManager: FileManager) -> Bool {
+        guard let text = try? String(contentsOf: script, encoding: .utf8) else { return false }
+        return text.contains("VICTORY_RUNTIME_TARGET_DIR")
+    }
+
+    /// Selects the executable/manifest root without moving the launch root. The external
+    /// checkout remains authoritative for its script, Wine, prefix, profile and saves; only a
+    /// verified vendored target is substituted when the external source predates mouse input.
+    private static func chooseRuntimeRoot(launchRoot: URL,
+                                          script: URL,
+                                          expectedHost: String,
+                                          expectedDiagnostics: Bool,
+                                          explicit: Bool,
+                                          runtimeSource: URL?,
+                                          fileManager: FileManager) -> RuntimeSelection {
+        func inspect(_ root: URL) -> VXRuntimeStatus {
+            VXRuntimeManager.inspect(root: root, expectedHost: expectedHost,
+                                     expectedDiagnostics: expectedDiagnostics,
+                                     fileManager: fileManager)
+        }
+        let launchStatus = inspect(launchRoot)
+        guard !explicit, !hasMouseRuntime(root: launchRoot, fileManager: fileManager) else {
+            return RuntimeSelection(root: launchRoot, status: launchStatus, detail: launchStatus.detail)
+        }
+        guard scriptSupportsRuntimeTarget(script, fileManager: fileManager) else {
+            return RuntimeSelection(
+                root: launchRoot,
+                status: launchStatus,
+                detail: launchStatus.detail
+                    + " The external runtime predates mouse support and its victory.sh cannot use a separate runtime target; update it before expecting mouse controls."
+            )
+        }
+        var candidates: [URL] = [runtimeSource ?? sourceRoot]
+        if let resources = Bundle.main.resourceURL {
+            candidates.append(resources.appendingPathComponent("victory", isDirectory: true))
+        }
+        for candidate in candidates where candidate.standardizedFileURL != launchRoot.standardizedFileURL {
+            guard hasMouseRuntime(root: candidate, fileManager: fileManager) else { continue }
+            let status = inspect(candidate)
+            guard status.isReady else { continue }
+            return RuntimeSelection(
+                root: candidate,
+                status: status,
+                detail: "Using the verified vendored mouse runtime target at \(candidate.path); "
+                    + "the external checkout remains the launch, Wine, prefix and profile root. "
+                    + status.detail
+            )
+        }
+        return RuntimeSelection(
+            root: launchRoot,
+            status: launchStatus,
+            detail: launchStatus.detail
+                + " The external runtime predates mouse support and no verified vendored target was available; build it once with elvora-launcher/scripts/build-victory.sh to enable mouse controls."
+        )
+    }
+
     private static func resolveRoot(environment: [String: String],
                                     explicitScript: URL?,
+                                    externalCheckout: URL,
                                     fileManager: FileManager) throws -> URL {
         if let explicitScript {
             let root = explicitScript.deletingLastPathComponent()
@@ -992,7 +1202,7 @@ public enum VXPlay {
             roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
         }
-        roots.append(userCheckout)
+        roots.append(externalCheckout)
         roots.append(sourceRoot)
         if let resources = Bundle.main.resourceURL {
             roots.append(resources.appendingPathComponent("victory", isDirectory: true))
@@ -1237,10 +1447,15 @@ public enum VXPlay {
         VXRunLock.release(plan.lockFile)
     }
 
+    private static func removeAccountKeys(_ plan: Plan, fileManager: FileManager) {
+        if let keys = plan.accountKeys { try? fileManager.removeItem(at: keys) }
+    }
+
     /// Removes the quit file and the lock only when the lock still names `pid`. An old process's
     /// delayed termination handler must not delete a newer run's lock.
     private static func finish(_ plan: Plan, pid: Int32) {
         try? FileManager.default.removeItem(at: plan.quitFile)
+        removeAccountKeys(plan, fileManager: .default)
         if let lock = lockInfo(plan.lockFile), lock.pid == pid, lock.token == plan.runToken {
             releaseLock(plan)
         }

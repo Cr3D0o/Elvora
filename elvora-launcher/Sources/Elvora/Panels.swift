@@ -235,9 +235,13 @@ extension AppModel {
                                          self?.playViaVX(game)
                                      }))
                 if xboxVXReadinessGameID == game.id, let readiness = xboxVXReadiness {
+                    let warning = readiness.warning
+                    let detail = readiness.isReady
+                        ? (warning ?? T.text(.xboxPlayReadinessReady))
+                        : readiness.summary
                     rows.append(PanelRow(id: "xbox-vx-readiness", title: T.text(.xboxPlayReadiness),
-                                         detail: readiness.isReady ? T.text(.xboxPlayReadinessReady) : readiness.summary,
-                                         symbol: readiness.isReady ? "checkmark.seal" : "exclamationmark.triangle",
+                                         detail: detail,
+                                         symbol: warning == nil && readiness.isReady ? "checkmark.seal" : "exclamationmark.triangle",
                                          kind: .info(""), wraps: true))
                 }
                 if let victory {
@@ -626,9 +630,9 @@ extension AppModel {
         rows.append(PanelRow(id: "advanced", title: T.text(.advanced), detail: T.text(.advancedDetail), symbol: "slider.horizontal.below.rectangle", kind: .action(destructive: false) { [weak self] in self?.open(.advanced) }))
         let overlays = GameSettings.Overlay.allCases
         let overlayNames = [T.text(.overlayOff), T.text(.overlayTopLeft), T.text(.overlayTopRight), T.text(.overlayBottomLeft), T.text(.overlayBottomRight)]
-        rows.append(PanelRow(id: "overlay", title: T.text(.overlay), symbol: "speedometer", kind: .choice(options: overlayNames, selected: overlays.firstIndex(of: settings.overlay) ?? 0) { [weak self] index in
+        rows.append(PanelRow(id: "overlay", title: T.text(.overlay), detail: T.text(.overlayDetail), symbol: "speedometer", kind: .choice(options: overlayNames, selected: overlays.firstIndex(of: settings.overlay) ?? 0) { [weak self] index in
             self?.update(game) { $0.overlay = overlays[index] }
-        }))
+        }, wraps: true))
         if settings.overlay != .off {
             let styles = GameSettings.OverlayStyle.allCases
             rows.append(PanelRow(id: "overlayStyle", title: T.text(.overlayStyle), symbol: "textformat.size",

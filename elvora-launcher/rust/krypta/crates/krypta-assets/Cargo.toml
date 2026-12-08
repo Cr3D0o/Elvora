@@ -8,8 +8,6 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-binary-reader.workspace = true
-serde.workspace = true
 xbox-detect.workspace = true
 
 [dev-dependencies]

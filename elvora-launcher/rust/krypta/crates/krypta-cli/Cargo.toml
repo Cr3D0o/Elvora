@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 krypta-assets = { path = "../krypta-assets" }
 krypta-core = { path = "../krypta-core" }
+krypta-ps5 = { path = "../krypta-ps5" }
 krypta-xbox = { path = "../krypta-xbox" }
 serde.workspace = true
 serde_json.workspace = true

@@ -491,7 +491,10 @@ fn read_library(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
                 if out.len().saturating_add(n) > MAX_LIBRARY_BYTES {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("{} is above the {MAX_LIBRARY_BYTES} byte host-library cap", path.display()),
+                        format!(
+                            "{} is above the {MAX_LIBRARY_BYTES} byte host-library cap",
+                            path.display()
+                        ),
                     ));
                 }
                 out.extend_from_slice(&chunk[..n]);

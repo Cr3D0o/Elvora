@@ -422,7 +422,10 @@ mod tests {
         assert_eq!(read_text(&missing).unwrap(), "");
         let oversized = dir.join("oversized.txt");
         std::fs::write(&oversized, "x").unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&oversized).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&oversized)
+            .unwrap();
         file.set_len(MAX_LEDGER_BYTES + 1).unwrap();
         assert!(read_text(&oversized).is_err());
         let _ = std::fs::remove_dir_all(&dir);

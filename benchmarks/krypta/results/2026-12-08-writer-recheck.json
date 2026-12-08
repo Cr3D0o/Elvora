@@ -1,0 +1,185 @@
+{
+  "schema": 1,
+  "captured_at": "2026-12-08",
+  "generated_by": "benchmarks/krypta/recheck.py",
+  "provenance": "4 sequential extraction-only harness runs on the machine below. All game inputs were opened read-only; all extraction output was written under mktemp directories. No Toolkit binary was invoked. These are one-machine observations, not universal claims.",
+  "machine": {
+    "model": "Mac15,3",
+    "chip": "Apple M3",
+    "memory_gib": 8,
+    "os": "macOS 27.2.1",
+    "os_build": "26B131",
+    "architecture": "arm64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "archive": {
+    "path": "/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf",
+    "bytes": 481544304,
+    "sha256": "e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c"
+  },
+  "commands": {
+    "harness": "benchmarks/krypta/run-baseline.sh --extract --json --out <file>",
+    "batch": "python3 benchmarks/krypta/recheck.py --pairs 4 --out <file>",
+    "xbox_extract": "./target/release/xbox-extract <archive> --out <dir>",
+    "krypta_extract": "./target/release/krypta extract <archive> --out <dir>"
+  },
+  "fingerprint": {
+    "decoded_files": 21918,
+    "decoded_bytes": 303430691,
+    "manifest_bytes": 1250608,
+    "manifest_sha256": "165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338"
+  },
+  "mode_isolation": {
+    "toolkit": null,
+    "scan": null,
+    "verified": true
+  },
+  "pairs": [
+    {
+      "pair": 1,
+      "toolkit_used": false,
+      "xbox_extract": {
+        "wall_seconds": 7.21,
+        "user_seconds": 5.42,
+        "sys_seconds": 1.65,
+        "max_rss_bytes": 440025088,
+        "files_per_second": 3039.9,
+        "mib_per_second": 40.14
+      },
+      "krypta_extract": {
+        "wall_seconds": 3.31,
+        "user_seconds": 3.82,
+        "sys_seconds": 1.78,
+        "max_rss_bytes": 554909696,
+        "files_per_second": 6621.8,
+        "mib_per_second": 87.42
+      },
+      "wall_speedup_xbox_over_krypta": 2.18,
+      "peak_rss_ratio_xbox_over_krypta": 0.79,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    },
+    {
+      "pair": 2,
+      "toolkit_used": false,
+      "xbox_extract": {
+        "wall_seconds": 7.21,
+        "user_seconds": 5.48,
+        "sys_seconds": 1.63,
+        "max_rss_bytes": 452509696,
+        "files_per_second": 3039.9,
+        "mib_per_second": 40.14
+      },
+      "krypta_extract": {
+        "wall_seconds": 3.24,
+        "user_seconds": 3.83,
+        "sys_seconds": 1.78,
+        "max_rss_bytes": 372342784,
+        "files_per_second": 6764.8,
+        "mib_per_second": 89.31
+      },
+      "wall_speedup_xbox_over_krypta": 2.23,
+      "peak_rss_ratio_xbox_over_krypta": 1.22,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    },
+    {
+      "pair": 3,
+      "toolkit_used": false,
+      "xbox_extract": {
+        "wall_seconds": 7.3,
+        "user_seconds": 5.57,
+        "sys_seconds": 1.64,
+        "max_rss_bytes": 452509696,
+        "files_per_second": 3002.5,
+        "mib_per_second": 39.64
+      },
+      "krypta_extract": {
+        "wall_seconds": 3.19,
+        "user_seconds": 3.83,
+        "sys_seconds": 1.73,
+        "max_rss_bytes": 605863936,
+        "files_per_second": 6870.8,
+        "mib_per_second": 90.71
+      },
+      "wall_speedup_xbox_over_krypta": 2.29,
+      "peak_rss_ratio_xbox_over_krypta": 0.75,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    },
+    {
+      "pair": 4,
+      "toolkit_used": false,
+      "xbox_extract": {
+        "wall_seconds": 7.35,
+        "user_seconds": 5.56,
+        "sys_seconds": 1.66,
+        "max_rss_bytes": 452214784,
+        "files_per_second": 2982.0,
+        "mib_per_second": 39.37
+      },
+      "krypta_extract": {
+        "wall_seconds": 3.34,
+        "user_seconds": 3.83,
+        "sys_seconds": 1.78,
+        "max_rss_bytes": 545341440,
+        "files_per_second": 6562.3,
+        "mib_per_second": 86.64
+      },
+      "wall_speedup_xbox_over_krypta": 2.2,
+      "peak_rss_ratio_xbox_over_krypta": 0.83,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    }
+  ],
+  "medians": {
+    "xbox_extract": {
+      "wall_seconds": 7.255,
+      "max_rss_bytes": 452362240,
+      "files_per_second": 3021.2,
+      "mib_per_second": 39.89
+    },
+    "krypta_extract": {
+      "wall_seconds": 3.2750000000000004,
+      "max_rss_bytes": 550125568,
+      "files_per_second": 6693.3,
+      "mib_per_second": 88.36500000000001
+    },
+    "wall_speedup_xbox_over_krypta": 2.22,
+    "peak_rss_ratio_xbox_over_krypta": 0.82
+  },
+  "notes": [
+    "Every pair matched the preserved fingerprint exactly; 4 of 4 pairs had the lower KRYPTA wall time.",
+    "KRYPTA wall time was lower in 4 of 4 pairs; this is an observation from one machine and a small number of runs, not a universal speedup claim.",
+    "Peak RSS was lower for KRYPTA in 1 of 4 pairs; the median is not evidence of a controlled memory improvement.",
+    "The full 21,918-row manifest is not committed because it contains game-derived names. The fingerprint in expected/rpf9-gta6.sh pins the observed manifest bytes."
+  ]
+}

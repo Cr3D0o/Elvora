@@ -36,4 +36,4 @@ VICTORY_BUILD_ONLY=1 VICTORY_RUNTIME_MANIFEST="$manifest" "$script"
 }
 echo "VIctory runtime build record: $manifest"
 echo "Host: ${VICTORY_HOST:-d3d12}"
-echo "To use this owned build, point VICTORY_ROOT at $source (or update the external checkout's tools/macos/victory.sh first)."
+echo "Normal Play from a source checkout selects this verified target automatically when the external checkout predates the mouse runtime; VICTORY_ROOT still names an explicit runtime."

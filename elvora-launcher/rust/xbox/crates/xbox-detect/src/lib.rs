@@ -1,7 +1,9 @@
 //! Read-only identification of Xbox file formats from their contents.
 //!
 //! Detection looks at magic bytes and header structure, never at the file name. A detection says
-//! how sure it is and which checks it ran; nothing is decrypted, executed or written.
+//! how sure it is and which checks it ran; detection itself decrypts, executes and writes
+//! nothing. The explicit [`extract`] operation is the one part of this crate that writes decoded
+//! resources, and only below the output directory it is given.
 //!
 //! A new format is one function of type [`Detector`] added to [`formats::DETECTORS`].
 
@@ -9,6 +11,7 @@ pub mod asset;
 pub mod carve;
 pub mod compat;
 pub mod decode;
+pub mod extract;
 pub mod formats;
 pub mod memory;
 pub mod metadata;

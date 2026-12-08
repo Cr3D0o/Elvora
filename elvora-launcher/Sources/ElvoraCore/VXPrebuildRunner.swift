@@ -224,10 +224,23 @@ public enum VXPrebuildRunner {
             }
         }
         let libraryAfter = hostLibraryBytes(cacheURL)
-        let succeeded = failure == nil && status == 0 && parsed != nil
+        var succeeded = failure == nil && status == 0 && parsed != nil
             && (parsed?.matched ?? 0) > 0 && (parsed?.refused ?? 0) == 0
             && successfulKeys >= (parsed?.matched ?? 0)
             && memory.sampleCount > 0 && !memory.overBudget
+        // The runtime can leave a useful index behind even when this prebuild is partial or fails
+        // its ledger check. Mark that state separately so a later cache report cannot call the
+        // manifest complete; a successful run clears the marker.
+        do {
+            if succeeded {
+                try VXPrebuildPartialMarker.clear(cache: cacheURL)
+            } else {
+                try VXPrebuildPartialMarker.write(cache: cacheURL, fingerprint: manifest.fingerprint)
+            }
+        } catch {
+            failure = "The prebuild status marker could not be updated: \(error.localizedDescription)"
+            succeeded = false
+        }
         return VXPrebuildResult(
             manifestFingerprint: manifest.fingerprint,
             mode: mode,

@@ -20,6 +20,17 @@ fn zlib(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+/// Appends one independent zlib stream, aligned the way the RPF9 carver expects. Keeping
+/// every stream after the first on a 16-byte boundary avoids an accidental continuation.
+fn append_stream(archive: &mut Vec<u8>, data: &[u8]) -> u64 {
+    while archive.len() % 16 != 0 {
+        archive.push(0);
+    }
+    let offset = archive.len() as u64;
+    archive.extend_from_slice(&zlib(data));
+    offset
+}
+
 /// A valid measured header: 0x40 bytes of table 1, 0x20 of table 2, payload from 0x80.
 fn header() -> Vec<u8> {
     let mut bytes = vec![0u8; 0x80];
@@ -167,4 +178,79 @@ fn chunked_xml_and_multi_chunk_psin_are_joined_and_measured() {
     let dump = fs::read_to_string(out.join(&psi[0])).unwrap();
     assert!(dump.contains("section DATA"), "{dump}");
     assert!(dump.contains("section CHKS"), "{dump}");
+}
+
+#[test]
+fn the_carve_summary_is_printed_before_an_output_setup_failure() {
+    let (xml_head, xml_tail) = xml_parts();
+    let mut archive = header();
+    for data in [&xml_head[..], &xml_tail[..]] {
+        while archive.len() % 16 != 0 {
+            archive.push(0);
+        }
+        let compressed = zlib(data);
+        archive.extend_from_slice(&compressed);
+    }
+    archive.extend_from_slice(&[0u8; 16]);
+
+    let scratch = Scratch::new("output-failure");
+    let archive_path = scratch.0.join("synthetic.rpf");
+    fs::write(&archive_path, &archive).unwrap();
+    let blocked = scratch.0.join("blocked");
+    fs::write(&blocked, b"not a directory").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_xbox-extract"))
+        .arg(&archive_path)
+        .arg("--out")
+        .arg(&blocked)
+        .arg("--only")
+        .arg("xml")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("streams,"), "summary missing: {stdout}");
+    assert!(
+        stdout.contains(&archive_path.display().to_string()),
+        "summary lacks the archive path: {stdout}"
+    );
+    assert!(!run.stderr.is_empty(), "output error was not reported");
+}
+
+#[test]
+fn a_file_write_error_stops_before_later_files_and_the_manifest() {
+    let mut archive = header();
+    let first_offset = append_stream(&mut archive, b"<?xml version=\"1.0\"?><first/>");
+    let second_offset = append_stream(&mut archive, b"<?xml version=\"1.0\"?><second/>");
+    archive.extend_from_slice(&[0u8; 16]);
+
+    let scratch = Scratch::new("write-failure");
+    let archive_path = scratch.0.join("synthetic.rpf");
+    fs::write(&archive_path, &archive).unwrap();
+    let out = scratch.0.join("out");
+    let blocked = out.join("xml").join(format!("{first_offset:08x}.xml"));
+    fs::create_dir_all(&blocked).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_xbox-extract"))
+        .arg(&archive_path)
+        .arg("--out")
+        .arg(&out)
+        .arg("--only")
+        .arg("xml")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(&format!("{first_offset:08x}.xml")),
+        "the first file failure was not reported: {stderr}"
+    );
+    assert!(
+        !out.join("xml")
+            .join(format!("{second_offset:08x}.xml"))
+            .exists(),
+        "a later file was written after the first write failed"
+    );
+    assert!(
+        !out.join("manifest.tsv").exists(),
+        "the manifest was written despite the write failure"
+    );
 }

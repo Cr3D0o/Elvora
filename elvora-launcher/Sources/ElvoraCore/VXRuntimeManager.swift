@@ -94,6 +94,15 @@ public enum VXRuntimeStatus: Equatable, Sendable {
         return false
     }
 
+    /// The executable digest in the verified build record. Callers may reuse it as a
+    /// cache-identity input without reading the runtime again. This is a build-record identity:
+    /// `inspect` trusts a matching size/mtime without re-reading the bytes, so do not present it
+    /// as a fresh content hash. A malformed record returns nil so callers fall back to hashing.
+    public var verifiedExecutableSHA256: String? {
+        guard case .ready(let runtime) = self else { return nil }
+        return VXSHA256.normalized(runtime.manifest.executableSHA256)
+    }
+
     public var detail: String {
         switch self {
         case .missing:
@@ -264,8 +273,11 @@ public enum VXRuntimeManager {
     }
 
     private static func gitState(root: URL) -> (head: String, status: String, stamp: String)? {
-        guard let head = gitOutput(root: root, arguments: ["rev-parse", "HEAD"]),
-              let status = gitOutput(root: root, arguments: ["status", "--porcelain"]) else {
+        // Scope both identity and status to the runtime checkout. The vendored checkout is a
+        // subdirectory of Elvora; an unrelated commit or dirty file elsewhere in the app must
+        // not make its verified runtime stale.
+        guard let head = gitOutput(root: root, arguments: ["log", "-1", "--format=%H", "--", "."]),
+              let status = gitOutput(root: root, arguments: ["status", "--porcelain", "--", "."]) else {
             return nil
         }
         let cleanHead = head.trimmingCharacters(in: .whitespacesAndNewlines)

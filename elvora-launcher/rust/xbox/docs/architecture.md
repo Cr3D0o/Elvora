@@ -36,7 +36,7 @@
 
 - Two crates, not seven. `xbox-metadata`, `xbox360-metadata` and `xvd-metadata` split off when there is metadata to
   parse (Phase 2); integrity checks live with each detector until they are shared.
-- One dependency: `flate2` with its pure-Rust backend for zlib payload streams. `unsafe` is forbidden for the workspace.
+- One dependency: `flate2` with its zlib-rs backend for zlib payload streams. `unsafe` is forbidden for the workspace.
 - No GUI. The Rust core is usable from the command line; a graphical browser is not needed to read or extract assets.
 - Decoders reject truncated or foreign input instead of guessing. RBF0 and PSIN joins stop when the record is
   complete, XML joins stop at a part shorter than 64 KiB or at a new declaration, and graphics pages join the whole

@@ -5,6 +5,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "../../krypta-ps5/tests/support/mod.rs"]
+mod fixtures;
+use fixtures::synthetic_self;
+
 fn scratch(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("krypta-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
@@ -144,6 +148,33 @@ fn extract_synthetic_archive_raw_json() {
 }
 
 #[test]
+fn extract_reports_a_file_write_error_at_finish_without_a_manifest() {
+    let root = scratch("extract-write-failure");
+    let archive = root.join("synthetic.rpf");
+    std::fs::write(&archive, synthetic_xml_archive()).unwrap();
+    let out = root.join("out");
+    let blocked = out.join("xml").join("00000080.xml");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let output = krypta()
+        .arg("extract")
+        .arg(&archive)
+        .arg("--out")
+        .arg(&out)
+        .arg("--only")
+        .arg("xml")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("00000080.xml"), "{stderr}");
+    assert!(
+        !out.join("manifest.tsv").exists(),
+        "the manifest was written despite the async write failure"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn extract_rejects_a_non_rpf9_file() {
     let root = scratch("extract-not-rpf9");
     let path = root.join("not-an-archive.rpf");
@@ -185,6 +216,44 @@ fn inspect_failure_exits_one() {
     let output = krypta().arg("inspect").arg(&root).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ps5_inspects_a_synthetic_self_json() {
+    let root = scratch("ps5");
+    let path = root.join("eboot.bin");
+    std::fs::write(&path, synthetic_self()).unwrap();
+    let output = krypta()
+        .arg("ps5")
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["self_kind"], "SELF");
+    assert_eq!(value["bytes"], 0x480);
+    assert_eq!(value["elf"]["class"], "ELF64");
+    assert_eq!(value["elf"]["machine"], "x86-64");
+    assert_eq!(value["elf"]["entry"], 0x1000);
+    assert_eq!(value["elf"]["program_headers"], 1);
+    assert_eq!(value["elf"]["load_segments"], 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ps5_refuses_a_plain_file_and_prints_help() {
+    let root = scratch("ps5-not-self");
+    let path = root.join("eboot.bin");
+    std::fs::write(&path, b"not a SELF container").unwrap();
+    let output = krypta().arg("ps5").arg(&path).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a SELF container"));
+    std::fs::remove_dir_all(root).unwrap();
+
+    let help = krypta().arg("ps5").arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("ps5 <self>"));
 }
 
 #[test]

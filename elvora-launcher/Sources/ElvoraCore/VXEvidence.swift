@@ -131,7 +131,9 @@ public enum VXEvidenceCollector {
                                 osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
                                 machine: String = ProcessInfo.processInfo.hostName) -> VXRunVersions {
         let identity = plan.cache?.identity
-        let runtime = VXRuntimeManager.recordedManifest(root: plan.root)
+        // The runtime may be a verified vendored target overlaid on an older external
+        // checkout; provenance must name the executable that actually ran.
+        let runtime = VXRuntimeManager.recordedManifest(root: plan.runtimeRoot)
         let trimmedGameBuild = gameBuild?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitGameBuild = (trimmedGameBuild?.isEmpty == false) ? trimmedGameBuild : nil
         return VXRunVersions(elvoraVersion: appVersion, elvoraBuild: appBuild,

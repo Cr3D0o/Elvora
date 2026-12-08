@@ -732,6 +732,12 @@ struct HeroInfo: View {
             }
             .glassGroup(look, spacing: 12 * scale)
             .animation(Motion.layout, value: state)
+            // The Xbox picker says how much selected pipeline work is still measured as left:
+            // driver-cache shader warm and the exact-manifest host pipeline prebuild.
+            if game.xbox != nil, let progress = model.vxPreparationProgress(for: game.id) {
+                VXPreparationCard(progress: progress, accent: model.accent)
+                    .transition(.opacity)
+            }
             if tokens.showMetadata {
                 HStack(spacing: 14 * scale * tokens.spacing) {
                     InfoCard(title: T.text(.status), symbol: "circle.dashed") { StateLabel(state: state, game: game) }
@@ -747,7 +753,19 @@ struct HeroInfo: View {
                 }
             }
         }
-        .onAppear { model.measureSelected() }
+        .onAppear {
+            model.measureSelected()
+            if game.xbox != nil {
+                model.refreshVXPreparationProgress(for: game)
+                if model.xboxVXReadinessGameID != game.id { model.refreshVXReadiness(game) }
+            }
+        }
+        .onChange(of: game.id) { _, _ in
+            if game.xbox != nil {
+                model.refreshVXPreparationProgress(for: game)
+                if model.xboxVXReadinessGameID != game.id { model.refreshVXReadiness(game) }
+            }
+        }
     }
 
     private var versionCard: some View {

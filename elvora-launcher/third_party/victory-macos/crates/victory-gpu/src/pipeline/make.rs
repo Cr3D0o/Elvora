@@ -1552,9 +1552,7 @@ mod tests {
         // The worker releases the reserved slot when it starts, not when the
         // job was queued; the pipeline is made or refused, never left queued.
         let started = Instant::now();
-        while p.made.get().is_none()
-            || !p.ahead_counted.load(Ordering::Relaxed)
-        {
+        while p.made.get().is_none() || !p.ahead_counted.load(Ordering::Relaxed) {
             if started.elapsed() >= Duration::from_secs(10) {
                 break;
             }

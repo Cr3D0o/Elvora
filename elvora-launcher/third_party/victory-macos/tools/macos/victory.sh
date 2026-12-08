@@ -185,13 +185,13 @@ write_runtime_manifest() {
     worktree_sha=unknown
     worktree_stamp=unknown
     if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
-        source_head=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+        source_head=$(git -C "$ROOT" log -1 --format=%H -- . 2>/dev/null || echo unknown)
         source_top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$ROOT")
         # Hash the changed source itself, not just `git status` paths: two different edits
         # to the same already-dirty file must not produce the same fingerprint. Only changed
         # files are hashed, so a clean checkout stays cheap. Keep this byte-for-byte in step
         # with VXRuntimeManager.
-        worktree_sha=$(git -C "$ROOT" status --porcelain 2>/dev/null |
+        worktree_sha=$(git -C "$ROOT" status --porcelain -- . 2>/dev/null |
             while IFS= read -r entry; do
                 [ -n "$entry" ] || continue
                 printf '%s\n' "$entry"
@@ -203,7 +203,7 @@ write_runtime_manifest() {
                     printf 'MISSING\n'
                 fi
             done | shasum -a 256 | awk '{print $1}')
-        worktree_stamp=$(git -C "$ROOT" status --porcelain 2>/dev/null |
+        worktree_stamp=$(git -C "$ROOT" status --porcelain -- . 2>/dev/null |
             while IFS= read -r entry; do
                 [ -n "$entry" ] || continue
                 printf '%s\n' "$entry"

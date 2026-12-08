@@ -418,9 +418,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "krypta-assets"
 version = "0.1.0"
 dependencies = [
- "binary-reader",
  "flate2",
- "serde",
  "xbox-detect",
 ]
 
@@ -431,6 +429,7 @@ dependencies = [
  "flate2",
  "krypta-assets",
  "krypta-core",
+ "krypta-ps5",
  "krypta-xbox",
  "serde",
  "serde_json",
@@ -442,6 +441,15 @@ version = "0.1.0"
 dependencies = [
  "binary-reader",
  "sha2",
+]
+
+[[package]]
+name = "krypta-ps5"
+version = "0.1.0"
+dependencies = [
+ "elvora-self",
+ "krypta-core",
+ "serde",
 ]
 
 [[package]]

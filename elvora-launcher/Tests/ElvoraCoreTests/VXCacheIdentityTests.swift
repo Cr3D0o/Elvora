@@ -29,6 +29,7 @@ final class VXCacheIdentityTests: XCTestCase {
     private func context(titleID: String? = "PPSA01234",
                          build: String? = "01.002.000",
                          runtime: URL? = nil,
+                         runtimeHash: String? = nil,
                          profile: URL? = nil,
                          host: String = "d3d12",
                          d3dMetalVersion: String? = "4.0b3") throws -> VXCacheState {
@@ -36,6 +37,7 @@ final class VXCacheIdentityTests: XCTestCase {
                                 build: build,
                                 source: game,
                                 runtime: runtime ?? self.runtime,
+                                runtimeHash: runtimeHash,
                                 host: host,
                                 d3dMetalVersion: d3dMetalVersion,
                                 profile: profile ?? self.profile,
@@ -57,11 +59,37 @@ final class VXCacheIdentityTests: XCTestCase {
 
         let again = try context()
         XCTAssertEqual(first.identity.digest, again.identity.digest)
+        XCTAssertEqual(try? context(runtimeHash: first.identity.runtimeHash).identity.digest,
+                       first.identity.digest)
 
         try Data("MZ-title-changed".utf8).write(to: game)
         let changed = try context()
         XCTAssertNotEqual(first.identity.digest, changed.identity.digest)
         XCTAssertNotEqual(first.cacheURL, changed.cacheURL)
+    }
+
+    func testAVerifiedRuntimeHashWinsOverRehashingItsBytes() throws {
+        let verified = String(repeating: "a", count: 64)
+        let cache = try context(runtimeHash: verified)
+        XCTAssertEqual(cache.identity.runtimeHash, verified)
+
+        // The optimization skips hashing, not the requirement that the selected runtime is a
+        // real readable file. A caller cannot manufacture an identity for an absent executable.
+        try manager.removeItem(at: runtime)
+        XCTAssertThrowsError(try context(runtimeHash: verified)) { error in
+            XCTAssertEqual(error as? VXCacheIdentityError, .unreadable(runtime.path))
+        }
+    }
+
+    func testAnInvalidRuntimeHashFallsBackToReadingTheRuntime() throws {
+        let base = try context()
+        let fallback = try context(runtimeHash: "not-a-sha256")
+        XCTAssertEqual(fallback.identity.runtimeHash, base.identity.runtimeHash)
+
+        try manager.removeItem(at: runtime)
+        XCTAssertThrowsError(try context(runtimeHash: "not-a-sha256")) { error in
+            XCTAssertEqual(error as? VXCacheIdentityError, .unreadable(runtime.path))
+        }
     }
 
     func testAnUnsafeTitleCannotEscapeTheCacheRoot() throws {

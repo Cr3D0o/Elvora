@@ -15,24 +15,41 @@ scripts/build-victory.sh
 This runs the updated `tools/macos/victory.sh` with `VICTORY_BUILD_ONLY=1`, then writes
 `target/elvora-victory-runtime.json` with:
 
-- source HEAD and a content/stat fingerprint of every dirty path;
+- the last commit touching the runtime checkout, plus a content/stat fingerprint of every
+dirty path inside it;
 - the GPU host (`d3d12` or `metal`) and diagnostics setting the build targeted;
 - Cargo target and relative executable path;
 - executable size, SHA-256 and mtime;
 - optional `d3d12.dll`/`dxgi.dll` hashes for `VICTORY_HOST=metal`.
 
-The default source is the vendored checkout. To use that owned runtime from the launcher,
-point `VICTORY_ROOT` at `third_party/victory-macos` (or update the external checkout's
-`tools/macos/victory.sh` first). An older external checkout does not understand the skip
-variables; `build-victory.sh` rejects it instead of running its launch path, so update that
-checkout before setting `VICTORY_SOURCE` to it. The mouse input added to the vendored runtime
-is available through the vendored `VICTORY_ROOT` path until the external checkout receives the
-same source update; a normal external-first launch does not select it automatically. `VXRuntimeManager.inspect(root:)` verifies that record again before a launch,
-including that its host matches the host the next launch would use. Only a verified
-record sets `VICTORY_SKIP_BUILD=1` and `VICTORY_RUNTIME_TARGET_DIR`; otherwise `victory.sh`
-builds normally. This avoids the runtime Cargo build invocation on every Play and falls back
-after the source or binary changes described in the trust model below. It does not bypass the
-separate `cargo xtask wide-stores` step when a fault-tracked title has no wide-store lists yet.
+The default source is the vendored checkout. A normal Play from a source checkout keeps the
+external checkout as the **launch root** — its `victory.sh`, Wine, `WINEPREFIX`, profiles and
+saves stay authoritative — but selects the verified vendored target as the **runtime root**
+when the external source predates the keyboard/mouse input. The launcher passes
+`VICTORY_SKIP_BUILD=1`, `VICTORY_RUNTIME_TARGET_DIR` and `VICTORY_RUNTIME_MANIFEST` to the
+external script; it never copies a binary or source file into that checkout. Build the target
+once with the command above; a source checkout that has not built it falls back to the
+external runtime with a warning. The record is host-specific: on a Wine installation that
+resolves to the Metal host, build it with `VICTORY_HOST=metal scripts/build-victory.sh`, or
+the normal launch will reject the d3d12 record and show the same fallback warning.
+
+An explicit `VICTORY_ROOT`, `ELVORA_VICTORY_ROOT`, `ELVORA_VICTORY_SCRIPT` or `script:` argument
+disables the automatic overlay, so an explicitly selected checkout is always used as-is. The
+external script must advertise `VICTORY_RUNTIME_TARGET_DIR`; an older script that does not
+falls back instead of receiving variables it cannot honor. `VXRuntimeManager.inspect(root:)`
+verifies the record again before a launch, including that its host matches the host the next
+launch would use and that the target is inside the vendored checkout. Only a verified record
+sets the skip/target variables; otherwise `victory.sh` builds or runs normally. This avoids
+the runtime Cargo build invocation on every Play and falls back after the runtime source or
+binary changes described in the trust model below. If the overlay is unavailable, readiness
+keeps the older runtime ready but shows the fallback warning in the Play panel instead of
+silently presenting the old runtime as the new one. It does not bypass the separate
+`cargo xtask wide-stores` step when a fault-tracked title has no wide-store lists yet.
+
+This automatic overlay reaches source checkouts, where the vendored tree exists beside the
+package. A packaged `Elvora.app` does not carry the GPL runtime or its target (see Boundary),
+so an installed app still needs an explicit `VICTORY_ROOT` at a built runtime until a separate
+managed-runtime installer is added.
 
 ## Measured build-script overhead
 
@@ -45,16 +62,20 @@ not a claim about frame times.
 
 The launch check is an integrity cache, not a security boundary. A changed executable mtime
 falls back to its SHA-256; an unchanged mtime/size is trusted so a Play does not read 100 MB.
-Dirty source files are checked with a whole-second mtime/size stamp first and a content hash
-only when that stamp changes. A same-second, same-size edit can therefore evade the cheap
-check. If git is unavailable at launch, a record with a known source is stale; a record
-explicitly written without git (`unknown` source fields) is the only unverified build accepted.
+The source identity and dirty-file check are scoped to the runtime checkout itself. An
+unrelated launcher commit or dirty file outside a nested vendored checkout does not invalidate
+its build. Dirty runtime files use a whole-second mtime/size stamp first and a content hash
+only when that stamp changes. A same-second, same-size
+edit can therefore evade the cheap check. If git is unavailable at launch, a record with a
+known source is stale; a record explicitly written without git (`unknown` source fields) is
+the only unverified build accepted.
 Target and executable paths are resolved through symlinks before containment is checked.
 
 ## Boundary
 
 - No VIctory crate is in Elvora's Cargo workspace or `Package.swift`.
-- The runtime is not copied into `Elvora.app`.
+- The runtime is not copied into `Elvora.app`, and the automatic overlay never writes into
+the external checkout.
 - The GPL source and complete corresponding source remain available beside the build.
 - A true native Elvora engine (ARCANE) is a separate, multi-stage project; an in-process
   `victory.exe` is not possible without porting the Windows runtime.

@@ -1,0 +1,180 @@
+{
+  "schema": 1,
+  "captured_at": "2026-12-07",
+  "provenance": "Four sequential extraction-only harness runs on the machine below. All game inputs were opened read-only; all extraction output was written under mktemp directories. No Toolkit binary was invoked. These are one-machine observations, not universal claims.",
+  "machine": {
+    "model": "Mac15,3",
+    "chip": "Apple M3",
+    "memory_gib": 8,
+    "os": "macOS 27.2.1",
+    "os_build": "26B131",
+    "architecture": "arm64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "archive": {
+    "path": "/Volumes/T7 Shield/PS5/GTA6/Game/data.rpf",
+    "bytes": 481544304,
+    "sha256": "e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c"
+  },
+  "commands": {
+    "harness": "benchmarks/krypta/run-baseline.sh --extract --json --out <file>",
+    "xbox_extract": "./target/release/xbox-extract <archive> --out <dir>",
+    "krypta_extract": "./target/release/krypta extract <archive> --out <dir>"
+  },
+  "fingerprint": {
+    "decoded_files": 21918,
+    "decoded_bytes": 303430691,
+    "manifest_bytes": 1250608,
+    "manifest_sha256": "165d57cb8314d5cb577df05b5262d39487a2d9ab1d17bcbb72a7670e5d477338"
+  },
+  "pairs": [
+    {
+      "pair": 1,
+      "xbox_extract": {
+        "wall_seconds": 11.33,
+        "user_seconds": 7.13,
+        "sys_seconds": 2.05,
+        "max_rss_bytes": 354811904,
+        "files_per_second": 1934.5,
+        "mib_per_second": 25.54
+      },
+      "krypta_extract": {
+        "wall_seconds": 10.7,
+        "user_seconds": 7.09,
+        "sys_seconds": 2.04,
+        "max_rss_bytes": 329039872,
+        "files_per_second": 2048.4,
+        "mib_per_second": 27.04
+      },
+      "wall_speedup_xbox_over_krypta": 1.06,
+      "peak_rss_ratio_xbox_over_krypta": 1.08,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    },
+    {
+      "pair": 2,
+      "xbox_extract": {
+        "wall_seconds": 10.81,
+        "user_seconds": 7.08,
+        "sys_seconds": 1.99,
+        "max_rss_bytes": 385859584,
+        "files_per_second": 2027.6,
+        "mib_per_second": 26.77
+      },
+      "krypta_extract": {
+        "wall_seconds": 9.54,
+        "user_seconds": 7.03,
+        "sys_seconds": 1.88,
+        "max_rss_bytes": 339673088,
+        "files_per_second": 2297.5,
+        "mib_per_second": 30.33
+      },
+      "wall_speedup_xbox_over_krypta": 1.13,
+      "peak_rss_ratio_xbox_over_krypta": 1.14,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    },
+    {
+      "pair": 3,
+      "xbox_extract": {
+        "wall_seconds": 12.02,
+        "user_seconds": 7.24,
+        "sys_seconds": 2.22,
+        "max_rss_bytes": 276611072,
+        "files_per_second": 1823.5,
+        "mib_per_second": 24.07
+      },
+      "krypta_extract": {
+        "wall_seconds": 9.68,
+        "user_seconds": 7.06,
+        "sys_seconds": 1.91,
+        "max_rss_bytes": 373473280,
+        "files_per_second": 2264.3,
+        "mib_per_second": 29.89
+      },
+      "wall_speedup_xbox_over_krypta": 1.24,
+      "peak_rss_ratio_xbox_over_krypta": 0.74,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    },
+    {
+      "pair": 4,
+      "xbox_extract": {
+        "wall_seconds": 11.12,
+        "user_seconds": 7.04,
+        "sys_seconds": 2.12,
+        "max_rss_bytes": 356974592,
+        "files_per_second": 1971.0,
+        "mib_per_second": 26.02
+      },
+      "krypta_extract": {
+        "wall_seconds": 10.39,
+        "user_seconds": 7.06,
+        "sys_seconds": 2.0,
+        "max_rss_bytes": 315654144,
+        "files_per_second": 2109.5,
+        "mib_per_second": 27.85
+      },
+      "wall_speedup_xbox_over_krypta": 1.07,
+      "peak_rss_ratio_xbox_over_krypta": 1.13,
+      "parity": {
+        "decoded_bytes_equal": true,
+        "decoded_file_count_equal": true,
+        "manifest_byte_equal": true,
+        "manifest_bytes_equal": true,
+        "manifest_sha256_equal": true,
+        "matches_preserved_fingerprint": true,
+        "tree_equal": true
+      }
+    }
+  ],
+  "medians": {
+    "xbox_extract": {
+      "wall_seconds": 11.225,
+      "max_rss_bytes": 355893248,
+      "files_per_second": 1952.75,
+      "mib_per_second": 25.78
+    },
+    "krypta_extract": {
+      "wall_seconds": 10.035,
+      "max_rss_bytes": 334356480,
+      "files_per_second": 2186.9,
+      "mib_per_second": 28.87
+    },
+    "wall_speedup_xbox_over_krypta": 1.12,
+    "peak_rss_ratio_xbox_over_krypta": 1.06
+  },
+  "notes": [
+    "Every pair matched the preserved fingerprint exactly, including decoded file count, decoded bytes, manifest size and manifest SHA-256.",
+    "KRYPTA had the lower wall time in all four pairs; this is an observation from one machine and four runs, not a universal speedup claim.",
+    "Peak RSS was lower for KRYPTA in three pairs and higher in one; the median is not evidence of a controlled memory improvement.",
+    "The full 21,918-row manifest is not committed because it contains game-derived names. The fingerprint above pins the observed manifest bytes."
+  ],
+  "isolation_check": {
+    "description": "One additional --extract run with TOOLKIT, XBOX_SCAN and ELVORA_BACKEND set to nonexistent paths.",
+    "result": "passed; fingerprint matched",
+    "toolkit": null,
+    "scan": null
+  }
+}

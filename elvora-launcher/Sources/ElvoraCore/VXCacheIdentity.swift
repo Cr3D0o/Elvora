@@ -54,6 +54,7 @@ public struct VXCacheIdentity: Equatable, Sendable {
                             build: String? = nil,
                             game: URL,
                             runtime: URL,
+                            runtimeHash verifiedRuntimeHash: String? = nil,
                             host: String,
                             d3dMetalVersion: String? = nil,
                             profile: URL,
@@ -66,7 +67,17 @@ public struct VXCacheIdentity: Equatable, Sendable {
         let runtime = runtime.resolvingSymlinksInPath().standardizedFileURL
         let profile = profile.resolvingSymlinksInPath().standardizedFileURL
         let gameValues = try values(of: game, fileManager: fileManager)
-        let runtimeHash = try hash(of: runtime, fileManager: fileManager)
+        // A launch that already verified the runtime build record can use the manifest's
+        // SHA-256 here. Re-hashing the same 100 MB executable on every readiness refresh is
+        // redundant. The runtime path still has to name a readable regular file, and the
+        // fallback still covers callers that only have a path.
+        let runtimeHash: String
+        if let verified = VXSHA256.normalized(verifiedRuntimeHash) {
+            try validateRegularFile(runtime, fileManager: fileManager)
+            runtimeHash = verified
+        } else {
+            runtimeHash = try hash(of: runtime, fileManager: fileManager)
+        }
         let profileHash = try hash(of: profile, fileManager: fileManager)
         let build = build?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "unknown"
         let d3dMetalVersion = d3dMetalVersion?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "unknown"
@@ -101,6 +112,11 @@ public struct VXCacheIdentity: Equatable, Sendable {
     }
 
     private static func values(of url: URL, fileManager: FileManager) throws -> (bytes: Int64, hash: String) {
+        let values = try validateRegularFile(url, fileManager: fileManager)
+        return (Int64(values.fileSize ?? 0), try hash(of: url, fileManager: fileManager))
+    }
+
+    private static func validateRegularFile(_ url: URL, fileManager: FileManager) throws -> URLResourceValues {
         guard fileManager.isReadableFile(atPath: url.path) else {
             throw VXCacheIdentityError.unreadable(url.path)
         }
@@ -108,7 +124,7 @@ public struct VXCacheIdentity: Equatable, Sendable {
               values.isRegularFile == true else {
             throw VXCacheIdentityError.notAFile(url.path)
         }
-        return (Int64(values.fileSize ?? 0), try hash(of: url, fileManager: fileManager))
+        return values
     }
 
     /// Streams the file so a multi-gigabyte executable never becomes one allocation. Only the
@@ -128,6 +144,18 @@ public struct VXCacheIdentity: Equatable, Sendable {
             hasher.update(data: data)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// The one SHA-256 normalization shared by the runtime record and cache identity. Only a
+/// complete hexadecimal digest is accepted; malformed values must fall back to reading data.
+enum VXSHA256 {
+    static func normalized(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              value.count == 64 else { return nil }
+        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        guard value.unicodeScalars.allSatisfy({ hex.contains($0) }) else { return nil }
+        return value.lowercased()
     }
 }
 
@@ -319,6 +347,7 @@ public struct VXCacheState: Equatable, Sendable {
                             build: String?,
                             source: URL,
                             runtime: URL,
+                            runtimeHash: String? = nil,
                             host: String,
                             d3dMetalVersion: String?,
                             profile: URL,
@@ -334,6 +363,7 @@ public struct VXCacheState: Equatable, Sendable {
                                                 build: build,
                                                 game: resolvedSource,
                                                 runtime: runtime,
+                                                runtimeHash: runtimeHash,
                                                 host: host,
                                                 d3dMetalVersion: d3dMetalVersion,
                                                 profile: profile,

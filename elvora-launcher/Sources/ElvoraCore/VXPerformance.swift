@@ -233,6 +233,9 @@ public enum VXPipelineAheadPolicy {
         guard warm.state(for: manifest) == .warm else {
             return .disabled("the manifest is not completely warmed")
         }
+        if cacheReport.prebuildPartial {
+            return .disabled("the host pipeline prebuild is partial")
+        }
         guard cacheReport.prebuilt else { return .disabled("the host pipeline prebuild is missing") }
         guard cacheReport.libraryBytes > 0 else { return .disabled("the host pipeline library is empty") }
         let mapped = libraryMapped ?? cacheReport.libraryMapped
@@ -1533,6 +1536,9 @@ public struct VXCacheReport: Equatable, Sendable {
     public var warmMalformedCount: Int
     public var warmLedgerUnreadable: Bool
     public var prebuilt: Bool
+    /// The launcher's own marker says the prebuilt index came from a failed or partial run. A
+    /// present index alone must not open the pipeline-ahead gate in that state.
+    public var prebuildPartial: Bool
     /// The shared D3DMetal cache is reported, never owned or quarantined by this identity.
     public var driverBytes: Int64?
     public var driverModified: Date?
@@ -1555,6 +1561,7 @@ public struct VXCacheReport: Equatable, Sendable {
                 warmMalformedCount: Int = 0,
                 warmLedgerUnreadable: Bool = false,
                 prebuilt: Bool = false,
+                prebuildPartial: Bool = false,
                 driverBytes: Int64? = nil,
                 driverModified: Date? = nil,
                 libraryMapped: Bool? = nil) {
@@ -1574,6 +1581,7 @@ public struct VXCacheReport: Equatable, Sendable {
         self.warmMalformedCount = warmMalformedCount
         self.warmLedgerUnreadable = warmLedgerUnreadable
         self.prebuilt = prebuilt
+        self.prebuildPartial = prebuildPartial
         self.driverBytes = driverBytes
         self.driverModified = driverModified
         self.libraryMapped = libraryMapped
@@ -1587,6 +1595,8 @@ public struct VXCacheReport: Equatable, Sendable {
 
     public var cacheState: VXCacheCondition {
         if isCold { return .cold }
+        // A partial prebuild is not a complete prepared state, even when the warm counts exist.
+        if prebuildPartial { return .partial }
         // An unreadable ledger is unknown state. Never turn it into "never warmed" or "warm".
         if warmLedgerUnreadable { return .stale }
         if warmFingerprint != nil {
@@ -1621,6 +1631,7 @@ public struct VXCacheReport: Equatable, Sendable {
                 parts.append("records \(earlyCount) early · \(warmDoneCount) warm-done · \(warmBadCount) warm-bad (legacy, unscoped)")
             }
             if prebuilt { parts.append("prebuilt pipeline set present") }
+            if prebuildPartial { parts.append("prebuild partial marker present") }
         }
         if let driverBytes {
             parts.append("D3DMetal shared cache \(driverBytes / (1 << 20)) MB")
@@ -1688,6 +1699,7 @@ public enum VXCache {
                     case "pipelines/warm-done.txt": records[relative] = file
                     case "pipelines/warm-bad.txt": records[relative] = file
                     case "pipelines/prebuilt-pipelines.txt": report.prebuilt = true
+                    case "pipelines/prebuild-partial.txt": report.prebuildPartial = true
                     default: break
                     }
                 }
@@ -1709,10 +1721,21 @@ public enum VXCache {
         if report.prebuilt == false {
             report.prebuilt = fileManager.fileExists(atPath: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt").path)
         }
+        // Check the marker explicitly as well: a bounded scan might stop before its directory
+        // entry, and any marker still means the index is not a complete-manifest claim.
+        if !report.prebuildPartial {
+            report.prebuildPartial = VXPrebuildPartialMarker.isPresent(cache: root, fileManager: fileManager)
+        }
         // An empty or malformed list is not a prebuild. The gate checks this separately; the
         // panel and cache-state line must not call an empty file "present" either.
         if report.prebuilt {
             report.prebuilt = !VXPrebuildIndex.keys(at: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt")).isEmpty
+        }
+        // A partial marker wins over a present index. The index can list keys the library held
+        // before this run, so its presence alone is not evidence that the selected manifest is
+        // fully prepared.
+        if report.prebuildPartial {
+            report.prebuilt = false
         }
         if let driver {
             let measured = measure(driver, limit: limit, fileManager: fileManager)
@@ -1863,6 +1886,9 @@ public enum VXSessionHygiene {
 public struct VXLogTail: Sendable {
     public private(set) var head: String = ""
     public private(set) var lines: [String] = []
+    /// The title asked the platform for its player. The request line scrolls out of the short
+    /// display tail quickly on a verbose run, so it is latched as the bytes arrive.
+    public private(set) var sawUserRequest = false
     private var offset: UInt64 = 0
     private var pending: String = ""
     private let lineLimit: Int
@@ -1890,7 +1916,15 @@ public struct VXLogTail: Sendable {
             let headLength = min(size, UInt64(128 << 10))
             try? handle.seek(toOffset: 0)
             head = String(decoding: (try? handle.read(upToCount: Int(headLength))) ?? Data(), as: UTF8.self)
+            // Scan the part between the head and the tail too: a reader created late on a long
+            // run must not miss the request just because the title logged a lot before it.
             start = size > UInt64(256 << 10) ? size - UInt64(256 << 10) : 0
+            if start > headLength {
+                try? handle.seek(toOffset: headLength)
+                let middle = (try? handle.read(upToCount: Int(start - headLength))) ?? Data()
+                latch(String(decoding: middle, as: UTF8.self))
+            }
+            latch(head)
         } else {
             start = offset
         }
@@ -1904,8 +1938,13 @@ public struct VXLogTail: Sendable {
         pending = complete ? "" : (parts.popLast() ?? "")
         if complete, parts.last?.isEmpty == true { parts.removeLast() }
         let fresh = parts.filter { !$0.isEmpty }
+        latch(fresh.joined(separator: "\n"))
         lines.append(contentsOf: fresh)
         if lines.count > lineLimit { lines.removeFirst(lines.count - lineLimit) }
         return fresh
+    }
+
+    private mutating func latch(_ text: String) {
+        if text.contains("XUserAddAsync") { sawUserRequest = true }
     }
 }

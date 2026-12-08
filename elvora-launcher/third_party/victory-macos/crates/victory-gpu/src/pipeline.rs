@@ -1665,11 +1665,11 @@ mod builder;
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
-pub mod warm_ledger;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
+pub mod warm_ledger;
 // Also built for tests, which run where `host` cannot.
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;

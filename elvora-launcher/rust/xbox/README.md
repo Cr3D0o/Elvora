@@ -25,7 +25,7 @@ From the launcher's Rust workspace (`elvora-launcher/rust`):
                                               [--max-bytes N] [--limit BYTES]
 
 Needs stable Rust (tested with 1.100 on Apple Silicon). One third-party crate: `flate2`, with its
-pure-Rust backend, for reading zlib payload streams.
+zlib-rs backend, for reading zlib payload streams.
 
 ## What it does
 

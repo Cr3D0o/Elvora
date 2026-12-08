@@ -34,6 +34,8 @@ final class VXMemoryTelemetryTests: XCTestCase {
         XCTAssertEqual(snapshot?.footprintMB, 370)
         XCTAssertEqual(snapshot?.cpuPercent, 15)
         XCTAssertEqual(snapshot?.processCount, 2)
+        // The overlay finds the Wine window only among the runtime's own tree.
+        XCTAssertEqual(snapshot?.processIdentifiers, [100, 101])
     }
 
     func testParseRejectsMissingRootAndInvalidRows() {

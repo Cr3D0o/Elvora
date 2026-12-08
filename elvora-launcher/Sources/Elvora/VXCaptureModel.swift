@@ -68,6 +68,11 @@ extension AppModel {
             self.vxCaptureCPUPercentSum += sample.cpuPercent
             self.vxCaptureCPUSamples += 1
             self.vxCapturePeakCPUPercent = max(self.vxCapturePeakCPUPercent ?? 0, sample.cpuPercent)
+            self.vxLiveStats.updateHost(cpuPercent: sample.cpuPercent,
+                                        residentMB: sample.residentMB,
+                                        footprintMB: sample.footprintMB)
+            self.vxProcessIdentifiers = sample.processIdentifiers
+            self.updateVXPerformanceOverlay()
             let underPressure = sample.pressureLevel >= VXMemoryTelemetry.defaultPressureEventLevel
             if underPressure, !self.vxCaptureWasUnderPressure {
                 self.vxCapturePressureEvents += 1
