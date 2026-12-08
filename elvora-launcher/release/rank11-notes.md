@@ -110,5 +110,6 @@ unchanged.
 - `scripts/test-release-version.sh` passed.
 - `scripts/bundle.sh` built the `0.9.0-rc.20` app, and `codesign --verify --deep --strict`
   passed for `org.elvora.launcher`.
-- `make-release.sh` verifies the archive version, bundle identifier, the release signature
-  against the embedded key, and the ad-hoc bundle before the four assets are uploaded.
+- `make-release.sh` verifies the archive version, bundle identifier and the release signature
+  against the embedded key before the four assets are uploaded. The downloaded app was
+  independently checked with `codesign --verify --deep --strict`.
