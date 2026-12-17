@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds Elvora.app: the SwiftUI launcher, its fonts, texts and phone page, the WebRTC
 # frameworks, and the Rust programs built into the launcher: the unlock helper, the conversion
-# backend, the ARCANE engine, the Xbox preflight and the KRYPTA CLI. No engine toolkit is required to boot; set
+# backend, the ARCANE engine, the original Elvora: Open Road title, the Xbox preflight and the
+# KRYPTA CLI. No engine toolkit is required to boot; set
 # ELVORA_TOOLKIT (or CONCORDIA_TOOLKIT) to a toolkit folder to carry one inside the app for unlocking games.
 #
 #     scripts/bundle.sh [output/Elvora.app]
@@ -44,6 +45,8 @@ backend="$root/rust/target/release/elvora-backend"
 [ -x "$backend" ] || { echo "the Rust conversion backend was not built" >&2; exit 1; }
 engine="$root/rust/target/release/arcane"
 [ -x "$engine" ] || { echo "the ARCANE engine was not built" >&2; exit 1; }
+openroad="$root/rust/target/release/elvora-openroad"
+[ -x "$openroad" ] || { echo "the Elvora: Open Road title was not built" >&2; exit 1; }
 xbox="$root/rust/target/release/xbox-compat"
 [ -x "$xbox" ] || { echo "the Xbox preflight was not built" >&2; exit 1; }
 krypta="$root/rust/target/release/krypta"
@@ -74,11 +77,37 @@ chmod +x "$app/Contents/Resources/cli/bin/elvora" "$app/Contents/Resources/cli/b
 cp "$helper" "$app/Contents/Resources/elvora-unlocker"
 cp "$backend" "$app/Contents/Resources/elvora-backend"
 cp "$engine" "$app/Contents/Resources/arcane"
+cp "$openroad" "$app/Contents/Resources/elvora-openroad"
+# The built-in Rust title is a real .app so NSWorkspace returns an NSRunningApplication and the
+# launcher's start, stop, front and exit lifecycle works without its own special case.
+openroad_app="$app/Contents/Resources/Elvora Open Road.app"
+mkdir -p "$openroad_app/Contents/MacOS"
+cp "$openroad" "$openroad_app/Contents/MacOS/elvora-openroad"
+chmod +x "$openroad_app/Contents/MacOS/elvora-openroad"
+cat > "$openroad_app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Elvora: Open Road</string>
+    <key>CFBundleDisplayName</key><string>Elvora: Open Road</string>
+    <key>CFBundleIdentifier</key><string>org.elvora.openroad</string>
+    <key>CFBundleExecutable</key><string>elvora-openroad</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
 cp "$xbox" "$app/Contents/Resources/xbox-compat"
 cp "$krypta" "$app/Contents/Resources/krypta"
 chmod +x "$app/Contents/Resources/elvora-unlocker" "$app/Contents/Resources/elvora-backend" \
-    "$app/Contents/Resources/arcane" "$app/Contents/Resources/xbox-compat" \
-    "$app/Contents/Resources/krypta"
+    "$app/Contents/Resources/arcane" "$app/Contents/Resources/elvora-openroad" \
+    "$app/Contents/Resources/xbox-compat" "$app/Contents/Resources/krypta"
 cat > "$app/Contents/Resources/cli/bin/krypta" <<'CLI'
 #!/bin/sh
 app="$(cd "$(dirname "$0")/../../../.." && pwd)"

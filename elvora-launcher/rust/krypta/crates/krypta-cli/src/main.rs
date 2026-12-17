@@ -14,6 +14,7 @@ const USAGE: &str = "usage: krypta <command> [options]\n\
   hash <file>\n\
   inspect <path> [--json]\n\
   ps5 <self> [--json]\n\
+  shader <file> [--json]\n\
   scan <path> [--jobs N] [--json]\n\
   extract <archive.rpf> --out DIR [--limit BYTES] [--max-bytes BYTES]\n\
           [--only mesh,rbf0,psi,meta,xml,raw] [--json]\n\
@@ -206,6 +207,53 @@ fn command_ps5(arguments: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn command_shader(arguments: &[String]) -> ExitCode {
+    if arguments
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Some((path, json)) = path_and_json(arguments) else {
+        return usage();
+    };
+    let report = match krypta_shaders::inspect(&path) {
+        Ok(report) => report,
+        Err(error) => return fail(error),
+    };
+    if json {
+        if let Err(error) = print_json(&report) {
+            return fail(error);
+        }
+        return ExitCode::SUCCESS;
+    }
+    println!("{}", report.path);
+    println!("  {} bytes", report.bytes);
+    println!("  sha256: {}", report.sha256);
+    println!("  container: {}", report.format);
+    if let Some(dxbc) = &report.dxbc {
+        println!(
+            "  {} chunks{}",
+            dxbc.chunk_count,
+            if dxbc.has_dxil { ", DXIL present" } else { "" }
+        );
+        for chunk in &dxbc.chunks {
+            println!(
+                "    {} at 0x{:x}: {} bytes",
+                chunk.fourcc, chunk.offset, chunk.bytes
+            );
+        }
+    }
+    if let Some(spirv) = &report.spirv {
+        println!(
+            "  SPIR-V version 0x{:08x}, generator {}, bound {}, schema {}, {} words",
+            spirv.version, spirv.generator, spirv.bound, spirv.schema, spirv.instruction_words
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn command_extract(arguments: &[String]) -> ExitCode {
     let parsed = match parse_args(arguments.iter().cloned(), true) {
         Ok(parsed) => parsed,
@@ -278,8 +326,42 @@ fn main() -> ExitCode {
         "hash" if rest.len() == 1 => command_hash(PathBuf::from(&rest[0])),
         "inspect" => command_inspect(rest),
         "ps5" => command_ps5(rest),
+        "shader" => command_shader(rest),
         "scan" => command_scan(rest),
         "extract" => command_extract(rest),
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn the_shader_command_reads_a_synthetic_dxbc() {
+        let path = std::env::temp_dir().join(format!(
+            "krypta-cli-shader-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut bytes = vec![0u8; 32];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&56u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"DXIL");
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        bytes.extend_from_slice(b"0123456789ab");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&bytes).unwrap();
+        drop(file);
+        let code = command_shader(&[path.display().to_string(), "--json".to_string()]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        std::fs::remove_file(path).unwrap();
     }
 }

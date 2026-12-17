@@ -10,11 +10,23 @@
 //!
 //! Memory access goes through [`Memory`], so the same interpreter runs a mapped ELF image and a
 //! mapped Xbox PE image. Guest-visible protections are enforced by the arena behind that trait.
+//!
+//! Part 4 adds the opt-in [`jit`] module. It keeps cold blocks in this interpreter, translates hot
+//! blocks with [`arm64`], publishes one RX page per block, and dispatches the documented
+//! Next/Jump/Call/Return exits. Part 5 adds an optional persistent layer in [`jit::cache`] that
+//! restores verified translations after a source/version/configuration check; it still publishes
+//! through the RX page path. [`jit::JitEngine`] is not wired into the default execution path.
+
+pub mod arm64;
+pub mod jit;
+pub mod x86;
 
 use arcane_loader::LoadedImage;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{fence, Ordering};
+pub mod coverage;
+
 use std::sync::{Mutex, OnceLock};
 
 /// The guest register file. x86-64 code uses 16 general-purpose registers.
@@ -200,6 +212,84 @@ impl Memory for ImageMemory<'_> {
     }
 }
 
+/// The PlayStation runtime's instruction window. It wraps the public [`ImageMemory`] so the
+/// loader-facing API stays a transparent tuple while sequential instruction fetches avoid a
+/// committed-range check and a copy from the arena on every instruction. `CpuBackend::run`
+/// creates exactly one wrapper per run, and the interpreter is single-threaded: the host reaches
+/// guest memory through this wrapper, whose writes invalidate the window. This is why the cache
+/// needs no shared epoch; a caller that mutates `LoadedImage` directly must not do so while the
+/// interpreter is running.
+struct CachedImageMemory<'a> {
+    inner: ImageMemory<'a>,
+    window: std::cell::RefCell<Option<FetchWindow>>,
+}
+
+const FETCH_WINDOW: usize = 64;
+
+#[derive(Clone, Copy)]
+struct FetchWindow {
+    start: u64,
+    bytes: [u8; FETCH_WINDOW],
+}
+
+impl FetchWindow {
+    fn contains(&self, address: u64, length: usize) -> bool {
+        let end = address.checked_add(length as u64);
+        let window_end = self.start.checked_add(FETCH_WINDOW as u64);
+        address >= self.start && end.is_some_and(|end| window_end.is_some_and(|limit| end <= limit))
+    }
+}
+
+impl<'a> CachedImageMemory<'a> {
+    fn new(image: &'a mut LoadedImage) -> Self {
+        Self {
+            inner: ImageMemory(image),
+            window: std::cell::RefCell::new(None),
+        }
+    }
+}
+
+impl Memory for CachedImageMemory<'_> {
+    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        self.inner.read(address, out)
+    }
+
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
+        self.inner.write(address, bytes)?;
+        // ImageMemory writes are all-or-nothing. Clearing only after success keeps a failed
+        // write from discarding a window that still matches memory.
+        *self.window.borrow_mut() = None;
+        Ok(())
+    }
+
+    fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        if out.len() <= FETCH_WINDOW {
+            let mut window = self.window.borrow_mut();
+            if let Some(cached) = window.as_ref() {
+                if cached.contains(address, out.len()) {
+                    let offset = (address - cached.start) as usize;
+                    out.copy_from_slice(&cached.bytes[offset..offset + out.len()]);
+                    return Ok(());
+                }
+            }
+            let mut candidate = [0_u8; FETCH_WINDOW];
+            if self.inner.read(address, &mut candidate).is_ok() {
+                *window = Some(FetchWindow {
+                    start: address,
+                    bytes: candidate,
+                });
+                out.copy_from_slice(&candidate[..out.len()]);
+                return Ok(());
+            }
+            *window = None;
+        }
+        // A wide fetch can fail at the end of a committed segment even when the requested bytes
+        // fit. Preserve the exact-width checked fallback instead of turning that boundary into a
+        // spurious memory fault.
+        self.inner.read(address, out)
+    }
+}
+
 /// The correctness-first interpreter.
 #[derive(Default)]
 pub struct Interpreter {
@@ -225,6 +315,28 @@ pub struct Interpreter {
     /// The guest state at the last successful return or at the instruction/host failure. It is
     /// captured only at those boundaries, never once per instruction, and is reset for each run.
     last_state: Option<GuestState>,
+    /// Exact context for the most recent unsupported decoder stop. It is captured only on that
+    /// error path, so the normal execution path does not copy registers or fetch bytes.
+    last_unsupported: Option<UnsupportedDiagnostic>,
+}
+
+/// Exact context for an unsupported instruction stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedDiagnostic {
+    /// Address of the first byte of the failing instruction.
+    pub rip: u64,
+    /// The opcode byte selected by the decoder.
+    pub opcode: u8,
+    /// Readable prefix at `rip`, up to 15 bytes. An unsupported encoding has no trustworthy
+    /// decoded length, so this window can include bytes after the failing instruction. `rip` and
+    /// `opcode` identify the instruction; the bytes are context, not a length claim.
+    pub bytes: Vec<u8>,
+    /// Guest state at the failing instruction, with `rip` reset to the instruction start. The
+    /// interpreter's unsupported paths fail while decoding, before writing the destination, so
+    /// registers and flags are the instruction-start values.
+    pub state: GuestState,
+    /// Instructions retired before this failure.
+    pub instructions: u64,
 }
 
 /// A monotonic virtual timestamp counter shared by every interpreter in the process, so guest
@@ -291,6 +403,7 @@ impl Interpreter {
             trace_budget: default_trace.map_or(0, |(_, _, budget)| budget),
             last_instructions: 0,
             last_state: None,
+            last_unsupported: None,
         }
     }
 
@@ -376,6 +489,7 @@ impl Interpreter {
         let mut executed = 0_u64;
         self.last_instructions = 0;
         self.last_state = None;
+        self.last_unsupported = None;
         state.gs_base = self.gs_base;
         state.fs_base = self.fs_base;
         loop {
@@ -453,6 +567,11 @@ impl Interpreter {
             let step = match self.step(memory, &mut state) {
                 Ok(step) => step,
                 Err(error) => {
+                    if let CpuError::Unsupported { rip, opcode } = &error {
+                        self.last_unsupported = Some(UnsupportedDiagnostic::capture(
+                            memory, *rip, *opcode, &state, executed,
+                        ));
+                    }
                     if std::env::var_os("ARCANE_TRACE").is_some() {
                         eprintln!(
                             "[CPU] rip=0x{:x} previous=0x{:x} last=0x{:x} rax=0x{:x} rbx=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} rbp=0x{:x} rsp=0x{:x} r8=0x{:x} r9=0x{:x} r10=0x{:x} r11=0x{:x} r12=0x{:x} r13=0x{:x} r14=0x{:x} r15=0x{:x} error={error}",
@@ -512,6 +631,11 @@ impl Interpreter {
         self.last_state.as_ref()
     }
 
+    /// Exact bytes and register context for the most recent unsupported-instruction stop.
+    pub fn last_unsupported(&self) -> Option<&UnsupportedDiagnostic> {
+        self.last_unsupported.as_ref()
+    }
+
     fn step(&mut self, memory: &mut dyn Memory, state: &mut GuestState) -> Result<Step, CpuError> {
         let start = state.rip;
         state.active_segment = None;
@@ -553,6 +677,48 @@ impl Interpreter {
                 });
             }
         };
+
+        // The fetch-window profile leaves decode and flag work as the remaining cost. Handle the
+        // common no-prefix register/update and short-branch forms before the general prefix and
+        // permission validation ladder; any prefix falls through to the existing decoder.
+        if !rex_present
+            && !operand_override
+            && repeat.is_none()
+            && !segment_override
+            && !address_override
+            && !lock_prefix
+        {
+            match opcode {
+                0x70..=0x7f => {
+                    let displacement = cursor.u8(memory)? as i8;
+                    state.rip = if condition(opcode & 0x0f, state) {
+                        cursor.address.wrapping_add(displacement as i64 as u64)
+                    } else {
+                        cursor.address
+                    };
+                    return Ok(Step::Next);
+                }
+                0xfe | 0xff => {
+                    let modrm = cursor.peek_u8(memory)?;
+                    if modrm >> 6 == 3 {
+                        let group = (modrm >> 3) & 7;
+                        if group <= 1 {
+                            // Consume the ModR/M byte only after proving this is a register
+                            // INC/DEC. A memory operand must retain it for the general path.
+                            cursor.u8(memory)?;
+                            let size = if opcode == 0xfe { 1 } else { 4 };
+                            let register = modrm & 7;
+                            let value = read_register(state, register, size, false);
+                            let result = inc_dec(value, size, state, group == 0);
+                            write_register(state, register, size, result, false);
+                            state.rip = cursor.address;
+                            return Ok(Step::Next);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let string_opcode = matches!(opcode, 0xa4..=0xa7 | 0xaa..=0xaf);
         // A 16-bit operand size changes register semantics the interpreter does not model, except
@@ -1131,8 +1297,8 @@ impl Interpreter {
                 let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                 let value = read_operand(memory, decoded.operand, 1, state, rex_present)?;
                 let result = match decoded.reg {
-                    0 => alu(0, value, 1, 1, state),
-                    1 => alu(5, value, 1, 1, state),
+                    0 => inc_dec(value, 1, state, true),
+                    1 => inc_dec(value, 1, state, false),
                     _ => return Err(CpuError::Unsupported { rip: start, opcode }),
                 };
                 write_operand(memory, decoded.operand, 1, result, state, rex_present)?;
@@ -1165,18 +1331,7 @@ impl Interpreter {
                     0 | 1 => {
                         let value =
                             read_operand(memory, decoded.operand, size, state, rex_present)?;
-                        let result = if decoded.reg == 0 {
-                            let carry = state.rflags & flags::CF;
-                            let result = alu(0, value, 1, size, state);
-                            // INC/DEC leave CF untouched.
-                            state.rflags = (state.rflags & !flags::CF) | carry;
-                            result
-                        } else {
-                            let carry = state.rflags & flags::CF;
-                            let result = alu(5, value, 1, size, state);
-                            state.rflags = (state.rflags & !flags::CF) | carry;
-                            result
-                        };
+                        let result = inc_dec(value, size, state, decoded.reg == 0);
                         write_operand(memory, decoded.operand, size, result, state, rex_present)?;
                         state.rip = cursor.address;
                     }
@@ -1842,7 +1997,7 @@ impl Interpreter {
 impl CpuBackend for Interpreter {
     fn run(&mut self, image: &mut LoadedImage) -> Result<RunResult, CpuError> {
         let entry = image.entry;
-        self.execute(&mut ImageMemory(image), entry)
+        self.execute(&mut CachedImageMemory::new(image), entry)
     }
 }
 
@@ -1955,6 +2110,37 @@ impl fmt::Display for CpuError {
     }
 }
 
+impl UnsupportedDiagnostic {
+    fn capture(
+        memory: &dyn Memory,
+        rip: u64,
+        opcode: u8,
+        state: &GuestState,
+        instructions: u64,
+    ) -> Self {
+        let mut bytes = Vec::new();
+        for length in (1..=15).rev() {
+            let mut candidate = vec![0_u8; length];
+            if memory.fetch(rip, &mut candidate).is_ok() {
+                bytes = candidate;
+                break;
+            }
+        }
+        // Unsupported errors are emitted before the instruction writes its destination. Cloning
+        // here preserves the instruction-start register and flag state; only RIP needs repair
+        // because the caller may already have advanced it.
+        let mut state = state.clone();
+        state.rip = rip;
+        Self {
+            rip,
+            opcode,
+            bytes,
+            state,
+            instructions,
+        }
+    }
+}
+
 impl CpuError {
     /// Adds context to an error from a host-mediated nested guest call. A breakpoint keeps its
     /// RIP and register snapshot and only gains the context; every other error becomes a
@@ -2039,6 +2225,18 @@ impl Cursor {
 
     fn u8(&mut self, memory: &dyn Memory) -> Result<u8, CpuError> {
         Ok(self.bytes::<1>(memory)?[0])
+    }
+
+    /// Looks at the next instruction byte without advancing the cursor. The fast path uses this
+    /// to decide whether a 0xfe/0xff ModR/M names a register before consuming it.
+    fn peek_u8(&self, memory: &dyn Memory) -> Result<u8, CpuError> {
+        let offset = self.address.wrapping_sub(self.window_start) as usize;
+        if self.window_len > offset {
+            return Ok(self.window[offset]);
+        }
+        let mut exact = [0_u8; 1];
+        memory.fetch(self.address, &mut exact)?;
+        Ok(exact[0])
     }
 
     fn u16(&mut self, memory: &dyn Memory) -> Result<u16, CpuError> {
@@ -4167,8 +4365,7 @@ fn execute_vex(
                     left
                 };
                 let destination = half * 16 + base;
-                lanes[destination..destination + 4]
-                    .copy_from_slice(&source[base..base + 4]);
+                lanes[destination..destination + 4].copy_from_slice(&source[base..base + 4]);
             }
         }
         let index = usize::from(decoded.reg & 15);
@@ -5722,6 +5919,41 @@ fn alu(operation: u8, left: u64, right: u64, size: u8, state: &mut GuestState) -
     result
 }
 
+/// Applies the x86 INC/DEC register operation without the generic ALU dispatch. Both forms
+/// leave CF untouched; they define OF/PF/ZF/SF and, as the rest of this interpreter does, clear
+/// AF. Keeping the carry bit separate also avoids the old clear-then-restore dance.
+fn inc_dec(value: u64, size: u8, state: &mut GuestState, increment: bool) -> u64 {
+    let width = mask(size);
+    let bits = bit_count(size);
+    let sign = 1_u64 << (bits - 1);
+    let result = if increment {
+        value.wrapping_add(1)
+    } else {
+        value.wrapping_sub(1)
+    } & width;
+    let overflow = if increment {
+        result == sign
+    } else {
+        result == sign - 1
+    };
+    let carry = state.rflags & flags::CF;
+    state.rflags &= !flags::ARITHMETIC;
+    state.rflags |= carry | flags::RESERVED;
+    if overflow {
+        state.rflags |= flags::OF;
+    }
+    if (result & 0xff).count_ones().is_multiple_of(2) {
+        state.rflags |= flags::PF;
+    }
+    if result == 0 {
+        state.rflags |= flags::ZF;
+    }
+    if result & sign != 0 {
+        state.rflags |= flags::SF;
+    }
+    result
+}
+
 fn logical_flags(result: u64, size: u8, state: &mut GuestState) {
     let width = mask(size);
     let bits = bit_count(size);
@@ -5758,28 +5990,23 @@ fn set_flags(
 }
 
 fn condition(code: u8, state: &GuestState) -> bool {
-    let cf = state.flag(flags::CF);
-    let zf = state.flag(flags::ZF);
-    let sf = state.flag(flags::SF);
-    let of = state.flag(flags::OF);
-    let pf = state.flag(flags::PF);
     match code {
-        0x0 => of,
-        0x1 => !of,
-        0x2 => cf,
-        0x3 => !cf,
-        0x4 => zf,
-        0x5 => !zf,
-        0x6 => cf || zf,
-        0x7 => !cf && !zf,
-        0x8 => sf,
-        0x9 => !sf,
-        0xa => pf,
-        0xb => !pf,
-        0xc => sf != of,
-        0xd => sf == of,
-        0xe => zf || sf != of,
-        0xf => !zf && sf == of,
+        0x0 => state.flag(flags::OF),
+        0x1 => !state.flag(flags::OF),
+        0x2 => state.flag(flags::CF),
+        0x3 => !state.flag(flags::CF),
+        0x4 => state.flag(flags::ZF),
+        0x5 => !state.flag(flags::ZF),
+        0x6 => state.flag(flags::CF) || state.flag(flags::ZF),
+        0x7 => !state.flag(flags::CF) && !state.flag(flags::ZF),
+        0x8 => state.flag(flags::SF),
+        0x9 => !state.flag(flags::SF),
+        0xa => state.flag(flags::PF),
+        0xb => !state.flag(flags::PF),
+        0xc => state.flag(flags::SF) != state.flag(flags::OF),
+        0xd => state.flag(flags::SF) == state.flag(flags::OF),
+        0xe => state.flag(flags::ZF) || state.flag(flags::SF) != state.flag(flags::OF),
+        0xf => !state.flag(flags::ZF) && state.flag(flags::SF) == state.flag(flags::OF),
         _ => false,
     }
 }
@@ -7167,6 +7394,139 @@ mod tests {
     }
 
     #[test]
+    fn inc_and_dec_preserve_carry_and_set_the_other_arithmetic_flags() {
+        let mut state = GuestState::at(0);
+        state.rflags = flags::RESERVED | flags::CF;
+
+        assert_eq!(inc_dec(0x7fff_ffff, 4, &mut state, true), 0x8000_0000);
+        assert!(state.flag(flags::CF), "INC must leave CF untouched");
+        assert!(state.flag(flags::OF), "INC 0x7fffffff overflows");
+        assert!(state.flag(flags::SF));
+        assert!(!state.flag(flags::ZF));
+        assert!(state.flag(flags::PF), "the low byte is zero");
+
+        assert_eq!(inc_dec(1, 4, &mut state, false), 0);
+        assert!(state.flag(flags::CF));
+        assert!(!state.flag(flags::OF));
+        assert!(!state.flag(flags::SF));
+        assert!(state.flag(flags::ZF));
+        assert!(state.flag(flags::PF));
+    }
+
+    #[test]
+    fn inc_dec_handles_byte_and_qword_widths() {
+        let mut state = GuestState::at(0);
+        assert_eq!(inc_dec(0x7f, 1, &mut state, true), 0x80);
+        assert!(state.flag(flags::OF));
+        assert!(state.flag(flags::SF));
+        assert!(!state.flag(flags::ZF));
+
+        assert_eq!(inc_dec(0x80, 1, &mut state, false), 0x7f);
+        assert!(state.flag(flags::OF));
+        assert!(!state.flag(flags::SF));
+
+        let mut state = GuestState::at(0);
+        assert_eq!(inc_dec(u64::MAX, 8, &mut state, true), 0);
+        assert!(state.flag(flags::ZF));
+        assert!(state.flag(flags::PF));
+        assert!(!state.flag(flags::OF));
+    }
+
+    #[test]
+    fn unprefixed_inc_dec_register_fast_path_zero_extends_32_bit_writes() {
+        // mov eax, 0xffffffff; inc eax; dec eax; hlt
+        let code = [0xb8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc0, 0xff, 0xc8, 0xf4];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 0xffff_ffff);
+        assert!(result.state.flag(flags::SF));
+        assert!(result.state.flag(flags::PF));
+        assert!(!result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn unprefixed_dec_and_jnz_fast_path_runs_a_counted_loop() {
+        // mov ecx, 3; loop: dec ecx; jnz loop; hlt
+        let code = [0xb9, 3, 0, 0, 0, 0xff, 0xc9, 0x75, 0xfc, 0xf4];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.registers[GuestState::RCX], 0);
+        assert_eq!(result.instructions, 8);
+    }
+
+    #[test]
+    fn rex_inc_uses_the_generic_path_and_keeps_64_bit_width() {
+        // mov rax, 0x7fffffffffffffff; inc rax; hlt
+        let mut code = vec![0x48, 0xb8];
+        code.extend_from_slice(&0x7fff_ffff_ffff_ffff_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xff, 0xc0, 0xf4]);
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 0x8000_0000_0000_0000);
+        assert!(result.state.flag(flags::OF));
+    }
+
+    #[test]
+    fn unprefixed_byte_inc_dec_fast_path_updates_al() {
+        // mov eax, 0x1200; inc al; hlt
+        let code = [0xb8, 0x00, 0x12, 0, 0, 0xfe, 0xc0, 0xf4];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 0x1201);
+
+        // mov eax, 0x1200; dec al; hlt
+        let code = [0xb8, 0x00, 0x12, 0, 0, 0xfe, 0xc8, 0xf4];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 0x12ff);
+    }
+
+    #[test]
+    fn segment_prefixed_short_jcc_falls_back_to_the_generic_decoder() {
+        // mov eax, 3; cmp eax, 3; cs jne +1; hlt; int3
+        // ZF is set, so the prefixed JNZ must fall through to hlt. The fast path must not
+        // consume the 0x2e prefix; the generic decoder accepts the ignored CS override.
+        let code = [
+            0xb8, 3, 0, 0, 0, 0x83, 0xf8, 3, 0x2e, 0x75, 0x01, 0xf4, 0xcc,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 3);
+    }
+
+    #[test]
+    fn operand_size_prefix_does_not_enter_the_fast_path() {
+        // mov ecx, 0xffff; inc cx; hlt
+        let code = [0xb9, 0xff, 0xff, 0, 0, 0x66, 0xff, 0xc1, 0xf4];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.registers[GuestState::RCX], 0);
+        assert!(result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn memory_inc_and_dec_still_use_the_generic_path() {
+        // mov dword [0x1100], 1; dec dword [0x1100]; mov eax, [0x1100]; hlt
+        let code = [
+            0xc7, 0x04, 0x25, 0x00, 0x11, 0, 0, 1, 0, 0, 0, 0xff, 0x0c, 0x25, 0x00, 0x11, 0, 0,
+            0x8b, 0x04, 0x25, 0x00, 0x11, 0, 0, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 0);
+        assert!(result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn condition_covers_all_sixteen_encodings() {
+        let mut state = GuestState::at(0);
+        state.rflags = flags::RESERVED | flags::CF | flags::ZF | flags::SF;
+        let expected = [
+            false, true, true, false, true, false, true, false, true, false, false, true, true,
+            false, true, false,
+        ];
+        for (code, expected) in expected.into_iter().enumerate() {
+            assert_eq!(
+                condition(code as u8, &state),
+                expected,
+                "condition {code:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn branches_on_comparison() {
         // mov eax, 3; cmp eax, 3; jne +5; mov eax, 1; hlt
         // The values are equal, so `jne` falls through into `mov eax, 1`.
@@ -7225,9 +7585,20 @@ mod tests {
     fn rejects_unknown_instructions() {
         // 0xD6 (SALC) is not encodable in 64-bit mode; 0xCC is a defined breakpoint and is
         // covered by `int3_reports_a_guest_breakpoint_with_the_register_state`.
-        let mut image = arcane_loader::load(&synthetic(&[0xd6], &[])).expect("load");
-        let error = Interpreter::new().run(&mut image).unwrap_err();
+        let mut image =
+            arcane_loader::load(&synthetic(&[0xb8, 7, 0, 0, 0, 0xd6], &[])).expect("load");
+        let mut interpreter = Interpreter::new();
+        let error = interpreter.run(&mut image).unwrap_err();
         assert!(matches!(error, CpuError::Unsupported { opcode: 0xd6, .. }));
+        let diagnostic = interpreter
+            .last_unsupported()
+            .expect("unsupported context must be retained");
+        assert_eq!(diagnostic.rip, 0x1005);
+        assert_eq!(diagnostic.opcode, 0xd6);
+        assert_eq!(diagnostic.bytes.first(), Some(&0xd6));
+        assert_eq!(diagnostic.instructions, 1);
+        assert_eq!(diagnostic.state.rip, 0x1005);
+        assert_eq!(diagnostic.state.rax(), 7);
     }
 
     #[test]
@@ -7728,7 +8099,10 @@ mod tests {
         ];
         let (run, _) = run_image(&code, &data);
         assert_eq!(run.state.xmm[0], 0x2222_2222_2222_2222_2222_2222_2222_2222);
-        assert_eq!(run.state.ymm_high[0], 0x2222_2222_2222_2222_2222_2222_2222_2222);
+        assert_eq!(
+            run.state.ymm_high[0],
+            0x2222_2222_2222_2222_2222_2222_2222_2222
+        );
     }
 
     #[test]
@@ -8201,5 +8575,129 @@ mod tests {
         ];
         let result = run(&code, &[(0x1100, pair(2.0, 3.0))]);
         assert_eq!(result.state.rax() as u32, 2.0_f32.to_bits());
+    }
+
+    #[test]
+    fn cached_image_memory_invalidates_on_a_successful_write() {
+        let bytes = synthetic(&[0x90, 0xf4], &[]);
+        let mut image = arcane_loader::load(&bytes).expect("load");
+        let entry = image.entry;
+        let mut memory = CachedImageMemory::new(&mut image);
+        let mut before = [0_u8; 1];
+        memory.fetch(entry, &mut before).expect("first fetch");
+        assert_eq!(before, [0x90]);
+
+        memory.write(entry, &[0xcc]).expect("write");
+        let mut after = [0_u8; 1];
+        memory.fetch(entry, &mut after).expect("second fetch");
+        assert_eq!(after, [0xcc], "the cached window must not survive a write");
+    }
+
+    #[test]
+    fn a_guest_store_invalidates_the_window_before_the_next_instruction() {
+        // mov byte ptr [rip+0], 0xcc; nop; hlt. The store changes the nop to INT3 after the
+        // first 64-byte window was fetched. If the window survives the store, the interpreter
+        // executes nop and reaches hlt instead of reporting a breakpoint at the changed byte.
+        let code = [0xc6, 0x05, 0, 0, 0, 0, 0xcc, 0x90, 0xf4];
+        let bytes = synthetic(&code, &[]);
+        let mut image = arcane_loader::load(&bytes).expect("load");
+        let entry = image.entry;
+        let mut interpreter = Interpreter::new();
+        let error = interpreter
+            .run(&mut image)
+            .expect_err("the changed instruction must fault");
+        match error {
+            CpuError::Breakpoint { rip, .. } => assert_eq!(rip, entry + 7),
+            other => panic!("expected a breakpoint at the changed byte, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cached_image_memory_falls_back_to_an_exact_fetch_at_a_segment_boundary() {
+        let mut bytes = synthetic(&[0x90, 0xf4], &[]);
+        // End the loadable segment on a host page boundary (0x4000) so priming at entry succeeds,
+        // while a 64-byte read at its last byte really crosses the committed reservation. The
+        // default synthetic helper ends at 0x1200, inside a committed page, and would never
+        // exercise the fallback.
+        put(&mut bytes, 0x40 + 32, &2_u64.to_le_bytes());
+        put(&mut bytes, 0x40 + 40, &0x3000_u64.to_le_bytes());
+        let mut image = arcane_loader::load(&bytes).expect("load");
+        let entry = image.entry;
+        let mut memory = CachedImageMemory::new(&mut image);
+        let mut first = [0_u8; 1];
+        memory.fetch(entry, &mut first).expect("prime the window");
+        assert!(
+            memory.window.borrow().is_some(),
+            "the boundary test must start with a primed window"
+        );
+        memory.write(entry, &[0x90]).expect("invalidate the window");
+        let mut last = [0_u8; 1];
+        memory
+            .fetch(entry + 0x2fff, &mut last)
+            .expect("the exact width still fits at the boundary");
+        assert_eq!(last, [0]);
+        assert!(
+            memory.window.borrow().is_none(),
+            "the wide read must miss and the exact fallback must not be cached"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_image_fetch_window() {
+        use std::time::Instant;
+
+        const LOOPS: u32 = 10_000_000;
+        let mut code = vec![0xb9]; // mov ecx, LOOPS
+        code.extend_from_slice(&LOOPS.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xc9, 0x75, 0xfc, 0xf4]); // dec ecx; jnz loop; hlt
+        let bytes = synthetic(&code, &[]);
+        let expected = 20_000_002_u64;
+
+        let measure = |cached: bool| -> std::time::Duration {
+            let mut image = arcane_loader::load(&bytes).expect("load");
+            let mut interpreter = Interpreter::new().with_instruction_limit(expected + 1_000);
+            let started = Instant::now();
+            let run = if cached {
+                interpreter.run(&mut image).expect("cached run")
+            } else {
+                let entry = image.entry;
+                interpreter
+                    .execute(&mut ImageMemory(&mut image), entry)
+                    .expect("uncached run")
+            };
+            let elapsed = started.elapsed();
+            assert_eq!(run.instructions, expected);
+            elapsed
+        };
+        // Warm both code paths before recording, then alternate their order so a frequency or
+        // predictor warm-up cannot systematically favor the second run.
+        let _ = measure(false);
+        let _ = measure(true);
+        let mut uncached_runs = Vec::new();
+        let mut cached_runs = Vec::new();
+        for pair in 0..5 {
+            if pair % 2 == 0 {
+                uncached_runs.push(measure(false));
+                cached_runs.push(measure(true));
+            } else {
+                cached_runs.push(measure(true));
+                uncached_runs.push(measure(false));
+            }
+        }
+        let median = |mut runs: Vec<std::time::Duration>| {
+            runs.sort();
+            runs[runs.len() / 2]
+        };
+        let uncached = median(uncached_runs);
+        let cached = median(cached_runs);
+        let ns_per_instruction =
+            |elapsed: std::time::Duration| elapsed.as_nanos() as f64 / expected as f64;
+        println!(
+            "image fetch benchmark: instructions={expected} pairs=5 uncached_median={uncached:?} ({:.2} ns/inst) cached_median={cached:?} ({:.2} ns/inst) change={:.1}%",
+            ns_per_instruction(uncached),
+            ns_per_instruction(cached),
+            (uncached.as_secs_f64() - cached.as_secs_f64()) / uncached.as_secs_f64() * 100.0
+        );
     }
 }

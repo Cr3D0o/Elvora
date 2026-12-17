@@ -14,8 +14,10 @@ use crate::support::{self, SupportOptions, SupportReport, SupportWindow};
 use crate::tls::{TlsError, TlsLayout, TlsRegistry};
 use arcane_cpu::{CpuError, GuestState, Interpreter, Memory};
 use arcane_mem::{GuestSpace, Protection, Region, RegionKind, SharedPage, SharedSpace, SpaceError};
+use std::cell::RefCell;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use xbox_detect::memory::{MemoryPlan, Protection as PlanProtection};
 use xbox_detect::pe;
@@ -161,6 +163,16 @@ pub struct TlsCallbackRun {
     pub rax: u64,
 }
 
+/// Instruction bytes cached across adjacent fetches. Executable bytes are immutable between
+/// guest writes; the executable epoch makes a write or protection change invalidate the window.
+const FETCH_WINDOW: usize = 64;
+
+struct FetchWindow {
+    epoch: u64,
+    start: u64,
+    bytes: [u8; FETCH_WINDOW],
+}
+
 /// A loaded Xbox image, with every subsystem's report.
 pub struct LoadedXbox {
     /// The one guest space, shared with every guest thread.
@@ -196,6 +208,12 @@ pub struct LoadedXbox {
     pub conflicts: Vec<SharedPage>,
     pub sections: Vec<Region>,
     pub mapped_bytes: u64,
+    /// Main-thread instruction window. `LoadedXbox` is deliberately main-thread-only: guest
+    /// threads use `ThreadMemory`, so they never share this cache; the shared epoch still
+    /// invalidates it if a worker writes code.
+    fetch_cache: RefCell<Option<FetchWindow>>,
+    /// The executable revision shared with every `ThreadMemory` over the same `GuestSpace`.
+    executable_epoch: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for LoadedXbox {
@@ -246,6 +264,24 @@ impl LoadedXbox {
             .with(body)
             .map_err(|error| LoadError::Execution(error.to_string()))?
             .map_err(LoadError::Space)
+    }
+
+    /// Fetches instruction bytes with the normal checked path. Used for lengths outside the
+    /// cache window and for the exact-width fallback at an executable boundary.
+    fn fetch_uncached(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        let length = out.len();
+        let copied = self.space.with(|space| {
+            let bytes = space.fetch(address, length)?;
+            out.copy_from_slice(bytes);
+            Ok::<(), SpaceError>(())
+        });
+        match copied {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(CpuError::Memory {
+                rip: address,
+                length,
+            }),
+        }
     }
 
     /// Copies guest bytes out of the unified space. Used by tests and callers that must not keep
@@ -769,18 +805,66 @@ impl Memory for LoadedXbox {
 
     fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
         let length = out.len();
-        let copied = self.space.with(|space| {
-            let bytes = space.fetch(address, length)?;
-            out.copy_from_slice(bytes);
-            Ok::<(), SpaceError>(())
-        });
-        match copied {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(CpuError::Memory {
-                rip: address,
-                length,
-            }),
+        // A zero-width fetch still validates its address; it must not become a free success just
+        // because there are no bytes to cache.
+        if length == 0 {
+            return self.fetch_uncached(address, out);
         }
+        if length <= FETCH_WINDOW {
+            let epoch = self.executable_epoch.load(Ordering::Acquire);
+            if let Some(window) = self.fetch_cache.borrow().as_ref() {
+                if window.epoch == epoch {
+                    if let Some(offset) = address
+                        .checked_sub(window.start)
+                        .and_then(|offset| usize::try_from(offset).ok())
+                    {
+                        if offset
+                            .checked_add(length)
+                            .is_some_and(|end| end <= FETCH_WINDOW)
+                        {
+                            out.copy_from_slice(&window.bytes[offset..offset + length]);
+                            // A write can land between the epoch load and the copy. Re-read the
+                            // epoch after copying so a completed write is never hidden by a
+                            // stale hit; a write that lands after this check happens after this
+                            // read and will invalidate the next one.
+                            if self.executable_epoch.load(Ordering::Acquire) == epoch {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut window = [0_u8; FETCH_WINDOW];
+            let fetched = self.space.with(|space| {
+                if let Ok(bytes) = space.fetch(address, FETCH_WINDOW) {
+                    window.copy_from_slice(bytes);
+                    true
+                } else {
+                    // A 64-byte read can cross the end of an executable region even though the
+                    // instruction itself fits. Preserve the exact-width fallback and don't cache
+                    // the partial read.
+                    false
+                }
+            });
+            return match fetched {
+                Ok(true) => {
+                    out.copy_from_slice(&window[..length]);
+                    *self.fetch_cache.borrow_mut() = Some(FetchWindow {
+                        epoch,
+                        start: address,
+                        bytes: window,
+                    });
+                    Ok(())
+                }
+                Ok(false) => self.fetch_uncached(address, out),
+                Err(_) => Err(CpuError::Memory {
+                    rip: address,
+                    length,
+                }),
+            };
+        }
+        self.fetch_uncached(address, out)
     }
 
     fn shared_space(&self) -> Option<Arc<SharedSpace>> {
@@ -1043,6 +1127,8 @@ pub fn load(
         conflicts,
         sections,
         mapped_bytes,
+        fetch_cache: RefCell::new(None),
+        executable_epoch: space.epoch_handle(),
         space: Arc::new(SharedSpace::new(space)),
         heap,
         teb: teb.start,
@@ -1066,6 +1152,11 @@ pub(crate) mod tests {
     }
 
     const BASE: u64 = 0x1_4000_0000;
+
+    /// The fixture's preferred image base, for tests in sibling modules that patch fixture bytes.
+    pub(crate) fn fixture_base() -> u64 {
+        BASE
+    }
 
     fn put16(bytes: &mut [u8], at: usize, value: u16) {
         bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
@@ -1358,6 +1449,128 @@ pub(crate) mod tests {
             loaded.fetch(BASE + 0x2000, &mut data).is_err(),
             "data is readable but not executable"
         );
+
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn sequential_fetches_use_the_cached_window_and_match_direct_reads() {
+        let _guard = space_guard();
+        let (path, _bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+
+        let mut first = [0_u8; 6];
+        loaded
+            .fetch(BASE + 0x1000, &mut first)
+            .expect("first fetch");
+        assert!(
+            loaded.fetch_cache.borrow().is_some(),
+            "a full window is cached"
+        );
+        let mut second = [0_u8; 6];
+        loaded
+            .fetch(BASE + 0x1002, &mut second)
+            .expect("cached fetch");
+        let direct = loaded.read_guest(BASE + 0x1002, 6).expect("direct read");
+        assert_eq!(second.as_slice(), direct.as_slice());
+        assert_eq!(&first[2..], &second[..4]);
+
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_zero_width_fetch_still_validates_its_address() {
+        let _guard = space_guard();
+        let (path, _bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+
+        let mut empty = [];
+        loaded
+            .fetch(BASE + 0x1000, &mut empty)
+            .expect("in-range zero-width fetch");
+        assert!(
+            loaded.fetch(0, &mut empty).is_err(),
+            "an out-of-range zero-width fetch must still fail"
+        );
+
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_guest_thread_code_write_invalidates_the_cached_instruction_window() {
+        use crate::threads::ThreadMemory;
+
+        let _guard = space_guard();
+        let (path, _bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+        let text = loaded
+            .sections
+            .iter()
+            .find(|section| section.label == ".text")
+            .expect("text section");
+        let address = text.start;
+
+        let mut before = [0_u8; 4];
+        loaded.fetch(address, &mut before).expect("warm cache");
+        loaded
+            .space
+            .with(|space| space.protect(address, text.len, Protection::ReadWrite))
+            .expect("space")
+            .expect("make code writable");
+        let mut memory = ThreadMemory(Arc::clone(&loaded.space));
+        memory.write(address, &[0x90]).expect("thread code write");
+        loaded
+            .space
+            .with(|space| space.protect(address, text.len, Protection::ReadExecute))
+            .expect("space")
+            .expect("restore execute");
+
+        let mut after = [0_u8; 4];
+        loaded.fetch(address, &mut after).expect("refetch");
+        assert_eq!(
+            after[0], 0x90,
+            "the main-thread cache sees a guest-thread code write"
+        );
+        assert_eq!(&after[1..], &before[1..]);
+
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_code_patch_invalidates_the_cached_instruction_window() {
+        let _guard = space_guard();
+        let (path, _bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+
+        let mut before = [0_u8; 4];
+        loaded.fetch(BASE + 0x1000, &mut before).expect("fetch");
+        loaded
+            .patch_guest(BASE + 0x1000, &[0x90])
+            .expect("patch text");
+        let mut after = [0_u8; 4];
+        loaded.fetch(BASE + 0x1000, &mut after).expect("refetch");
+        assert_eq!(after[0], 0x90, "the next fetch sees the patched byte");
+        assert_eq!(&after[1..], &before[1..]);
+
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_fetch_at_the_executable_boundary_falls_back_to_the_exact_width() {
+        let _guard = space_guard();
+        let (path, _bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+        let text = loaded
+            .sections
+            .iter()
+            .find(|section| section.label == ".text")
+            .expect("text section");
+        let address = text.end() - 2;
+
+        let mut bytes = [0_u8; 2];
+        loaded.fetch(address, &mut bytes).expect("boundary fetch");
+        let direct = loaded.read_guest(address, 2).expect("direct read");
+        assert_eq!(bytes.as_slice(), direct.as_slice());
 
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }

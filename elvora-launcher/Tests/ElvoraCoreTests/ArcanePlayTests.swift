@@ -5,25 +5,53 @@ final class ArcanePlayTests: XCTestCase {
     private let blocked = """
     image: /tmp/game.exe
     A PARSE: READY — PE32+ accepted, 1 section(s)
+    D IAT: READY — 10 bound, 0 partial, 0 unresolved across 1 module(s)
     F ENTRY: BLOCKED — unresolved=507
+    G GDK: READY — all handlers installed
     H GFX: BLOCKED — no device exists
+    I ASSET: READY — package decoded
     J RENDER: BLOCKED — depends on H
+    K START: NOT RUN — no native start
     verdict: execution has not reached game startup
     """
 
     private let ready = """
     image: /tmp/game.exe
     A PARSE: READY — PE32+ accepted, 1 section(s)
+    D IAT: READY — 10 bound, 0 partial, 0 unresolved across 1 module(s)
     F ENTRY: READY — entry 0x140001000, executable=true, imports_resolved=true
+    G GDK: READY — all handlers installed
     H GFX: READY — device created
+    I ASSET: READY — package decoded
     J RENDER: READY — first frame presented
+    K START: READY — startup reached
     verdict: all stages reached
     """
 
+    private func allReady(overrides: [String: String] = [:]) -> String {
+        let stages: [(String, String, String)] = [
+            ("D", "IAT", "READY — 10 bound, 0 unresolved"),
+            ("F", "ENTRY", "READY — entry 0x140001000"),
+            ("G", "GDK", "READY — all handlers installed"),
+            ("H", "GFX", "READY — device created"),
+            ("I", "ASSET", "READY — package decoded"),
+            ("J", "RENDER", "READY — first frame presented"),
+            ("K", "START", "READY — startup reached"),
+        ]
+        return stages.map { code, name, detail in
+            let state = overrides[code] ?? detail.split(separator: " ", maxSplits: 1).first.map(String.init) ?? "READY"
+            let rest = overrides[code] == nil
+                ? detail.split(separator: " ", maxSplits: 1).dropFirst().joined(separator: " ")
+                : "test evidence"
+            return "\(code) \(name): \(state) — \(rest)"
+        }.joined(separator: "\n")
+    }
+
     func testParseBlockedStagesAndVerdict() {
         let report = ArcanePlay.parse(blocked)
+        XCTAssertEqual(report.status, .unsupported)
         XCTAssertFalse(report.isPlayable)
-        XCTAssertEqual(report.blockers.map(\.code), ["F", "H", "J"])
+        XCTAssertEqual(report.blockers.map(\.code), ["F", "H", "J", "K"])
         XCTAssertEqual(report.stage("F")?.name, "ENTRY")
         XCTAssertEqual(report.stage("F")?.state, "BLOCKED")
         XCTAssertEqual(report.stage("F")?.detail, "unresolved=507")
@@ -31,45 +59,106 @@ final class ArcanePlayTests: XCTestCase {
         XCTAssertEqual(report.stage("J")?.name, "RENDER")
         XCTAssertEqual(report.stage("A")?.name, "PARSE")
         XCTAssertNil(report.stage("verdict"))
-        XCTAssertTrue(report.summary.hasPrefix("ARCANE cannot start this title yet."))
+        XCTAssertTrue(report.summary.hasPrefix("Unsupported:"))
+        XCTAssertFalse(report.summary.contains("passed all required"))
         XCTAssertTrue(report.summary.contains("F ENTRY: BLOCKED — unresolved=507"))
         XCTAssertTrue(report.summary.contains("H GFX: BLOCKED — no device exists"))
         XCTAssertTrue(report.summary.contains("J RENDER: BLOCKED — depends on H"))
         XCTAssertTrue(report.summary.contains("verdict: execution has not reached game startup"))
     }
 
-    func testParseAllReadyStagesIsPlayable() {
+    func testStaticAllReadyStagesAreNotTested() {
         let report = ArcanePlay.parse(ready)
-        XCTAssertTrue(report.isPlayable)
+        XCTAssertEqual(report.status, .notTested)
+        XCTAssertFalse(report.isPlayable)
         XCTAssertTrue(report.blockers.isEmpty)
-        XCTAssertEqual(report.summary, "ARCANE passed its Xbox checks.")
-        XCTAssertEqual(report.stage("F")?.state, "READY")
-        XCTAssertEqual(report.stage("H")?.state, "READY")
-        XCTAssertEqual(report.stage("J")?.state, "READY")
+        XCTAssertTrue(report.summary.hasPrefix("Not tested:"))
+        XCTAssertFalse(report.summary.contains("passed all required"))
+        XCTAssertTrue(report.summary.contains("static checks cannot prove compatibility"))
     }
 
-    func testMissingStagesAreBlocked() {
+    func testStaticExpectedGraphicsBlockersAreNotTested() {
+        let report = ArcanePlay.parse("""
+        image: /tmp/game.exe
+        D IAT: READY — 10 bound, 0 unresolved
+        F ENTRY: READY — entry 0x140001000, executable=true
+        G GDK: PARTIAL — static bind only
+        H GFX: BLOCKED — this static command executes no guest code
+        I ASSET: PARTIAL — package discovery only
+        J RENDER: BLOCKED — depends on H and a sustained guest run
+        K START: NOT RUN — static inspection
+        verdict: execution has not reached game startup
+        """)
+        XCTAssertEqual(report.status, .notTested)
+        XCTAssertFalse(report.isPlayable)
+        XCTAssertTrue(report.summary.hasPrefix("Not tested:"))
+        XCTAssertFalse(report.summary.contains("Unsupported:"))
+    }
+
+    func testExecutedAllReadyStagesAreFullySupported() {
+        let report = ArcanePlay.parse(ready, executed: true)
+        XCTAssertEqual(report.status, .fullySupported)
+        XCTAssertTrue(report.isPlayable)
+        XCTAssertTrue(report.blockers.isEmpty)
+        XCTAssertEqual(report.summary, "Fully supported: ARCANE passed all required Xbox checks.")
+    }
+
+    func testMissingStagesAreNotTested() {
         let report = ArcanePlay.parse("""
         image: /tmp/game.exe
         A PARSE: READY — PE32+ accepted, 1 section(s)
         """)
+        XCTAssertEqual(report.status, .notTested)
         XCTAssertFalse(report.isPlayable)
-        XCTAssertEqual(report.blockers.map(\.code), ["F", "H", "J"])
-        XCTAssertEqual(report.blockers.map(\.state), ["NOT RUN", "NOT RUN", "NOT RUN"])
+        XCTAssertEqual(report.blockers.map(\.code), ArcanePlay.requiredStages)
+        XCTAssertEqual(report.blockers.map(\.state), Array(repeating: "NOT RUN", count: 7))
+        XCTAssertTrue(report.summary.hasPrefix("Not tested:"))
         XCTAssertTrue(report.summary.contains("F ENTRY: NOT RUN"))
-        XCTAssertTrue(report.summary.contains("H GFX: NOT RUN"))
-        XCTAssertTrue(report.summary.contains("J RENDER: NOT RUN"))
     }
 
-    func testPartialStageIsNotReady() {
-        let report = ArcanePlay.parse("""
-        F ENTRY: READY — executable=true
-        H GFX: PARTIAL — a policy handler exists, no device
-        J RENDER: READY — first frame presented
-        """)
+    func testPartialStageIsPartiallySupportedAfterExecution() {
+        let report = ArcanePlay.parse(allReady(overrides: ["H": "PARTIAL"]), executed: true)
+        XCTAssertEqual(report.status, .partiallySupported)
         XCTAssertFalse(report.isPlayable)
         XCTAssertEqual(report.blockers.map(\.code), ["H"])
         XCTAssertEqual(report.stage("H")?.state, "PARTIAL")
+        XCTAssertTrue(report.summary.hasPrefix("Partially supported:"))
+    }
+
+    func testUnsupportedApiIsUnsupported() {
+        let report = ArcanePlay.parse(allReady(overrides: ["G": "BLOCKED"]), executed: true)
+        XCTAssertEqual(report.status, .unsupported)
+        XCTAssertEqual(report.blockers.map(\.code), ["G"])
+        XCTAssertFalse(report.isPlayable)
+    }
+
+    func testMissingImportsAreUnsupported() {
+        let report = ArcanePlay.parse(allReady(overrides: ["D": "PARTIAL", "F": "BLOCKED"]),
+                                         executed: true)
+        XCTAssertEqual(report.status, .unsupported)
+        XCTAssertEqual(report.blockers.map(\.code), ["D", "F"])
+        XCTAssertTrue(report.summary.contains("D IAT: PARTIAL"))
+    }
+
+    func testFailedAssetDecodeIsUnsupported() {
+        let report = ArcanePlay.parse(allReady(overrides: ["I": "BLOCKED"]), executed: true)
+        XCTAssertEqual(report.status, .unsupported)
+        XCTAssertEqual(report.blockers.map(\.code), ["I"])
+        XCTAssertFalse(report.isPlayable)
+    }
+
+    func testIncompleteRuntimeIsPartiallySupported() {
+        let report = ArcanePlay.parse(allReady(overrides: ["K": "STOPPED"]), executed: true)
+        XCTAssertEqual(report.status, .partiallySupported)
+        XCTAssertEqual(report.blockers.map(\.code), ["K"])
+        XCTAssertTrue(report.summary.contains("K START: STOPPED"))
+        XCTAssertFalse(report.isPlayable)
+    }
+
+    func testUnknownRequiredStageIsNotTested() {
+        let report = ArcanePlay.parse(allReady(overrides: ["H": "UNKNOWN"]), executed: true)
+        XCTAssertEqual(report.status, .notTested)
+        XCTAssertFalse(report.isPlayable)
     }
 
     func testInspectRunsXboxStagesAgainstTheTitle() throws {
@@ -90,9 +179,13 @@ final class ArcanePlayTests: XCTestCase {
         fi
         cat <<'EOF'
         image: /tmp/game.exe
+        D IAT: READY — 10 bound, 0 unresolved
         F ENTRY: BLOCKED — unresolved=507
+        G GDK: READY — all handlers installed
         H GFX: BLOCKED — no device exists
+        I ASSET: READY — package decoded
         J RENDER: BLOCKED — depends on H
+        K START: NOT RUN — static inspection
         verdict: execution has not reached game startup
         EOF
         """
@@ -100,7 +193,9 @@ final class ArcanePlayTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
 
         let report = try ArcanePlay.inspect(title: title, engine: engine, timeout: 5)
+        XCTAssertEqual(report.status, .unsupported)
         XCTAssertFalse(report.isPlayable)
+        XCTAssertFalse(report.executed)
         XCTAssertTrue(report.output.contains("F ENTRY: BLOCKED"))
         XCTAssertTrue(report.summary.contains("verdict: execution has not reached game startup"))
     }
@@ -123,8 +218,11 @@ final class ArcanePlayTests: XCTestCase {
         fi
         cat <<'EOF'
         image: /tmp/game.exe
+        D IAT: PARTIAL — 10 bound, 1 unresolved
         F ENTRY: PARTIAL — executed 12345 instruction(s), imports_resolved=false, unresolved=507
+        G GDK: PARTIAL — 20 handler(s), 1 skipped
         H GFX: BLOCKED — no D3D12.X device; 0 frame(s)
+        I ASSET: NOT TESTED — native start opens no assets
         J RENDER: BLOCKED — depends on H; 0 frame(s)
         K START: STOPPED — instruction budget 12345 reached; no sustained startup; 0 frame(s)
         verdict: native start attempted; instruction budget 12345 reached; no frame presented
@@ -134,6 +232,8 @@ final class ArcanePlayTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
 
         let report = try ArcanePlay.start(title: title, engine: engine, instructions: 12_345, timeout: 5)
+        XCTAssertEqual(report.status, .unsupported)
+        XCTAssertTrue(report.executed)
         XCTAssertFalse(report.isPlayable)
         XCTAssertEqual(report.stage("F")?.state, "PARTIAL")
         XCTAssertEqual(report.stage("K")?.name, "START")

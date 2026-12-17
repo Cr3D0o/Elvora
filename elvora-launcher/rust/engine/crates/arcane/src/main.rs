@@ -4,12 +4,20 @@
 //! downloaded C++ relinker, MoltenVK dylib, or toolkit. It can inspect an image, emit the
 //! protocol hello, or run a self-contained guest fixture through the Rust runtime.
 
+mod coverage;
 mod metrics;
+mod profile;
 mod victory;
 
 use arcane_cpu::{CpuError, GuestState, Interpreter};
 use arcane_elf::ElfInfo;
 use arcane_hle::Hle;
+#[cfg(target_os = "macos")]
+use arcane_platform::gpu::{MetalBackend, MetalComputePipeline, MetalFrameRenderer, Rgba8};
+#[cfg(target_os = "macos")]
+use arcane_platform::shader_cache::{
+    ShaderCacheConfig, ShaderCacheStats, ShaderDeviceIdentity, ShaderIdentity, ShaderStage,
+};
 use arcane_protocol::{
     decode_line, encode_line, EngineInfo, Fault, Finished, Hello, Initialize, LogLine, Progress,
     Session, MAX_LINE_BYTES,
@@ -32,6 +40,10 @@ fn main() -> ExitCode {
         [command] if command == "selftest" => selftest(),
         [command] if command == "gpu-info" => gpu_info(),
         [command] if command == "gpu-triangle" => gpu_triangle(),
+        [command, rest @ ..] if command == "gpu-bench" => gpu_bench(rest),
+        [command, rest @ ..] if command == "gpu-shader-bench" => gpu_shader_bench(rest),
+        [command, rest @ ..] if command == "profile" => profile::run(rest),
+        [command, rest @ ..] if command == "cpu-coverage" => coverage::run(rest),
         [command, path] if command == "inspect" => inspect(Path::new(path)),
         [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "xbox-map" => xbox_map(Path::new(path), rest),
@@ -54,6 +66,15 @@ fn usage() -> ExitCode {
          arcane selftest\n       \
          arcane gpu-info   (initialise ARCANE's Metal device and report it)\n       \
          arcane gpu-triangle   (render one offscreen triangle through Metal and read it back)\n       \
+         arcane gpu-bench [--frames <n>] [--width <n>] [--height <n>] [--no-compare]\n       \
+         (offscreen Metal frame-loop timing; optional unchanged one-shot baseline)\n       \
+         arcane gpu-shader-bench [--iterations <n>] [--cache-dir <path>]\n       \
+         (synthetic Metal shader compile/cache probe; not game FPS)\n       \
+         arcane profile frames [--frames <n>] [--width <n>] [--height <n>] [--json] [--overhead]\n       \
+         arcane profile jit [--iterations <n>] [--optimization none|basic] [--json]\n       \
+         arcane profile compare <before.json> <after.json> [--allow-config] [--json]\n       \
+         (synthetic performance profiles and descriptive comparisons; not game FPS)\n       \
+         arcane cpu-coverage [--json]   (family-level x86-64 coverage matrix)\n       \
          arcane inspect <elf>\n       \
          arcane xbox <dump-folder-or-image>\n       \
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
@@ -213,6 +234,860 @@ fn gpu_triangle() -> ExitCode {
             "available": false,
             "backend": "metal",
             "frames": 0,
+            "error": "Metal is only available on macOS",
+        })
+    );
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "macos")]
+struct GpuBenchOptions {
+    frames: usize,
+    width: u32,
+    height: u32,
+    compare: bool,
+}
+
+#[cfg(target_os = "macos")]
+struct GpuBenchTiming {
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    mean_ns: u64,
+}
+
+/// Time a reusable offscreen Metal frame loop and, unless disabled, the unchanged one-shot
+/// `render_triangle` path. This is a diagnostic benchmark, not a game frame counter.
+#[cfg(target_os = "macos")]
+fn gpu_bench(arguments: &[String]) -> ExitCode {
+    let mut options = GpuBenchOptions {
+        frames: 100,
+        width: 64,
+        height: 64,
+        compare: true,
+    };
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--frames" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    eprintln!("ARCANE: --frames needs an integer in 1..=10000");
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(value) if (1..=10_000).contains(&value) => options.frames = value,
+                    _ => {
+                        eprintln!("ARCANE: --frames needs an integer in 1..=10000");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--width" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    eprintln!("ARCANE: --width needs an integer in 1..=16384");
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<u32>() {
+                    Ok(value) if (1..=16_384).contains(&value) => options.width = value,
+                    _ => {
+                        eprintln!("ARCANE: --width needs an integer in 1..=16384");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--height" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    eprintln!("ARCANE: --height needs an integer in 1..=16384");
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<u32>() {
+                    Ok(value) if (1..=16_384).contains(&value) => options.height = value,
+                    _ => {
+                        eprintln!("ARCANE: --height needs an integer in 1..=16384");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--no-compare" => options.compare = false,
+            other => {
+                eprintln!("ARCANE: gpu-bench does not take {other}");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+
+    let backend = match arcane_platform::gpu::MetalBackend::initialize() {
+        Ok(backend) => Arc::new(backend),
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": false,
+                    "backend": "metal",
+                    "frames": 0,
+                    "error": error.to_string(),
+                })
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let device = backend.info().name.clone();
+    match run_gpu_bench(&backend, &options) {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": true,
+                    "backend": "metal",
+                    "device": device,
+                    "frames": 0,
+                    "error": error,
+                })
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_gpu_bench(
+    backend: &Arc<arcane_platform::gpu::MetalBackend>,
+    options: &GpuBenchOptions,
+) -> Result<serde_json::Value, String> {
+    use arcane_platform::gpu::{MetalFrameRenderer, Rgba8};
+
+    const WARMUP_FRAMES: usize = 3;
+    const BACKGROUND: Rgba8 = Rgba8::BLACK;
+    const COLOR: Rgba8 = Rgba8::RED;
+    const VERTICES: [[f32; 2]; 3] = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
+
+    let device = backend.info().name.clone();
+    let mut renderer = MetalFrameRenderer::new(Arc::clone(backend), options.width, options.height)
+        .map_err(|error| error.to_string())?;
+
+    // Check correctness once against the unchanged one-shot path before any timed frame. This
+    // one-shot frame is also the first one-shot warmup when comparison is enabled.
+    let reference = backend
+        .render_triangle(options.width, options.height, BACKGROUND, VERTICES, COLOR)
+        .map_err(|error| error.to_string())?;
+    let first = renderer
+        .render(BACKGROUND, VERTICES, COLOR)
+        .map_err(|error| error.to_string())?;
+    if reference.width != first.width
+        || reference.height != first.height
+        || reference.pixels != first.pixels
+    {
+        return Err(
+            "the reusable Metal frame is not pixel-identical to the one-shot frame".to_owned(),
+        );
+    }
+    let triangle_pixels = reference.pixels_other_than(BACKGROUND);
+    if triangle_pixels == 0
+        || reference.pixel(options.width / 2, options.height / 2) != Some([255, 0, 0, 255])
+    {
+        return Err("the Metal triangle is missing from the offscreen frame".to_owned());
+    }
+    if options.width == 64 && options.height == 64 && triangle_pixels != 512 {
+        return Err(format!(
+            "the 64x64 Metal triangle covers {triangle_pixels} pixels instead of 512"
+        ));
+    }
+
+    for _ in 1..WARMUP_FRAMES {
+        renderer
+            .render(BACKGROUND, VERTICES, COLOR)
+            .map_err(|error| error.to_string())?;
+    }
+    if options.compare {
+        for _ in 1..WARMUP_FRAMES {
+            backend
+                .render_triangle(options.width, options.height, BACKGROUND, VERTICES, COLOR)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    let frames = options.frames as u64;
+    let mut samples = Vec::with_capacity(options.frames);
+    let mut one_shot_samples = Vec::with_capacity(options.frames);
+
+    // Interleave the reusable and one-shot paths so each path sees both positions in the loop.
+    // This reduces thermal, cache and order bias in the before/after comparison.
+    let before = renderer.stats();
+    for index in 0..options.frames {
+        if index % 2 == 0 {
+            time_reusable_frame(&mut renderer, BACKGROUND, VERTICES, COLOR, &mut samples)?;
+            if options.compare {
+                time_one_shot_frame(
+                    backend,
+                    options.width,
+                    options.height,
+                    BACKGROUND,
+                    VERTICES,
+                    COLOR,
+                    &mut one_shot_samples,
+                )?;
+            }
+        } else {
+            if options.compare {
+                time_one_shot_frame(
+                    backend,
+                    options.width,
+                    options.height,
+                    BACKGROUND,
+                    VERTICES,
+                    COLOR,
+                    &mut one_shot_samples,
+                )?;
+            }
+            time_reusable_frame(&mut renderer, BACKGROUND, VERTICES, COLOR, &mut samples)?;
+        }
+    }
+    let after = renderer.stats();
+    let timing = gpu_bench_timing(&mut samples);
+    let submissions = after.submissions.saturating_sub(before.submissions);
+    let waits = after.waits.saturating_sub(before.waits);
+    let readbacks = after.readbacks.saturating_sub(before.readbacks);
+    if submissions != frames || waits != frames || readbacks != frames {
+        return Err(format!(
+            "the reusable renderer recorded {submissions} submissions, {waits} waits and \
+             {readbacks} readbacks for {frames} frames"
+        ));
+    }
+    if after.target_allocations != 1
+        || after.buffer_allocations != 2
+        || after.queue_allocations != 1
+    {
+        return Err(format!(
+            "the reusable renderer allocated {} target(s), {} buffer(s) and {} queue(s)",
+            after.target_allocations, after.buffer_allocations, after.queue_allocations
+        ));
+    }
+
+    let submit_ns = after.submit_ns.saturating_sub(before.submit_ns) / frames;
+    let wait_ns = after.wait_ns.saturating_sub(before.wait_ns) / frames;
+    let readback_ns = after.readback_ns.saturating_sub(before.readback_ns) / frames;
+
+    // Compare the same submission/completion loop without the full RGBA8 readback. The target is
+    // complete before the next submit, so this is safe; only the CPU pixel copy is omitted. The
+    // one-shot baseline is measured in the same alternating loop for a fair comparison.
+    let readback_free_before = renderer.stats();
+    let mut readback_free_samples = Vec::with_capacity(options.frames);
+    let mut readback_free_one_shot_samples = Vec::with_capacity(options.frames);
+    for index in 0..options.frames {
+        if index % 2 == 0 {
+            time_readback_free_frame(
+                &mut renderer,
+                BACKGROUND,
+                VERTICES,
+                COLOR,
+                &mut readback_free_samples,
+            )?;
+            if options.compare {
+                time_one_shot_frame(
+                    backend,
+                    options.width,
+                    options.height,
+                    BACKGROUND,
+                    VERTICES,
+                    COLOR,
+                    &mut readback_free_one_shot_samples,
+                )?;
+            }
+        } else {
+            if options.compare {
+                time_one_shot_frame(
+                    backend,
+                    options.width,
+                    options.height,
+                    BACKGROUND,
+                    VERTICES,
+                    COLOR,
+                    &mut readback_free_one_shot_samples,
+                )?;
+            }
+            time_readback_free_frame(
+                &mut renderer,
+                BACKGROUND,
+                VERTICES,
+                COLOR,
+                &mut readback_free_samples,
+            )?;
+        }
+    }
+    let readback_free_after = renderer.stats();
+    let readback_free_timing = gpu_bench_timing(&mut readback_free_samples);
+    let readback_free_submissions = readback_free_after
+        .submissions
+        .saturating_sub(readback_free_before.submissions);
+    let readback_free_waits = readback_free_after
+        .waits
+        .saturating_sub(readback_free_before.waits);
+    let readback_free_frames = readback_free_after
+        .frames
+        .saturating_sub(readback_free_before.frames);
+    let readback_free_readbacks = readback_free_after
+        .readbacks
+        .saturating_sub(readback_free_before.readbacks);
+    if readback_free_submissions != frames
+        || readback_free_waits != frames
+        || readback_free_frames != frames
+    {
+        return Err(format!(
+            "the readback-free renderer recorded {readback_free_submissions} submissions, \
+             {readback_free_waits} waits and {readback_free_frames} frames for {frames} frames"
+        ));
+    }
+    if readback_free_readbacks != 0 {
+        return Err(format!(
+            "the readback-free renderer performed {readback_free_readbacks} readbacks"
+        ));
+    }
+    if readback_free_after.target_allocations != 1
+        || readback_free_after.buffer_allocations != 2
+        || readback_free_after.queue_allocations != 1
+    {
+        return Err(format!(
+            "the readback-free renderer allocated {} target(s), {} buffer(s) and {} queue(s)",
+            readback_free_after.target_allocations,
+            readback_free_after.buffer_allocations,
+            readback_free_after.queue_allocations
+        ));
+    }
+    let readback_free_submit_ns = readback_free_after
+        .submit_ns
+        .saturating_sub(readback_free_before.submit_ns)
+        / frames;
+    let readback_free_wait_ns = readback_free_after
+        .wait_ns
+        .saturating_sub(readback_free_before.wait_ns)
+        / frames;
+
+    let one_shot = if options.compare {
+        let one_shot = gpu_bench_timing(&mut one_shot_samples);
+        Some(serde_json::json!({
+            "p50_ns": one_shot.p50_ns,
+            "p95_ns": one_shot.p95_ns,
+            "p99_ns": one_shot.p99_ns,
+            "mean_ns": one_shot.mean_ns,
+        }))
+    } else {
+        None
+    };
+    let readback_free_one_shot = if options.compare {
+        let one_shot = gpu_bench_timing(&mut readback_free_one_shot_samples);
+        Some(serde_json::json!({
+            "p50_ns": one_shot.p50_ns,
+            "p95_ns": one_shot.p95_ns,
+            "p99_ns": one_shot.p99_ns,
+            "mean_ns": one_shot.mean_ns,
+        }))
+    } else {
+        None
+    };
+
+    Ok(serde_json::json!({
+        "available": true,
+        "backend": "metal",
+        "device": device,
+        "width": options.width,
+        "height": options.height,
+        "frames": options.frames,
+        "warmup_frames": WARMUP_FRAMES,
+        "compare_one_shot": options.compare,
+        "triangle_pixels": triangle_pixels,
+        "reusable": {
+            "p50_ns": timing.p50_ns,
+            "p95_ns": timing.p95_ns,
+            "p99_ns": timing.p99_ns,
+            "mean_ns": timing.mean_ns,
+            "submit_ns_mean": submit_ns,
+            "wait_ns_mean": wait_ns,
+            "readback_ns_mean": readback_ns,
+            "target_allocations": after.target_allocations,
+            "buffer_allocations": after.buffer_allocations,
+            "queue_allocations": after.queue_allocations,
+            "submissions": submissions,
+            "waits": waits,
+            "readbacks": readbacks,
+        },
+        "readback_free": {
+            "p50_ns": readback_free_timing.p50_ns,
+            "p95_ns": readback_free_timing.p95_ns,
+            "p99_ns": readback_free_timing.p99_ns,
+            "mean_ns": readback_free_timing.mean_ns,
+            "submit_ns_mean": readback_free_submit_ns,
+            "wait_ns_mean": readback_free_wait_ns,
+            "target_allocations": readback_free_after.target_allocations,
+            "buffer_allocations": readback_free_after.buffer_allocations,
+            "queue_allocations": readback_free_after.queue_allocations,
+            "submissions": readback_free_submissions,
+            "waits": readback_free_waits,
+            "readbacks": readback_free_readbacks,
+            "one_shot": readback_free_one_shot,
+        },
+        "one_shot": one_shot,
+        "note": "Offscreen Metal probe over a reusable triangle pass; the readback-free path does not copy pixels and is only valid when the caller does not need CPU pixels; not a presented game frame, game FPS, 1% low, GPU utilisation or compatibility result.",
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn time_reusable_frame(
+    renderer: &mut MetalFrameRenderer,
+    background: Rgba8,
+    vertices: [[f32; 2]; 3],
+    color: Rgba8,
+    samples: &mut Vec<u64>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let frame = renderer
+        .render(background, vertices, color)
+        .map_err(|error| error.to_string())?;
+    samples.push(elapsed_ns(started));
+    if !frame.status.is_completed() {
+        return Err(format!(
+            "reusable Metal frame finished as {}",
+            frame.status.label()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn time_readback_free_frame(
+    renderer: &mut MetalFrameRenderer,
+    background: Rgba8,
+    vertices: [[f32; 2]; 3],
+    color: Rgba8,
+    samples: &mut Vec<u64>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let status = renderer
+        .render_without_readback(background, vertices, color)
+        .map_err(|error| error.to_string())?;
+    samples.push(elapsed_ns(started));
+    if !status.is_completed() {
+        return Err(format!(
+            "readback-free Metal frame finished as {}",
+            status.label()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn time_one_shot_frame(
+    backend: &MetalBackend,
+    width: u32,
+    height: u32,
+    background: Rgba8,
+    vertices: [[f32; 2]; 3],
+    color: Rgba8,
+    samples: &mut Vec<u64>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let frame = backend
+        .render_triangle(width, height, background, vertices, color)
+        .map_err(|error| error.to_string())?;
+    samples.push(elapsed_ns(started));
+    if !frame.status.is_completed() {
+        return Err(format!(
+            "one-shot Metal frame finished as {}",
+            frame.status.label()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn gpu_bench_timing(samples: &mut [u64]) -> GpuBenchTiming {
+    samples.sort_unstable();
+    let len = samples.len();
+    let p50_ns = samples[(len - 1) * 50 / 100];
+    let p95_ns = samples[(len - 1) * 95 / 100];
+    let p99_ns = samples[(len - 1) * 99 / 100];
+    let total: u128 = samples.iter().map(|value| u128::from(*value)).sum();
+    let mean_ns = u64::try_from(total / len as u128).unwrap_or(u64::MAX);
+    GpuBenchTiming {
+        p50_ns,
+        p95_ns,
+        p99_ns,
+        mean_ns,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_bench(_arguments: &[String]) -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({
+            "available": false,
+            "backend": "metal",
+            "frames": 0,
+            "error": "Metal is only available on macOS",
+        })
+    );
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "macos")]
+struct GpuShaderBenchOptions {
+    iterations: usize,
+    cache_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+const SHADER_BENCH_ENTRY: &str = "arcane_copy";
+
+#[cfg(target_os = "macos")]
+const SHADER_BENCH_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    dst.write(src.read(gid), gid);
+}
+"#;
+
+#[cfg(target_os = "macos")]
+fn gpu_shader_bench(arguments: &[String]) -> ExitCode {
+    let mut options = GpuShaderBenchOptions {
+        iterations: 20,
+        cache_dir: None,
+    };
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--iterations" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    eprintln!("ARCANE: --iterations needs an integer in 1..=100");
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(value) if (1..=100).contains(&value) => options.iterations = value,
+                    _ => {
+                        eprintln!("ARCANE: --iterations needs an integer in 1..=100");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--cache-dir" => {
+                index += 1;
+                let Some(path) = arguments.get(index) else {
+                    eprintln!("ARCANE: --cache-dir needs a directory path");
+                    return ExitCode::from(2);
+                };
+                options.cache_dir = Some(PathBuf::from(path));
+            }
+            other => {
+                eprintln!("ARCANE: gpu-shader-bench does not take {other}");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+
+    let temporary = options.cache_dir.is_none();
+    let cache_dir = options.cache_dir.clone().unwrap_or_else(|| {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!(
+            "elvora-shader-bench-{}-{stamp}",
+            std::process::id()
+        ))
+    });
+
+    let result = run_gpu_shader_bench(options.iterations, cache_dir.clone());
+    if temporary {
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+    match result {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": false,
+                    "backend": "metal",
+                    "error": error,
+                })
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shader_cache_stats_json(stats: ShaderCacheStats) -> serde_json::Value {
+    serde_json::json!({
+        "lookups": stats.lookups,
+        "archive_hits": stats.archive_hits,
+        "archive_misses": stats.archive_misses,
+        "stores": stats.stores,
+        "evictions": stats.evictions,
+        "invalid_files": stats.invalid_files,
+        "store_errors": stats.store_errors,
+        "entries": stats.entries,
+        "disk_bytes": stats.disk_bytes,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn run_gpu_shader_bench(
+    iterations: usize,
+    cache_dir: PathBuf,
+) -> Result<serde_json::Value, String> {
+    use std::sync::Barrier;
+
+    const COLD_SAMPLES: usize = 5;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let cache_config = ShaderCacheConfig::new(cache_dir, 64, 64 * 1024 * 1024);
+    let backend = Arc::new(
+        MetalBackend::initialize_with_shader_cache(cache_config)
+            .map_err(|error| format!("Metal backend: {error}"))?,
+    );
+    let device = backend.info().name.clone();
+    let device_identity = ShaderDeviceIdentity {
+        registry_id: backend.device().registry_id(),
+        name: device.clone(),
+        unified_memory: backend.info().unified_memory,
+        max_buffer_length: backend.info().max_buffer_length,
+    };
+
+    // Unique source comments make each cold request a real Metal compile instead of a driver-cache
+    // hit. The final cold source becomes the hot source, so the hot phase starts from a known miss.
+    let mut cold_samples = Vec::with_capacity(COLD_SAMPLES);
+    let mut hot_source = String::new();
+    for sample in 0..COLD_SAMPLES {
+        let source = format!("{SHADER_BENCH_SOURCE}\n// cold {nonce}-{sample}\n");
+        let started = Instant::now();
+        backend
+            .compile_compute_pipeline(&source, SHADER_BENCH_ENTRY)
+            .map_err(|error| format!("cold compile: {error}"))?;
+        cold_samples.push(elapsed_ns(started));
+        if sample + 1 == COLD_SAMPLES {
+            hot_source = source;
+        }
+    }
+    let cold_timing = gpu_bench_timing(&mut cold_samples);
+    let cold_ns = cold_timing.p50_ns;
+
+    let hot_before = backend.shader_cache_stats();
+    let mut hot_samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let started = Instant::now();
+        backend
+            .compile_compute_pipeline(&hot_source, SHADER_BENCH_ENTRY)
+            .map_err(|error| format!("hot compile: {error}"))?;
+        hot_samples.push(elapsed_ns(started));
+    }
+    let hot_after = backend.shader_cache_stats();
+    let hot_timing = gpu_bench_timing(&mut hot_samples);
+    let hot_compiles = hot_after
+        .source_compiles
+        .saturating_sub(hot_before.source_compiles);
+    if hot_compiles != 0 {
+        return Err(format!(
+            "hot cache path compiled {hot_compiles} source shader(s)"
+        ));
+    }
+    let hot_hits = hot_after.hot_hits.saturating_sub(hot_before.hot_hits);
+    let hot_misses = hot_after.misses.saturating_sub(hot_before.misses);
+    let hit_rate_percent = if hot_hits.saturating_add(hot_misses) == 0 {
+        0
+    } else {
+        hot_hits.saturating_mul(100) / hot_hits.saturating_add(hot_misses)
+    };
+
+    let dedup_source = format!("{SHADER_BENCH_SOURCE}\n// dedup {nonce}\n");
+    let dedup_before = backend.shader_cache_stats();
+    let barrier = Arc::new(Barrier::new(8));
+    let dedup_started = Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let backend = Arc::clone(&backend);
+        let source = dedup_source.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            backend.compile_compute_pipeline(&source, SHADER_BENCH_ENTRY)
+        }));
+    }
+    let mut pipelines: Vec<Arc<MetalComputePipeline>> = Vec::new();
+    for handle in handles {
+        pipelines.push(
+            handle
+                .join()
+                .map_err(|_| "dedup compile thread panicked".to_owned())?
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    let dedup_total_ns = elapsed_ns(dedup_started);
+    let dedup_after = backend.shader_cache_stats();
+    let dedup_compiles = dedup_after
+        .source_compiles
+        .saturating_sub(dedup_before.source_compiles);
+    if dedup_compiles != 1 {
+        return Err(format!(
+            "eight duplicate requests caused {dedup_compiles} source compilations"
+        ));
+    }
+    let all_same_pipeline = pipelines
+        .iter()
+        .all(|pipeline| Arc::ptr_eq(pipeline, &pipelines[0]));
+    if !all_same_pipeline {
+        return Err("duplicate requests did not share one pipeline".to_owned());
+    }
+
+    let async_source = format!("{SHADER_BENCH_SOURCE}\n// async {nonce}\n");
+    let async_started = Instant::now();
+    let handle = backend
+        .compile_compute_pipeline_async(async_source, SHADER_BENCH_ENTRY.to_owned())
+        .map_err(|error| format!("async compile request: {error}"))?;
+    let async_return_ns = elapsed_ns(async_started);
+    let wait_started = Instant::now();
+    let async_pipeline = handle
+        .wait()
+        .map_err(|error| format!("async compile wait: {error}"))?;
+    let async_wait_ns = elapsed_ns(wait_started);
+    if async_pipeline.entry() != SHADER_BENCH_ENTRY {
+        return Err(format!(
+            "async pipeline entry is {}, expected {SHADER_BENCH_ENTRY}",
+            async_pipeline.entry()
+        ));
+    }
+
+    let mut artifact_cache = serde_json::Value::Null;
+    if let Some(cache) = backend.persistent_shader_cache() {
+        let identity = ShaderIdentity::new(
+            b"elvora shader cache probe",
+            "artifact",
+            ShaderStage::Compute,
+            device_identity,
+            "metal:msl3.1:shader-cache-probe:v2",
+        )
+        .map_err(|error| format!("artifact identity: {error}"))?;
+        let artifact = b"validated shader cache artifact probe";
+        let hit_before_store = cache.lookup(&identity).is_some();
+        let store_ns = if hit_before_store {
+            0
+        } else {
+            let store_started = Instant::now();
+            cache
+                .store(&identity, artifact)
+                .map_err(|error| format!("artifact store: {error}"))?;
+            elapsed_ns(store_started)
+        };
+        let lookup_started = Instant::now();
+        let path = cache
+            .lookup(&identity)
+            .ok_or_else(|| "artifact cache lookup missed after a successful store".to_owned())?;
+        let lookup_ns = elapsed_ns(lookup_started);
+        let read = std::fs::read(&path).map_err(|error| format!("artifact read: {error}"))?;
+        if read != artifact {
+            return Err("artifact cache returned different bytes".to_owned());
+        }
+        artifact_cache = serde_json::json!({
+            "hit_before_store": hit_before_store,
+            "stored": !hit_before_store,
+            "store_ns": store_ns,
+            "lookup_ns": lookup_ns,
+            "artifact_bytes": read.len(),
+            "stats": shader_cache_stats_json(cache.stats()),
+        });
+    }
+
+    let stats = backend.shader_cache_stats();
+    Ok(serde_json::json!({
+        "available": true,
+        "backend": "metal",
+        "device": device,
+        "iterations": iterations,
+        "shader": "synthetic_compute_copy",
+        "cold": {
+            "samples": COLD_SAMPLES,
+            "p50_ns": cold_timing.p50_ns,
+            "p95_ns": cold_timing.p95_ns,
+            "p99_ns": cold_timing.p99_ns,
+            "mean_ns": cold_timing.mean_ns,
+        },
+        "cold_ns": cold_ns,
+        "cold_note": "Median of five unique synthetic MSL sources compiled in one fresh backend. Unique comments bypass Metal's driver cache; this is still not game FPS or a before/after gameplay claim.",
+        "hot": {
+            "p50_ns": hot_timing.p50_ns,
+            "p95_ns": hot_timing.p95_ns,
+            "mean_ns": hot_timing.mean_ns,
+            "hit_rate_percent": hit_rate_percent,
+            "hot_hits": hot_hits,
+            "misses": hot_misses,
+            "source_compiles": hot_compiles,
+        },
+        "dedup": {
+            "requests": 8,
+            "total_ns": dedup_total_ns,
+            "source_compiles": dedup_compiles,
+            "all_same_pipeline": all_same_pipeline,
+        },
+        "async": {
+            "return_ns": async_return_ns,
+            "wait_ns": async_wait_ns,
+            "entry": async_pipeline.entry(),
+        },
+        "compile_stats": {
+            "hot_hits": stats.hot_hits,
+            "misses": stats.misses,
+            "source_compiles": stats.source_compiles,
+            "source_compile_ns": stats.source_compile_ns,
+            "pipeline_creates": stats.pipeline_creates,
+            "pipeline_create_ns": stats.pipeline_create_ns,
+            "hot_pipeline_entries": stats.hot_pipeline_entries,
+            "hot_pipeline_bytes": stats.hot_pipeline_bytes,
+            "hot_cache_evictions": stats.hot_cache_evictions,
+            "archive_hits": stats.archive_hits,
+            "archive_misses": stats.archive_misses,
+            "archive_stores": stats.archive_stores,
+            "archive_store_failures": stats.archive_store_failures,
+            "archive_load_failures": stats.archive_load_failures,
+            "compile_failures": stats.compile_failures,
+            "async_jobs": stats.async_jobs,
+            "persistent": shader_cache_stats_json(stats.persistent),
+        },
+        "artifact_cache": artifact_cache,
+        "cache_error": backend.shader_cache_error(),
+        "note": "Synthetic Metal compute-shader compile and cache probe. The Metal binary-archive writer is disabled because it crashes this host; artifact cache figures are the validated source-cache layer, not compiled-pipeline hits. Not game FPS, frame time, stutter or compatibility evidence.",
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_shader_bench(_arguments: &[String]) -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({
+            "available": false,
+            "backend": "metal",
             "error": "Metal is only available on macOS",
         })
     );
@@ -622,6 +1497,30 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     let installed = dispatch.install(&loaded, &mut interpreter);
     let install_time = install_started.elapsed();
     print!("{}", installed.render());
+    // These are static bind results, not runtime successes. D is READY only when every title and
+    // support-image import resolved. G is PARTIAL until a real provider path is exercised, and is
+    // BLOCKED when any import has no handler. This load command does not run the native-start
+    // asset probe; its I ASSET line stays NOT TESTED.
+    println!(
+        "D IAT: {} — {} bound ({} to shipped-DLL exports), {} partial, {} unresolved across {} title module(s); support: {} image(s), {} bound, {} unresolved",
+        if loaded.all_imports_resolved() { "READY" } else { "PARTIAL" },
+        loaded.imports.bound,
+        loaded.imports.guest_exports,
+        loaded.imports.partial,
+        loaded.imports.unresolved,
+        loaded.imports.modules.len(),
+        loaded.support.images.len(),
+        loaded.support.bound(),
+        loaded.support.unresolved()
+    );
+    println!(
+        "G GDK: {} — {} host handler(s), {} guest export(s), {} import(s) without a provider; bind does not prove a runtime capability",
+        if installed.skipped == 0 { "PARTIAL" } else { "BLOCKED" },
+        installed.registered,
+        installed.guest_exports,
+        installed.skipped
+    );
+    println!("I ASSET: NOT TESTED — xbox-load does not decode package assets");
     if !loaded.startable() && !probe_unresolved {
         println!(
             "execute: image is not startable (entry_executable={}, imports_resolved={}, unresolved={} in the title and its support images)",
@@ -800,6 +1699,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         "image: {}",
         arcane_xbox::clean(&image_path.display().to_string())
     );
+    // Run this before loading the guest. The asset path is independent of guest execution, and a
+    // bounded decode result must not disappear when the title stops before its first asset call.
+    let asset_line = native_asset_line(&image_path);
 
     // The real Metal device is created here, once, and retained by the D3D12.X device object when
     // the title asks for one. There is never a second Metal device or GPU manager.
@@ -842,6 +1744,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         Ok(loaded) => loaded,
         Err(error) => {
             println!("F ENTRY: BLOCKED — load failed: {error}");
+            println!("{asset_line}");
             println!("{gfx_line}");
             println!("J RENDER: BLOCKED — no frame was presented");
             println!("K START: BLOCKED — load failed before guest execution");
@@ -855,6 +1758,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         Ok(stack) => stack,
         Err(error) => {
             println!("F ENTRY: BLOCKED — cannot allocate a guest stack: {error}");
+            println!("{asset_line}");
             println!("{gfx_line}");
             println!("J RENDER: BLOCKED — no frame was presented");
             println!("K START: BLOCKED — cannot allocate a guest stack");
@@ -1166,6 +2070,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         loaded.unresolved_imports()
     );
     println!("{gfx_line}");
+    println!("{asset_line}");
     println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
     println!(
         "{}",
@@ -1336,6 +2241,41 @@ fn locate_package_root(image: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// One bounded, read-only asset decode for the native-start I ASSET line.
+///
+/// The probe never writes and never claims that the whole package was extracted. One decoded
+/// mesh, meta, PSIN or RBF0 resource is enough to prove this code path; a miss is reported as
+/// BLOCKED with the scan bound. If the known `appdata0.rpf` marker is absent, the title's own
+/// folder is still scanned, so an honest miss does not depend on that marker.
+fn native_asset_line(image: &Path) -> String {
+    let Some(root) = locate_package_root(image).or_else(|| image.parent().map(Path::to_path_buf))
+    else {
+        return "I ASSET: BLOCKED — the title has no parent folder to probe".to_owned();
+    };
+    match arcane_xbox::probe_package(&root) {
+        Ok(probe) => format!(
+            "I ASSET: {} — bounded read-only decode: {} from {} at 0x{:X}; {} inflated byte(s), {} chunk(s), scanned {} compressed byte(s) from {} stream(s){}; this is one decoded resource, not a full extraction",
+            probe.label(),
+            probe.kind,
+            arcane_xbox::clean(&probe.archive.display().to_string()),
+            probe.stream,
+            probe.inflated,
+            probe.chunks,
+            probe.scanned,
+            probe.streams,
+            if probe.limit_reached {
+                "; scan bound reached"
+            } else {
+                ""
+            }
+        ),
+        Err(error) => format!(
+            "I ASSET: BLOCKED — {}",
+            arcane_xbox::clean(&error.to_string())
+        ),
+    }
 }
 
 /// Options accepted by the read-only inventory. It intentionally shares [`LoadOptions`] with the
@@ -1752,7 +2692,7 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
     );
     let package = scan_package(image_path.parent().unwrap_or(Path::new(".")));
     println!(
-        "I ASSET: PARTIAL — {} RPF package(s), {} PE file(s) discovered read-only{}; read-only package-file opens/reads are implemented and tested, but this static command opens no archive and no RPF decoder/stream exists",
+        "I ASSET: PARTIAL — {} RPF package(s), {} PE file(s) discovered read-only{}; this static command opens no archive. Native start performs one bounded read-only decode (mesh, meta, PSIN or RBF0) and reports READY or BLOCKED",
         package.rpf,
         package.pe,
         if package.truncated {
@@ -1762,6 +2702,7 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         }
     );
     println!("J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run");
+    println!("K START: NOT RUN — static inspection does not execute guest code");
     // The gate is `all_imports_resolved`, which covers the title and every support image, so the
     // verdict must report the same totals rather than only the title's table.
     println!(

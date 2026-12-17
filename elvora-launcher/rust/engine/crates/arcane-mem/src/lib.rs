@@ -306,11 +306,12 @@ impl GuestArena {
         if start == end {
             return true;
         }
+        // `committed` is sorted and non-overlapping. Find the first range that can reach
+        // `start`; ranges before it end at or below `start` and cannot contribute. This keeps
+        // the common lookup independent of how many image, heap, stack and TLS ranges exist.
+        let first = self.committed.partition_point(|range| range.end <= start);
         let mut cursor = start;
-        for range in &self.committed {
-            if range.end <= cursor {
-                continue;
-            }
+        for range in &self.committed[first..] {
             if range.start > cursor {
                 return false;
             }
@@ -445,6 +446,73 @@ mod tests {
             .commit(0, GUEST_PAGE_SIZE, true)
             .expect("writable commit");
         arena.write(0, 1).expect("write").copy_from_slice(b"x");
+    }
+
+    #[test]
+    fn finds_a_committed_range_near_the_end_of_a_long_list() {
+        const PAGES: usize = 64;
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE * PAGES).expect("reserve");
+        for page in 0..PAGES {
+            let protection = if page % 2 == 0 {
+                Protection::Read
+            } else {
+                Protection::ReadWrite
+            };
+            arena
+                .commit_protected(page * GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, protection)
+                .expect("commit page");
+        }
+        assert_eq!(arena.committed.len(), PAGES);
+
+        let last = (PAGES - 1) * GUEST_PAGE_SIZE;
+        assert!(arena.covers(last, last + 1, false));
+        assert!(arena.covers(last, last + 1, true));
+    }
+
+    #[test]
+    fn refuses_a_range_that_crosses_an_uncommitted_gap() {
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE * 4).expect("reserve");
+        arena.commit(0, GUEST_PAGE_SIZE, true).expect("first page");
+        arena
+            .commit(GUEST_PAGE_SIZE * 2, GUEST_PAGE_SIZE, true)
+            .expect("third page");
+
+        assert!(arena.covers(0, GUEST_PAGE_SIZE, false));
+        assert!(!arena.covers(0, GUEST_PAGE_SIZE * 2, false));
+        assert!(!arena.covers(GUEST_PAGE_SIZE, GUEST_PAGE_SIZE + 1, false));
+        assert!(arena.covers(GUEST_PAGE_SIZE * 2, GUEST_PAGE_SIZE * 3, false));
+        assert!(
+            arena.covers(GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, true),
+            "a zero-length read at an unmapped address is still valid"
+        );
+    }
+
+    #[test]
+    fn rejects_a_read_only_range_when_writable_access_is_requested() {
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE).expect("reserve");
+        arena
+            .commit(0, GUEST_PAGE_SIZE, false)
+            .expect("read-only commit");
+
+        assert!(arena.covers(0, GUEST_PAGE_SIZE, false));
+        assert!(!arena.covers(0, GUEST_PAGE_SIZE, true));
+        assert!(arena.write(0, 1).is_err());
+    }
+
+    #[test]
+    fn checks_every_range_in_a_request_that_spans_several_commits() {
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE * 2).expect("reserve");
+        arena
+            .commit(0, GUEST_PAGE_SIZE, false)
+            .expect("read-only page");
+        arena
+            .commit(GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, true)
+            .expect("writable page");
+
+        assert!(arena.read(0, GUEST_PAGE_SIZE * 2).is_ok());
+        assert!(arena.write(0, GUEST_PAGE_SIZE * 2).is_err());
+        assert!(arena.write(GUEST_PAGE_SIZE, GUEST_PAGE_SIZE).is_ok());
+        assert_eq!(arena.committed.len(), 2);
     }
 
     #[test]

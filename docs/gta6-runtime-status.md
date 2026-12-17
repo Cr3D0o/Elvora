@@ -492,7 +492,7 @@ E TLS: PARTIAL — index 0 at 0x146e08b2c, 5248 byte template, 2 callback(s), TE
 F ENTRY: BLOCKED — entry 0x1456a1ec8, executable=true, imports_resolved=false; this command does not execute
 G GDK: BLOCKED — 378 host handler(s), 315 guest export(s), 493 import(s) without a provider
 H GFX: BLOCKED — 3 d3d12_xs import(s), 2 bound device/policy handler(s), 1 unresolved; this static command executes no guest code, so this does not report device creation
-I ASSET: PARTIAL — 22 RPF package(s), 17 PE file(s) discovered read-only; read-only package-file opens/reads are implemented and tested, but this static command opens no archive and no RPF decoder/stream exists
+I ASSET: PARTIAL — 22 RPF package(s), 17 PE file(s) discovered read-only; this static command opens no archive. Native start performs one bounded read-only decode (mesh, meta, PSIN or RBF0) and reports READY or BLOCKED
 J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run
 ```
 

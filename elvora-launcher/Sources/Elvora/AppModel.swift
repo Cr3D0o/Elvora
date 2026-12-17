@@ -505,6 +505,9 @@ final class AppModel: ObservableObject {
     /// Where the focused item is in `rows` now.
     func focusedRow(in rows: [PanelRow]) -> Int { ListFocus.index(of: panelFocusID, in: rows.map(\.id), fallback: panelRow) }
     @Published var panelInRows = false
+    /// Performance was entered while its snapshot was loading. Its rows had no focusable row
+    /// yet; focus returns to the first real row when the snapshot publishes.
+    var pendingPerformanceFocus = false
     /// Settings' search: the words in the field at the top (the list shows only the settings
     /// whose names or descriptions have them), whether the field has the pad's focus, and
     /// whether it is being typed in.
@@ -696,6 +699,188 @@ final class AppModel: ObservableObject {
     /// Invalidates an older off-main preparation read when a newer refresh starts for the same
     /// title, even if both are for the same cache identity.
     var vxPreparationRefreshGeneration: [String: Int] = [:]
+    /// The bounded VORTEX cache measurement for the identity shown in the Performance lab. The
+    /// report is read off the main actor and cached until its identity, warm result or prebuild
+    /// record changes; the row never scans the cache from a SwiftUI body.
+    @Published private(set) var vxCacheReport: VXCacheReport?
+    /// The key of the report being measured or shown, and the key the published value belongs
+    /// to. They differ while a new identity is measured; the old value is never shown for it.
+    private var vxCacheReportKey: String?
+    private var vxCacheReportValueKey: String?
+    private var vxCacheReportGeneration = 0
+    private var vxCacheReportTask: Task<Void, Never>?
+    private var vxCacheReportCancellation: VXCacheScanCancellation?
+    /// The Performance lab's single display snapshot: run history, exact preparation records,
+    /// tuning and merged VORTEX evidence. It is read once on a detached task and replaced only
+    /// when its identity, preparation or a tuning action changes. The panel never decodes these
+    /// stores while SwiftUI draws it.
+    @Published private(set) var performanceLabSnapshot: PerformanceLabSnapshot?
+    private var performanceLabSnapshotKey: String?
+    private var performanceLabSnapshotValueKey: String?
+    private var performanceLabSnapshotGeneration = 0
+    private var performanceLabSnapshotRevision = 0
+    private var performanceLabSnapshotTask: Task<Void, Never>?
+    private var performanceLabReadCancellation: PerformanceLabReadCancellation?
+    /// Tests replace the detached store read with a controlled value. Production leaves this nil
+    /// and always reads through `PerformanceLabSnapshot.read`.
+    var performanceLabSnapshotLoader: (@Sendable () async -> PerformanceLabSnapshot)?
+
+    /// Returns the prepared panel data for the current title and preparation state. A changed key
+    /// starts one detached read; nil means that read is still running and the panel draws its
+    /// stable loading rows. Repeated calls for the same key, including every search keystroke,
+    /// reuse the published value instead of touching a store.
+    func cachedPerformanceLabSnapshot(
+        load: (@Sendable () async -> PerformanceLabSnapshot)? = nil
+    ) -> PerformanceLabSnapshot? {
+        let game = selectedGame
+        let cache = currentVXCache
+        let preparation = xboxVXPreparation?.gameID == game?.id ? xboxVXPreparation : nil
+        let cacheApplied = currentVXCacheApplied
+        let log = xboxVX?.gameID == game?.id ? xboxVX?.log : nil
+        let titleID = cache?.identity.titleID ?? game?.titleID
+        let hasXbox = game?.xbox != nil
+        let key = [game?.id ?? "",
+                   cache?.identity.digest ?? "",
+                   cache?.layout.cacheURL.path ?? "",
+                   titleID ?? "",
+                   hasXbox ? "xbox" : "psa",
+                   preparation?.phase.rawValue ?? "",
+                   preparation?.manifest?.fingerprint ?? "",
+                   preparation?.result?.id.uuidString ?? "",
+                   preparation?.prebuild?.id.uuidString ?? "",
+                   cacheApplied.map { $0 ? "applied" : "seeded" } ?? "unknown",
+                   log?.path ?? "",
+                   String(performanceLabSnapshotRevision)].joined(separator: "|")
+        if performanceLabSnapshotKey == key {
+            return performanceLabSnapshotValueKey == key ? performanceLabSnapshot : nil
+        }
+
+        performanceLabSnapshotGeneration &+= 1
+        let generation = performanceLabSnapshotGeneration
+        performanceLabSnapshotTask?.cancel()
+        performanceLabReadCancellation?.cancel()
+        let cancellation = PerformanceLabReadCancellation()
+        performanceLabReadCancellation = cancellation
+        performanceLabSnapshotKey = key
+        // Do not publish nil here: this method is called while SwiftUI draws the category. The
+        // key mismatch already hides the old value; the finished read publishes its replacement.
+        performanceLabSnapshotTask = Task { [weak self] in
+            let snapshot: PerformanceLabSnapshot
+            if let loader = load ?? self?.performanceLabSnapshotLoader {
+                snapshot = await loader()
+            } else {
+                snapshot = await Task.detached(priority: .utility) {
+                    PerformanceLabSnapshot.read(
+                        titleID: titleID, hasXbox: hasXbox, cache: cache,
+                        live: preparation, cacheApplied: cacheApplied, log: log,
+                        isCancelled: { cancellation.isCancelled })
+                }.value
+            }
+            guard let self, self.performanceLabSnapshotGeneration == generation,
+                  self.performanceLabSnapshotKey == key else { return }
+            self.performanceLabSnapshot = snapshot
+            self.performanceLabSnapshotValueKey = key
+            self.performanceLabSnapshotTask = nil
+            if self.performanceLabReadCancellation === cancellation {
+                self.performanceLabReadCancellation = nil
+            }
+            self.restorePerformanceFocusIfNeeded()
+        }
+        return nil
+    }
+
+    /// Starts the one snapshot read when Settings' search field is focused, so the first query
+    /// has data. Selecting the Performance category starts it through its row builder.
+    func prewarmPerformanceLab() {
+        _ = cachedPerformanceLabSnapshot()
+    }
+
+    /// Drops a snapshot made before a run, warm, prebuild, cache move or tuning action changed
+    /// its inputs. The next panel build starts one fresh detached read.
+    func invalidatePerformanceLabSnapshot() {
+        performanceLabSnapshotRevision &+= 1
+        performanceLabSnapshotGeneration &+= 1
+        performanceLabSnapshotKey = nil
+        performanceLabSnapshotValueKey = nil
+        performanceLabSnapshot = nil
+        performanceLabSnapshotTask?.cancel()
+        performanceLabSnapshotTask = nil
+        performanceLabReadCancellation?.cancel()
+        performanceLabReadCancellation = nil
+    }
+
+    /// Returns the cached report for this exact identity, warm result and prebuild record. A
+    /// cache measurement is started off the main actor when the key changes; nil means it is
+    /// still running, and the Performance lab shows a stable placeholder for that turn. Even the
+    /// runtime log's mapped-library tail read happens in the detached job.
+    func cachedVXCacheReport(for cache: VXCacheState, log: URL?,
+                             preparation: VXPreparationSnapshot?,
+                             measure: (@Sendable () async -> VXCacheReport)? = nil) -> VXCacheReport? {
+        let runtimeFingerprint = preparation?.warm?.runtimeFingerprint
+        let preparationFingerprint = preparation.map { snapshot in
+            [snapshot.manifest?.fingerprint ?? "",
+             snapshot.warm?.id.uuidString ?? "",
+             snapshot.prebuild?.id.uuidString ?? ""].joined(separator: ":")
+        } ?? ""
+        let key = [cache.identity.digest,
+                   cache.layout.cacheURL.path,
+                   cache.layout.driverCacheURL.path,
+                   log?.path ?? "",
+                   runtimeFingerprint ?? "",
+                   preparationFingerprint].joined(separator: "|")
+        if vxCacheReportKey == key {
+            return vxCacheReportValueKey == key ? vxCacheReport : nil
+        }
+
+        vxCacheReportGeneration &+= 1
+        let generation = vxCacheReportGeneration
+        vxCacheReportTask?.cancel()
+        vxCacheReportCancellation?.cancel()
+        let cancellation = VXCacheScanCancellation()
+        vxCacheReportCancellation = cancellation
+        // Do not publish nil here: this method is called while SwiftUI draws the row. The new
+        // key alone hides the old report; the finished measurement publishes its replacement.
+        vxCacheReportKey = key
+        let cacheURL = cache.layout.cacheURL
+        let driverURL = cache.layout.driverCacheURL
+        vxCacheReportTask = Task { [weak self] in
+            let report: VXCacheReport
+            if let measure {
+                report = await measure()
+            } else {
+                report = await Task.detached(priority: .utility) {
+                    VXCache.report(cache: cacheURL, driver: driverURL,
+                                   limit: VXCacheRetention.identityBudgetFiles,
+                                   libraryMapped: VXCache.libraryMapped(log: log),
+                                   runtimeFingerprint: runtimeFingerprint,
+                                   isCancelled: { cancellation.isCancelled })
+                }.value
+            }
+            guard let self, self.vxCacheReportGeneration == generation,
+                  self.vxCacheReportKey == key else { return }
+            self.vxCacheReport = report
+            self.vxCacheReportValueKey = key
+            self.vxCacheReportTask = nil
+            if self.vxCacheReportCancellation === cancellation {
+                self.vxCacheReportCancellation = nil
+            }
+        }
+        return nil
+    }
+
+    /// Drops a report made before a warm, prebuild or launch changed the identity's cache. The
+    /// next Performance lab build starts one fresh off-main measurement.
+    func invalidateVXCacheReport() {
+        vxCacheReportGeneration &+= 1
+        vxCacheReportKey = nil
+        vxCacheReportValueKey = nil
+        vxCacheReport = nil
+        vxCacheReportTask?.cancel()
+        vxCacheReportTask = nil
+        vxCacheReportCancellation?.cancel()
+        vxCacheReportCancellation = nil
+    }
+
     /// Counts polls; the process-tree sample runs every third one (about six seconds).
     private var vxPollTick = 0
     /// The run whose report was already settled, so one run joins the evidence once.
@@ -1078,15 +1263,16 @@ final class AppModel: ObservableObject {
     /// Fills the library at once (offscreen previews).
     func preview(games: [Game], root: URL) {
         self.games = games
-        gameRoots = Dictionary(games.map { ($0.id, root) }, uniquingKeysWith: { first, _ in first })
+        let onDisk = games.filter { $0.executable != .native }
+        gameRoots = Dictionary(onDisk.map { ($0.id, root) }, uniquingKeysWith: { first, _ in first })
         // Each folder of the settings: one that is not there shows as not connected.
         libraryFolders = libraryRoots.map { folder in
             let there = FileManager.default.fileExists(atPath: folder.path)
             let prefix = folder.standardizedFileURL.path + "/"
-            return GameLibrary.FolderStatus(url: folder, connected: there, games: there ? games.filter { $0.folder.standardizedFileURL.path.hasPrefix(prefix) }.count : 0)
+            return GameLibrary.FolderStatus(url: folder, connected: there, games: there ? onDisk.filter { $0.folder.standardizedFileURL.path.hasPrefix(prefix) }.count : 0)
         }
-        installedRecords = Dictionary(uniqueKeysWithValues: games.compactMap { game in Installer.record(of: Installer.bundle(for: game, root: root)).map { (game.id, $0) } })
-        for game in games {
+        installedRecords = Dictionary(uniqueKeysWithValues: onDisk.compactMap { game in Installer.record(of: Installer.bundle(for: game, root: root)).map { (game.id, $0) } })
+        for game in onDisk {
             sizes[game.id] = game.decoySizeBytes ?? GameLibrary.size(of: game.folder)
             trophies[game.id] = Trophies.load(game, bundle: Installer.bundle(for: game, root: root), languages: trophyLanguages(game))
             trophiesRead.insert(game.id)
@@ -1607,6 +1793,7 @@ final class AppModel: ObservableObject {
     /// The games folder `game` was found in, whose store holds its unlocked copy: on the game's
     /// own drive, so the copy is an APFS clone and goes with the drive.
     func root(of game: Game) -> URL? {
+        if game.executable == .native { return nil }
         if let root = gameRoots[game.id] { return root }
         let path = game.folder.standardizedFileURL.path
         return libraryRoots.first { path.hasPrefix($0.standardizedFileURL.path + "/") }
@@ -1621,11 +1808,11 @@ final class AppModel: ObservableObject {
     func rescan() {
         let roots = libraryRoots
         guard !roots.isEmpty else {
-            // The last folder removed: the library is empty again.
+            // The last folder removed: only the built-in Elvora title remains in the library.
             libraryMonitor?.stop()
             libraryMonitor = nil
             scanning = false
-            games = []
+            games = [.openRoad]
             gameRoots = [:]
             libraryFolders = []
             installedRecords = [:]
@@ -1668,8 +1855,10 @@ final class AppModel: ObservableObject {
         if libraryFolders != update.folders { libraryFolders = update.folders }
         // A game being uninstalled is not installed, whatever is left of it on the disk.
         let records = (generation == recordsGeneration ? scanned : AppModel.records(of: update.games, roots: update.roots)).filter { removals[$0.key] == nil }
-        // A game being deleted stays out of the library until its files are gone or came back.
-        let found = deletions.isEmpty ? update.games : update.games.filter { deletions[$0.id] == nil }
+        // The built-in Elvora title is always first; a game being deleted stays out of the
+        // library until its files are gone or came back.
+        let scanned = GameLibrary.withBuiltIn(update.games)
+        let found = deletions.isEmpty ? scanned : scanned.filter { deletions[$0.id] == nil }
         let listingChanged = !GameLibrary.sameListing(games, found)
         if records.mapValues(\.toolkit) != installedRecords.mapValues(\.toolkit) || records.mapValues(\.date) != installedRecords.mapValues(\.date) {
             installedRecords = records
@@ -1747,6 +1936,8 @@ final class AppModel: ObservableObject {
     func measureSelected() {
         // While a held direction moves the selection, once it rests (selectionMoved).
         guard let game = selectedGame, backdropID == nil else { return }
+        // The built-in title has no folder on disk to measure or read trophies from.
+        if game.executable == .native { return }
         readSelectedTrophies()
         guard sizes[game.id] == nil, sizeWalk == nil else { return }
         if let decoySize = game.decoySizeBytes {
@@ -1808,6 +1999,8 @@ final class AppModel: ObservableObject {
     func state(of game: Game) -> GameState {
         if starting?.id == game.id { return .starting }
         if running?.game.id == game.id { return stopping ? .stopping : .running }
+        // The built-in Rust title ships with the launcher and is always ready to play.
+        if game.executable == .native { return .installed(outdated: false) }
         // An Xbox Series title is shown as what it is: found, identified, not startable yet.
         if game.executable == .xbox { return .xbox }
         if let (step, fraction) = progress[game.id] { return .installing(step: step, fraction: fraction) }
@@ -2690,6 +2883,11 @@ final class AppModel: ObservableObject {
     func primaryAction(_ game: Game) {
         welcomeSelected = false
         if familyPrimaryAction(game) { return }
+        if game.executable == .native {
+            if running?.game.id == game.id { giveGameFront() }
+            else if starting?.id != game.id { startOpenRoad(game) }
+            return
+        }
         switch state(of: game) {
         case .installed:
             // A copy made by another engine is rebuilt on the way (play); a game someone the
@@ -2732,6 +2930,7 @@ final class AppModel: ObservableObject {
     /// is (it was just rebuilt, it joins a host on that very engine, or the user chose to).
     func play(_ game: Game, trace: Bool = false, once: [String: String] = [:], asItIs: Bool = false) {
         guard game.isDecoy == false else { return previewDecoy(game) }
+        if game.executable == .native { return startOpenRoad(game) }
         guard root(of: game) != nil, starting == nil, running == nil, syncing == nil, fontWait == nil else { return }
         if !asItIs, needsRebuild(game) {
             return rebuildFirst(game) { [weak self] in self?.play(game, trace: trace, once: once, asItIs: true) }
@@ -2814,6 +3013,55 @@ final class AppModel: ObservableObject {
                     self.sessionStart = Date()
                     self.familyGameStarted()
                     self.watchTrophies(game)
+                    self.watchFonts(game)
+                    self.watchForExit(of: app.processIdentifier)
+                    self.watchForWindow(of: app)
+                } else {
+                    self.startCover = nil
+                    self.startingProcessPID = nil
+                    self.startingExecutablePrefix = nil
+                    self.startingProcessWatch?.cancel()
+                    withAnimation(Motion.overlay) { self.starting = nil }
+                    self.show(T.text(.startFailed) + (error.map { ": " + $0.localizedDescription } ?? ""), symbol: "exclamationmark.triangle.fill")
+                }
+            }
+        }
+    }
+
+    /// Starts the built-in Rust title through its small app bundle so macOS returns a normal
+    /// `NSRunningApplication`: the existing start, front, stop and exit-watch paths work as they
+    /// do for converted games, with no Wine, VIctory or game dump involved.
+    private func startOpenRoad(_ game: Game) {
+        guard starting == nil, running == nil, syncing == nil, fontWait == nil else { return }
+        let bundle: URL
+        do {
+            bundle = try OpenRoadGame.launchBundle()
+        } catch {
+            show(T.text(.startFailed) + ": \\(error.localizedDescription)", symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.createsNewApplicationInstance = false
+        Sounds.shared.play(.select)
+        preferences.lastPlayed[game.id] = Date()
+        markStart(of: game, traced: false)
+        withAnimation(Motion.overlay) { starting = game }
+        startingProcessPID = nil
+        startingExecutablePrefix = bundle.standardizedFileURL.path + "/Contents/MacOS/"
+        trackStartingProcess(game: game, bundle: bundle)
+        NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { app, error in
+            Task { @MainActor in
+                guard self.starting?.id == game.id else {
+                    app?.forceTerminate()
+                    return
+                }
+                if let app {
+                    self.startCover?.began = Date()
+                    self.running = (game, app)
+                    self.lastSessions[game.id]?.pid = app.processIdentifier
+                    self.sessionStart = Date()
+                    self.familyGameStarted()
                     self.watchFonts(game)
                     self.watchForExit(of: app.processIdentifier)
                     self.watchForWindow(of: app)
@@ -4132,6 +4380,13 @@ final class AppModel: ObservableObject {
             settingsQuery = ""
             settingsSearchFocused = false
             settingsTyping = false
+            // A game may have written the cache since the last visit; measure again when the
+            // Performance lab is next selected rather than showing a stale size.
+            invalidateVXCacheReport()
+            // Drop the last visit's Performance data. Its read starts only when the category is
+            // selected or its search field is focused, so opening Settings stays light.
+            invalidatePerformanceLabSnapshot()
+            pendingPerformanceFocus = false
         }
         panelCategory = 0
         panelRow = 0
@@ -4183,6 +4438,10 @@ final class AppModel: ObservableObject {
         }
         // The native diagnostic maps an Xbox image; running both would fight over the title
         // and its Wine prefix, even when they are different titles.
+        if let active = running?.game ?? starting {
+            show(T.format(.gameCloseFirst, active.name), symbol: "xmark.app")
+            return
+        }
         if xboxArcane?.isInspecting == true {
             show(T.text(.xboxVXDiagnosticRunning), symbol: "exclamationmark.triangle.fill")
             return
@@ -4349,6 +4608,10 @@ final class AppModel: ObservableObject {
     /// Removes the live session but keeps its last report visible, so the panel does not go blank.
     private func finishVX(id: String, status: VXPlay.Status, session: VXPlay.Session) {
         guard xboxVX?.gameID == id else { return }
+        // The run may have added shader and pipeline files; measure the identity again when the
+        // Performance lab is next shown.
+        invalidateVXCacheReport()
+        invalidatePerformanceLabSnapshot()
         stopVXPerformanceOverlay()
         finishVXCapture()
         stopVXPressureWatch()
@@ -4358,8 +4621,22 @@ final class AppModel: ObservableObject {
         xboxVXTask = nil
         xboxVXStatusTask = nil
         xboxVX?.phase = .stopped
-        xboxVX?.status = status.titleExit.map { T.format(.xboxVXTitleExited, $0) }
-            ?? T.text(.xboxPlayStopped)
+        if let failure = status.gpuFailure {
+            let message: String
+            switch failure {
+            case .outOfMemory:
+                message = T.format(.xboxVXGPUFailed, session.plan.performance.memoryGB)
+            case .stoppedQueue:
+                message = T.text(.xboxVXGPUStopped)
+            }
+            xboxVX?.status = message
+            // The panel may be closed when the runtime dies. A toast makes the reason visible
+            // from the library instead of leaving a black-screen quit unexplained.
+            show(message, symbol: "exclamationmark.triangle.fill")
+        } else {
+            xboxVX?.status = status.titleExit.map { T.format(.xboxVXTitleExited, $0) }
+                ?? T.text(.xboxPlayStopped)
+        }
         let output = status.tail.suffix(12).joined(separator: "\n")
         if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { xboxVX?.output = output }
     }
@@ -4540,6 +4817,9 @@ final class AppModel: ObservableObject {
                                                                 result: prepared)
                 }
                 self.refreshVXPreparationProgress(gameID: id)
+                // The run has just written tuning and evidence; the next Performance build must
+                // read the new snapshot, not the one prepared before the run settled.
+                self.invalidatePerformanceLabSnapshot()
             }
         }
     }
@@ -4602,6 +4882,7 @@ final class AppModel: ObservableObject {
                        : "Memory pressure: the pipeline-ahead pause marker could not be written; the next VORTEX launch keeps more memory free.",
                        symbol: "memorychip")
             self.xboxVX?.tuning = state.summary(titleID: self.xboxVX?.gameID)
+            self.invalidatePerformanceLabSnapshot()
         }
         source.resume()
         vxPressure = source
@@ -4726,6 +5007,8 @@ final class AppModel: ObservableObject {
             } else {
                 show("No VORTEX cache exists yet for this identity.", symbol: "archivebox")
             }
+            invalidateVXCacheReport()
+            invalidatePerformanceLabSnapshot()
         } catch {
             show("The VORTEX cache was not moved: \(error.localizedDescription)",
                  symbol: "exclamationmark.triangle.fill")
@@ -4932,6 +5215,7 @@ final class AppModel: ObservableObject {
     }
 
     func closeOverlay() {
+        pendingPerformanceFocus = false
         xboxReportTask?.cancel()
         xboxReportRun?.cancel()
         xboxReportRun = nil

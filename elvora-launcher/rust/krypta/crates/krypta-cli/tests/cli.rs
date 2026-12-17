@@ -75,6 +75,33 @@ fn hash_prints_a_sha256() {
 }
 
 #[test]
+fn shader_command_reports_a_synthetic_dxbc() {
+    let root = scratch("shader");
+    let path = root.join("shader.dxbc");
+    let mut bytes = vec![0u8; 32];
+    bytes[..4].copy_from_slice(b"DXBC");
+    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    bytes[24..28].copy_from_slice(&56u32.to_le_bytes());
+    bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&36u32.to_le_bytes());
+    bytes.extend_from_slice(b"DXIL");
+    bytes.extend_from_slice(&12u32.to_le_bytes());
+    bytes.extend_from_slice(b"0123456789ab");
+    std::fs::write(&path, bytes).unwrap();
+    let output = krypta()
+        .arg("shader")
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["format"], "DXBC");
+    assert_eq!(value["dxbc"]["has_dxil"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn scan_json_is_deterministic_and_counts_unknowns() {
     let root = scratch("scan");
     std::fs::write(root.join("a.xml"), b"<?xml version=\"1.0\"?><a/>").unwrap();

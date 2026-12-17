@@ -91,6 +91,7 @@ func executableName(_ executable: Game.Executable) -> String {
     case .container: return "self"
     case .unreadable: return "unreadable"
     case .xbox: return "xbox"
+    case .native: return "native"
     }
 }
 
@@ -103,7 +104,7 @@ func gameObject(_ game: Game, root: URL, detailed: Bool = false) -> [String: Any
         "version": game.version,
         "folder": game.folder.path,
         "executable": executableName(game.executable),
-        "platform": game.executable == .xbox ? "xbox" : "ps5",
+        "platform": game.executable == .native ? "native" : (game.executable == .xbox ? "xbox" : "ps5"),
         "state": install.state,
         "installed": install.installed,
         "outdated": install.outdated,
@@ -698,7 +699,10 @@ func diagnosticGame(_ game: Game, root: URL) -> [String: Any] {
     if game.executable == .xbox { blockers.append("Xbox play is the GUI's VORTEX path, not this PS5 compatibility check.") }
     if game.isDecoy { blockers.append("Decoy build: no game executable.") }
     if !install.installed && game.executable != .xbox && !game.isDecoy { blockers.append("Not installed; the game must be unlocked before launch.") }
+    let status = CompatibilityStatus.fromStaticChecks(blockers: blockers)
     object["compatibility"] = ["execution": game.executable == .xbox ? "gui_vx" : install.installed ? "launch_available" : "install_first",
+                                "compatible": false, "tested": false,
+                                "status": status.rawValue, "status_label": status.label,
                                 "blockers": blockers]
     return object
 }

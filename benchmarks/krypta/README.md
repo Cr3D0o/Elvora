@@ -442,10 +442,13 @@ benchmarks/krypta/run-baseline.sh --light
 ```
 
 Extraction-only mode compares the 21,918-file extraction with both tools, asserts the preserved
-fingerprint, and never invokes the external Toolkit:
+fingerprint, and never invokes the external Toolkit. A single harness run uses `xbox-first` by
+default; for paired measurements use `recheck.py`, which alternates the order. To force one order,
+set `EXTRACT_ORDER=krypta-first`.
 
 ```sh
 benchmarks/krypta/run-baseline.sh --extract --json
+python3 benchmarks/krypta/recheck.py --pairs 4 --out /tmp/krypta-recheck.json
 ```
 
 Full mode adds both PS5 relink cases to the extraction check. It is intentionally opt-in because
@@ -483,12 +486,21 @@ mounted volume.
 - **One machine, few runs.** These figures are not universal, and cold/warm is not a controlled
   storage benchmark. The PvZ relink and RPF extraction runs have noticeable run-to-run wall-time
   and RSS variation.
-- **KRYPTA extraction has parity; its speed result is a one-machine observation.** The
-  one-pass change reduced the extraction-only median to 5.19 s versus 9.41 s for `xbox-extract`
-  (about 1.8×) across eight paired runs; two later under-load pairs measured about 1.6×. Peak RSS
-  crossed over and this is one machine. No stable speedup, lower-memory result or 2× claim is
-  made. The scan increment measured 0.99–1.11× on the PvZ folder and 0.95–1.07× on the GTA VI
-  `Game` folder.
+- **KRYPTA extraction has parity; its speed result is a one-machine observation.** The bounded
+  one-pass recheck measured **2.01×** faster with **1.91×** lower median peak RSS across four
+  alternating-order pairs on one archive, with exact tree/manifest parity. Pair speedups ranged
+  from 1.72× to 2.11×. Earlier eight-pair runs measured about 1.8×, and two under-load pairs
+  about 1.6×. A fixed-order pass and a reverse-order check showed the first tool gets a cache
+  advantage; the preserved batch now alternates the order. The scan increment measured
+  0.99–1.11× on the PvZ folder and 0.95–1.07× on the GTA VI `Game` folder. These are observations,
+  not universal claims for every archive, filesystem state or machine.
+- **2026-12-10 bounded one-pass recheck.** Four sequential pairs with the one-pass producer
+  queue bounded to 16 resources and the writer queue bounded to 4 measured medians of 7.34 s /
+  445,890,560 B for `xbox-extract` and 3.65 s / 232,882,176 B for KRYPTA (2.01× faster, 1.91×
+  lower median peak RSS). The pairs alternate which tool runs first; pair speedups ranged from
+  1.72× to 2.11×. Every pair matched the preserved 21,918-file fingerprint. This is one archive
+  and four runs, not a universal speed or memory claim. The raw record is build-pinned in
+  [`results/2026-12-10-bounded-pipeline.json`](results/2026-12-10-bounded-pipeline.json).
 - **No GUI launch.** These measurements exercise command-line tools only.
 
 The preserved JSON is in [`results/`](results/); provenance is described in

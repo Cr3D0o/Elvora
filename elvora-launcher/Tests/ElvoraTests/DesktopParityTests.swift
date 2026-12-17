@@ -14,6 +14,15 @@ final class DesktopParityTests: XCTestCase {
         return try XCTUnwrap(model.panelCategories().first { $0.id == category }, "no category \(category)").rows
     }
 
+    /// The panel's store read, done here so these synchronous layout tests can build rows from
+    /// temporary stores instead of the profile on this Mac.
+    func labSnapshot(_ store: PerformanceStore, titleID: String? = nil) -> PerformanceLabSnapshot {
+        PerformanceLabSnapshot.read(
+            titleID: titleID, hasXbox: false, cache: nil, live: nil, cacheApplied: nil, log: nil,
+            performanceStore: store, tuningStore: VXTuningStore(folder: store.folder),
+            evidenceArchive: VXEvidenceArchive(folder: store.folder.appendingPathComponent("vx-evidence", isDirectory: true)))
+    }
+
     func testTheLauncherVolumeIsOverTheSoundsAndTheMusic() throws {
         let model = try LauncherFixture.model { $0.sounds = true }
         let behaviour = try rows(model, "behaviour")
@@ -116,7 +125,7 @@ final class DesktopParityTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("Elvora-performance-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let rows = model.performanceRows(store: PerformanceStore(folder: folder))
+        let rows = model.performanceRows(labSnapshot(PerformanceStore(folder: folder)))
                 XCTAssertEqual(rows.map(\.id), ["performance-section", "performance-real", "performance-arcane", "performance-vx", "performance-vx-cache", "performance-models", "performance-gates", "performance-vx-tuning", "performance-vx-mode", "performance-vx-scene", "performance-vx-warmup", "performance-vx-lever", "performance-vx-pipeline-ahead", "performance-vx-lowdetail", "performance-vx-ladder", "performance-vx-governor", "performance-vx-ceiling", "performance-vx-reset", "performance-protocol"])
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("None recorded"))
         XCTAssertTrue(try row(rows, "performance-arcane").title.contains("ARCANE"))
@@ -138,7 +147,7 @@ final class DesktopParityTests: XCTestCase {
             source: .realOther, provenance: provenance)
         capture.record(atSeconds: 10, cpuPercent: 50, residentMB: 2_000)
         try store.save(capture.makeRun(warmupSeconds: 5, notes: "host only"))
-        let rows = model.performanceRows(store: store)
+        let rows = model.performanceRows(labSnapshot(store))
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-real").detail).contains("partial VORTEX host capture"))
         XCTAssertTrue(try XCTUnwrap(row(rows, "performance-gates").detail).contains("50 techniques"))
     }
@@ -161,7 +170,7 @@ final class DesktopParityTests: XCTestCase {
                                              source: .realGTAVI, samples: samples, provenance: provenance))
             }
         }
-        let rows = model.performanceRows(store: store)
+        let rows = model.performanceRows(labSnapshot(store))
         let comparison = try row(rows, "performance-comparison")
         XCTAssertTrue(try XCTUnwrap(comparison.detail).contains("baseline"))
         guard case .info(let verdict) = comparison.kind else { return XCTFail("not an evidence verdict") }

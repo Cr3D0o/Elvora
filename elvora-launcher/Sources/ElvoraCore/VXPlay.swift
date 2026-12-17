@@ -92,11 +92,33 @@ public enum VXPlay {
     }
 
     /// Which side of the VORTEX A/B a run is on: the checkout's own defaults, or the candidate profile.
-    /// The candidate remains unproven until a real GTA VI comparison is recorded; `.checkout` is
-    /// the default so an unmeasured profile is never applied by accident.
+    /// The candidate remains unproven for frame rate until a real GTA VI comparison is recorded.
+    /// One exception is a memory-safety default: GTA VI on an 8 GB Mac starts on the 8 GB ladder,
+    /// because the checkout profile's 64 MB texture heaps ran the machine into swap before the
+    /// world loaded. An explicit checkout choice still wins.
     public enum PerformanceMode: String, Codable, CaseIterable, Sendable {
         case optimised
         case checkout
+    }
+
+    /// The side a launch takes when neither the environment nor the stored setting names one.
+    /// Only GTA VI on 8 GB changes from the untouched checkout; other titles and larger Macs
+    /// keep the measured baseline. This is a memory-safety choice, not a frame-rate claim.
+    public static func defaultPerformanceMode(titleID: String?, memory: UInt64) -> PerformanceMode {
+        if selectsOnlyPlayer(titleID: titleID), memory <= UInt64(8) * 1024 * 1024 * 1024 {
+            return .optimised
+        }
+        return .checkout
+    }
+
+    /// A non-blocking warning for the one measured case that cannot fit: GTA VI on an 8 GB Mac
+    /// reached a 13.8 GB footprint and a Metal out-of-memory stop. Readiness still lets the user
+    /// try; the row says what to expect instead of discovering it after a black screen.
+    public static func memoryWarning(titleID: String?, memory: UInt64) -> String? {
+        guard selectsOnlyPlayer(titleID: titleID),
+              memory <= UInt64(8) * 1024 * 1024 * 1024 else { return nil }
+        let gb = max(1, Int(memory / (1 << 30)))
+        return "This Mac has \(gb) GB of memory. GTA VI's runtime is documented for 16 GB or more, so it may stop after a black screen."
     }
 
     /// The launch profile the launcher applies on top of the checkout. Everything here is a
@@ -160,12 +182,16 @@ public enum VXPlay {
         public var titleDLLs: [String] = []
         public var missingDLLs: [String] = []
         public var titleExit: String?
+        /// The runtime's host GPU failed. The title then exits without its own exit line, so a
+        /// plain "session stopped" report would hide the cause.
+        public var gpuFailure: VXGPUFailure?
         public var tail: [String] = []
 
         /// `GPU d3d12`, when the runtime named a backend.
         private var gpuLabel: String { host.map { "GPU \($0)" } ?? "" }
 
         public var summary: String {
+            if let gpuFailure { return gpuFailure.summary }
             if let titleExit {
                 let gpu = gpuLabel.isEmpty ? "" : " \(gpuLabel)."
                 return "The title exited (\(titleExit)).\(gpu)"
@@ -525,7 +551,11 @@ public enum VXPlay {
                   !hasMouseRuntime(root: root, fileManager: manager) else { return nil }
             return runtime.detail
         }()
-        return Readiness(items: items, cache: cacheContext, warning: runtimeWarning)
+        let lowMemoryWarning = memoryWarning(
+            titleID: titleID,
+            memory: physicalMemory ?? ProcessInfo.processInfo.physicalMemory)
+        let warning = [runtimeWarning, lowMemoryWarning].compactMap { $0 }.joined(separator: "\n")
+        return Readiness(items: items, cache: cacheContext, warning: warning.isEmpty ? nil : warning)
     }
 
     /// The vendored checkout beside this package: a launch-root fallback when no external
@@ -661,13 +691,19 @@ public enum VXPlay {
             // the five-run A/B without editing the environment. The environment still wins.
             mode = parsed
         } else {
-            // Until a real GTA VI A/B proves the candidate profile, VORTEX starts on the untouched
-            // checkout. The candidate is opt-in, not an assumed improvement.
-            mode = .checkout
+            // GTA VI on 8 GB cannot hold the checkout's texture profile through the world load;
+            // use the documented memory ladder there. Every other launch and every explicit
+            // checkout choice keeps the untouched baseline for a comparable A/B.
+            mode = defaultPerformanceMode(titleID: titleID, memory: memory)
         }
+        // GTA VI's normal optimised launch always uses the measured low-detail set. Checkout
+        // stays the untouched A/B baseline, and a selected single lever is not mixed with it.
+        let lowDetail = lowDetailEnabled(mode: mode, titleID: titleID, state: tuning,
+                                         environment: environment, lever: lever)
         var performance = try applyPerformance(profile: profile, console: console, memory: memory,
                                                wine: wine, environment: &environment, mode: mode,
-                                               state: tuning, fileManager: manager, lever: lever)
+                                               state: tuning, lowDetail: lowDetail,
+                                               fileManager: manager, lever: lever)
         // The selected runtime was verified against the same host before it was chosen. Only a
         // verified record may hand victory.sh the skip-build and target-directory switches.
         environment.removeValue(forKey: VXPlay.runtimeSkipBuildKey)
@@ -1050,6 +1086,10 @@ public enum VXPlay {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             for name in names where !status.missingDLLs.contains(name) { status.missingDLLs.append(name) }
+        } else if let failure = VXGPUFailure(logText: trimmed) {
+            // The out-of-memory line is the cause; the later "host queue stopped" line is its
+            // consequence. Keep the cause when both appear.
+            if failure == .outOfMemory || status.gpuFailure == nil { status.gpuFailure = failure }
         } else if trimmed.hasPrefix("title exited with ") {
             status.titleExit = String(trimmed.dropFirst("title exited with ".count))
         } else if status.titleExit == nil, let exit = exitCode(in: trimmed) {
@@ -1282,12 +1322,25 @@ public enum VXPlay {
         return (Int(lower[lower.index(after: bIndex)...].prefix { $0.isNumber }) ?? 0) >= 3
     }
 
+    /// The effective low-detail policy for one launch. GTA VI's normal optimised launch always
+    /// uses the measured set; checkout stays the untouched A/B baseline, and a selected single
+    /// lever is not mixed with it. Other titles opt in through the toggle or `VX_LOW_DETAIL=1`.
+    private static func lowDetailEnabled(mode: PerformanceMode, titleID: String?,
+                                         state: VXTuningState, environment: [String: String],
+                                         lever: VXMemoryLever?) -> Bool {
+        guard mode == .optimised else { return false }
+        let forced = selectsOnlyPlayer(titleID: titleID)
+            && lever == nil && state.selectedLever == nil
+        return forced || state.lowDetail || environment["VX_LOW_DETAIL"] == "1"
+    }
+
     /// Applies the launcher's performance profile as environment variables. The checkout's own
     /// set remains the base; values already in the caller's environment win. The GPU budget is a
     /// conservative cap for the host GPU heaps, not a measured prediction for the title.
     private static func applyPerformance(profile: String, console: String, memory: UInt64,
                                          wine: URL, environment: inout [String: String],
                                          mode: PerformanceMode, state: VXTuningState,
+                                         lowDetail: Bool,
                                          fileManager: FileManager,
                                          lever: VXMemoryLever? = nil) throws -> Performance {
         let memoryGB = max(1, Int(memory / (1 << 30)))
@@ -1355,7 +1408,6 @@ public enum VXPlay {
         // The 8 GB ladder: smaller texture heaps that empty whole, no empty heap kept, unused
         // host copies given up after 30 s, the 420 MiB shader arena, the written-pipeline cache
         // and pipelines started when set. A value the caller set wins over every one of these.
-        let lowDetail = state.lowDetail || environment["VX_LOW_DETAIL"] == "1"
         let tuning = VXTuning.automatic(memoryGB: memoryGB, state: state,
                                         lowDetail: lowDetail, lever: lever)
         for (key, value) in tuning.environment { setIfUnset(key, value) }

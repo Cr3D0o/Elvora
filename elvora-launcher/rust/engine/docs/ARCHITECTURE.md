@@ -42,8 +42,8 @@ avoids tying compatibility to `dlopen` and host symbol namespaces.
 ### Native arm64
 
 Guest x86-64 is translated to AArch64. Rosetta is only an optional differential-test oracle, never
-the shipping architecture. The correctness interpreter is the reference; the JIT will implement
-the same `CpuBackend` contract.
+the shipping architecture. The correctness interpreter is the reference. The Part 4 JIT is an
+opt-in layer beside it and does not replace the `CpuBackend` contract yet.
 
 ### Guest memory
 
@@ -56,8 +56,12 @@ are later layers. The engine never assumes a fixed macOS address is free; it res
 `arcane-platform` owns the platform contracts:
 
 - `fs::GameRoot`: read-only, canonical containment and symlink escape rejection.
-- `gpu::GpuBackend`: reference software clear/triangle and a readable RGBA frame; Metal/wgpu
-  presenter later.
+- `gpu::GpuBackend`: reference software clear/triangle and a readable RGBA frame. On macOS,
+  `MetalBackend` also owns the real `MTLDevice`, and `MetalFrameRenderer` reuses one offscreen
+  target, two buffers and one queue. There is no presenter or wgpu backend yet.
+- `shader_cache`: versioned shader identity, SHA-256 key, atomic disk entries, integrity checking,
+  eviction and corruption recovery. The Metal compute path uses it for translated MSL; persistent
+  compiled binary archives are disabled because the writer crashes this host.
 - `audio::AudioMixer`: bounded sample queue with drop accounting; CoreAudio callback later.
 - `input::PadState`: deterministic button/stick/trigger merging and clamping; HID/remote backends
   later.
@@ -67,10 +71,15 @@ controller. They do not claim PS5 hardware semantics.
 
 ### Graphics and shaders
 
-The AGC/PM4 command processor and RDNA shader translation are the long pole. Start with a Metal
-presenter and deterministic command/state tests; do not promise a playable commercial title before
-resource aliasing, synchronization and shader numerics have tests. Vulkan/KosmicKrisp is a later
-backend option, not a shortcut around the command processor.
+The AGC/PM4 command processor and RDNA shader translation are the long pole. The runtime currently
+uses `SoftwareGpu`; the Metal layer is an offscreen primitive/probe path. Part 9 adds a reusable
+1-target/2-buffer/1-queue frame path, safe submit/wait ownership and a readback-free completion
+path. It also removes native Metal work from empty D3D12 submissions. It does not add a presenter,
+a swap chain or command-list lowering. Part 10 adds shader identity, cache reuse and translated-MSL
+persistence, but no presenter. Part 11 still needs a Metal presenter and deterministic command/state
+tests; do not promise a playable commercial title before resource aliasing,
+synchronization and shader numerics have tests. Vulkan/KosmicKrisp is a later backend option, not a
+shortcut around the command processor.
 
 ### HLE
 
@@ -94,7 +103,7 @@ sources; unknown behavior remains unknown.
 | `arcane-elf` | bounded ELF64, PS5 imports, RELA/JMPREL |
 | `arcane-mem` | reserved guest arena and checked protections |
 | `arcane-loader` | PT_LOAD/BSS, entry/protection validation, import extraction/binding |
-| `arcane-cpu` | interpreter, stack/call/ret, host token dispatch |
+| `arcane-cpu` | interpreter, decoder, ARM64 translator, opt-in JIT |
 | `arcane-hle` | exact import registry and HLE installation |
 | `arcane-platform` | filesystem, software GPU, audio, input |
 | `arcane-runtime` | image/session orchestration and frame production |
@@ -103,6 +112,47 @@ sources; unknown behavior remains unknown.
 | `arcane-victory` | client for the separate GPL-3.0-or-later `victory-bridge` process; links no VIctory code |
 | `arcane` | `ARCANE` executable |
 | `arcane-inspect`, `arcane-run` | development probes |
+
+The public x86-64 decoder and instruction IR live in `arcane-cpu::x86`. Coverage, diagnostics,
+tests and the decoder baseline are in [x86-decoder.md](x86-decoder.md). It is not yet wired into
+the interpreter's execution path.
+
+The scalar x86-64 to ARM64 backend lives in `arcane-cpu::arm64`. It consumes that IR and emits
+AAPCS64 basic blocks. Coverage and the generated-code ABI are in
+[x86-to-arm64.md](x86-to-arm64.md).
+
+The Part 4 dynamic JIT lives in `arcane-cpu::jit`. It decodes blocks with Part 2, executes cold
+blocks in the interpreter until a hotness threshold, translates hot blocks with Part 3 and the
+Part 6 optimiser, publishes immutable RX pages, and dispatches Next/Jump/Call/Return with budgets.
+The Part 5 persistent cache stores only verified translations in a bounded, versioned on-disk
+namespace and restores them before decode/translation on a later launch. The cache still publishes
+through the RX page path; it never executes file bytes directly. All layers are opt-in and are
+**not** wired into `Engine::run`; the existing compatibility pipeline is unchanged. Part 6 adds safe
+local peepholes, liveness-based prologue/epilogue and direct guest-register lowering; the
+unoptimised `translate` path remains the differential reference. Executable-memory rules,
+validation, measurements and limitations are in [jit.md](jit.md); cache format, identity, eviction
+and integrity rules are in [jit-cache.md](jit-cache.md); optimisation coverage and before/after
+numbers are in [part6-optimisation.md](part6-optimisation.md); the Part 7 fixed translation pool,
+parallel batch publication and executable-page leases are in
+[part7-concurrency.md](part7-concurrency.md). Part 8 adds the tested SSE/SSE2 and AVX subset, the
+q8..q23 vector mapping, lazy vector-register caching and SIMD benchmark evidence in
+[part8-simd.md](part8-simd.md). Part 9 audits the graphics boundary, reuses the offscreen Metal
+frame resources, removes empty D3D12 submissions and measures synthetic frame latency in
+[part9-graphics.md](part9-graphics.md). Part 10 adds the shader identity/cache layer, per-key
+compile deduplication, bounded async compilation and translated-MSL persistence in
+[part10-shaders.md](part10-shaders.md). The Metal binary-archive writer is disabled because it
+crashes this host. Part 11 adds labelled frame-time statistics, evidence-based bottleneck diagnosis,
+opt-in JIT phase timing, null-by-default unavailable GPU metrics and the `arcane profile` JSON/human
+report family in [part11-performance.md](part11-performance.md). Its frame and JIT suites are
+synthetic; it does not measure a presented game frame or a Rosetta-equivalent run. Part 12 adds native
+`BSWAP` lowering, a default interpreter fallback for hot blocks that the ARM64 backend rejects,
+exact unsupported-instruction context, and the family-level `arcane cpu-coverage` matrix in
+[part12-compatibility.md](part12-compatibility.md). Part 13 adds an opt-in adaptive
+profile-guided JIT layer with bounded hot-path profiles, Levels 0–3, a straight-line Level 3
+superblock, staged page replacement, cooldowns and maintenance budgets in
+[part13-adaptive.md](part13-adaptive.md). It has no game dump or trace. The JIT is still not wired
+into a graphics submission or game path, and full SSE3/SSE4/AVX2 parity, a presented game frame and
+game measurements remain outside the current boundary.
 
 ## Milestones and exit criteria
 
@@ -121,6 +171,15 @@ relocations. It does not map a PE, execute x86-64, or provide GDK/D3D12.X servic
 2. **Graphics/shader fidelity.** AGC/PM4, resource aliasing, synchronization and RDNA numeric
    behavior dominate.
 3. **CPU translation correctness.** TSO, SSE/AVX, x87, faults, TLS, fibers and self-modifying code.
-4. **macOS address space and JIT entitlements.** Reserve, probe and sign deliberately.
+4. **macOS address space and JIT entitlements.** Reserve, probe and sign deliberately. The Part 4
+   JIT uses anonymous RX pages in tests; a hardened signed launcher still needs an entitlement
+   probe and an interpreter fallback (`docs/jit.md`). The Part 5 cache is not a substitute for that
+   probe: it supplies verified bytes, and publication can still fail (`docs/jit-cache.md`). The
+   Part 7 page lease prevents reclamation during a call, but it does not grant a JIT entitlement.
 5. **Rosetta is temporary.** Keep it out of the shipping path.
-6. **Performance is unproven.** Measure against the old engine on identical hardware/title.
+6. **Performance is unproven.** Measure against the old engine on identical hardware/title. The
+   Part 5 cache has synthetic block measurements only. Part 9 has synthetic offscreen Metal probe
+   measurements only. Part 10 has synthetic compute-shader compile and cache measurements only; it
+   has no presented frame, game FPS, 1%-low, shader-stutter or GPU-utilisation measurement yet.
+   Part 11 has synthetic offscreen frame and JIT profiles only; Part 13 has a synthetic adaptive
+   level benchmark only. Neither reports game FPS, per-frame game lows or a Rosetta comparison.

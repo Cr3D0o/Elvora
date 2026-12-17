@@ -223,6 +223,7 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
         &mut self,
         at: u64,
         limit: u64,
+        max_inflated: u64,
         capture: bool,
         bytes: &mut Vec<u8>,
     ) -> Result<Option<(u64, u64, &'static str)>, ReadError> {
@@ -269,7 +270,7 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
                     if produced == 0 && consumed == 0 {
                         return Ok(None);
                     }
-                    if decompressor.total_out() > MAX_INFLATED {
+                    if decompressor.total_out() > max_inflated {
                         return Ok(None);
                     }
                     from += consumed;
@@ -363,10 +364,23 @@ pub fn carve<S: Read + Seek>(
     header: &Header,
     max_bytes: u64,
 ) -> Result<Carve, ReadError> {
+    carve_bounded(reader, header, max_bytes, MAX_INFLATED)
+}
+
+/// Like [`carve`], but a single zlib stream that inflates past `max_stream_inflated` is skipped.
+/// This keeps a diagnostic probe within a fixed memory and CPU bound even when a payload contains
+/// a stream that claims a very large output.
+pub fn carve_bounded<S: Read + Seek>(
+    reader: &mut BinaryReader<S>,
+    header: &Header,
+    max_bytes: u64,
+    max_stream_inflated: u64,
+) -> Result<Carve, ReadError> {
     carve_inner(
         reader,
         header,
         max_bytes,
+        max_stream_inflated,
         false,
         &mut |_, _| {},
         &mut || None,
@@ -386,9 +400,15 @@ where
     S: Read + Seek,
     F: FnMut(Stream, Vec<u8>),
 {
-    carve_inner(reader, header, max_bytes, true, &mut on_stream, &mut || {
-        None
-    })
+    carve_inner(
+        reader,
+        header,
+        max_bytes,
+        MAX_INFLATED,
+        true,
+        &mut on_stream,
+        &mut || None,
+    )
 }
 
 /// Like [`carve_with`], but reuses buffers returned by `recycle`. A one-pass extractor can hand
@@ -410,6 +430,7 @@ where
         reader,
         header,
         max_bytes,
+        MAX_INFLATED,
         true,
         &mut on_stream,
         &mut recycle,
@@ -420,6 +441,7 @@ fn carve_inner<S, F, R>(
     reader: &mut BinaryReader<S>,
     header: &Header,
     max_bytes: u64,
+    max_stream_inflated: u64,
     capture: bool,
     on_stream: &mut F,
     recycle: &mut R,
@@ -465,8 +487,13 @@ where
         } else {
             Vec::new()
         };
-        let Some((stored, inflated, kind)) =
-            scanner.stream_at(candidate, scan_end, capture, &mut bytes)?
+        let Some((stored, inflated, kind)) = scanner.stream_at(
+            candidate,
+            scan_end,
+            max_stream_inflated,
+            capture,
+            &mut bytes,
+        )?
         else {
             if capture {
                 spare = Some(bytes);

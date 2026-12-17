@@ -37,6 +37,8 @@ usage: benchmarks/krypta/run-baseline.sh [--light|--extract|--full] [--json] [--
   --light   scan data.rpf, plus KRYPTA scan when its binary exists (default)
   --extract compare RPF9 extraction with both tools; no external Toolkit needed
   --full    extract data.rpf and also run both PS5 relink cases
+  EXTRACT_ORDER=xbox-first|krypta-first controls which extractor runs first in --extract/--full
+            (default: xbox-first; recheck.py alternates this across pairs)
   --json    emit JSON instead of tab-separated measurements
   --out     save the result to FILE; otherwise print it
 
@@ -182,31 +184,49 @@ if [ "$mode" != "extract" ]; then
 fi
 
 if [ "$mode" = "full" ] || [ "$mode" = "extract" ]; then
-    # Extraction. The decoded count excludes manifest.tsv. KRYPTA is measured on the same
-    # archive with the same defaults, then both trees are compared byte-for-byte.
+    # Extraction. The decoded count excludes manifest.tsv. Run the same defaults against the
+    # same archive, then compare both trees byte-for-byte. EXTRACT_ORDER lets a caller alternate
+    # the order so one tool does not always get the warmer page cache.
     mkdir -p "$tmp/extract" "$tmp/extract-krypta"
-    measure extract "$xbox_extract" "$data" --out "$tmp/extract"
-    [ "$last_exit" -eq 0 ] || die "extract exited $last_exit"
-    decoded_files="$(find "$tmp/extract" -type f ! -name manifest.tsv | wc -l | tr -d ' ')"
-    decoded_bytes="$(tree_bytes "$tmp/extract")"
-    if [ -f "$tmp/extract/manifest.tsv" ]; then
-        manifest_sha256="$(shasum -a 256 "$tmp/extract/manifest.tsv" | cut -d' ' -f1)"
-        manifest_bytes="$(stat -f '%z' "$tmp/extract/manifest.tsv")"
-    else
-        manifest_sha256=""
-        manifest_bytes=0
-    fi
-    measure extract_krypta "$krypta" extract "$data" --out "$tmp/extract-krypta"
-    [ "$last_exit" -eq 0 ] || die "extract_krypta exited $last_exit"
-    krypta_decoded_files="$(find "$tmp/extract-krypta" -type f ! -name manifest.tsv | wc -l | tr -d ' ')"
-    krypta_decoded_bytes="$(tree_bytes "$tmp/extract-krypta")"
-    if [ -f "$tmp/extract-krypta/manifest.tsv" ]; then
-        krypta_manifest_sha256="$(shasum -a 256 "$tmp/extract-krypta/manifest.tsv" | cut -d' ' -f1)"
-        krypta_manifest_bytes="$(stat -f '%z' "$tmp/extract-krypta/manifest.tsv")"
-    else
-        krypta_manifest_sha256=""
-        krypta_manifest_bytes=0
-    fi
+    extract_xbox() {
+        measure extract "$xbox_extract" "$data" --out "$tmp/extract"
+        [ "$last_exit" -eq 0 ] || die "extract exited $last_exit"
+        decoded_files="$(find "$tmp/extract" -type f ! -name manifest.tsv | wc -l | tr -d ' ')"
+        decoded_bytes="$(tree_bytes "$tmp/extract")"
+        if [ -f "$tmp/extract/manifest.tsv" ]; then
+            manifest_sha256="$(shasum -a 256 "$tmp/extract/manifest.tsv" | cut -d' ' -f1)"
+            manifest_bytes="$(stat -f '%z' "$tmp/extract/manifest.tsv")"
+        else
+            manifest_sha256=""
+            manifest_bytes=0
+        fi
+    }
+    extract_krypta() {
+        measure extract_krypta "$krypta" extract "$data" --out "$tmp/extract-krypta"
+        [ "$last_exit" -eq 0 ] || die "extract_krypta exited $last_exit"
+        krypta_decoded_files="$(find "$tmp/extract-krypta" -type f ! -name manifest.tsv | wc -l | tr -d ' ')"
+        krypta_decoded_bytes="$(tree_bytes "$tmp/extract-krypta")"
+        if [ -f "$tmp/extract-krypta/manifest.tsv" ]; then
+            krypta_manifest_sha256="$(shasum -a 256 "$tmp/extract-krypta/manifest.tsv" | cut -d' ' -f1)"
+            krypta_manifest_bytes="$(stat -f '%z' "$tmp/extract-krypta/manifest.tsv")"
+        else
+            krypta_manifest_sha256=""
+            krypta_manifest_bytes=0
+        fi
+    }
+    case "${EXTRACT_ORDER:-xbox-first}" in
+        xbox-first)
+            extract_xbox
+            extract_krypta
+            ;;
+        krypta-first)
+            extract_krypta
+            extract_xbox
+            ;;
+        *)
+            die "EXTRACT_ORDER must be xbox-first or krypta-first"
+            ;;
+    esac
     extract_tree_match=0
     if diff -qr "$tmp/extract" "$tmp/extract-krypta" >/dev/null 2>&1; then
         extract_tree_match=1

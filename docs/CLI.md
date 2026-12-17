@@ -83,7 +83,7 @@ JSON is compact, has sorted keys, contains no terminal colour codes, and is vali
 | 10 | application unavailable |
 | 11 | operation still running |
 
-`game test` and `compatibility check` return 6 when the report contains blockers even though their JSON `data` is the useful report. A launch request that Elvora accepts returns 0 with `launch_state: "request_accepted"`; it does not claim the game is running.
+`game test` and `compatibility check` return 6 when the report contains blockers even though their JSON `data` is the useful report. With no blockers they return 0, but the report is still `not_tested` with `compatible: false` and `tested: false`; exit 0 is not a compatibility claim. A launch request that Elvora accepts returns 0 with `launch_state: "request_accepted"`; it does not claim the game is running.
 
 ## GUI and headless operation
 

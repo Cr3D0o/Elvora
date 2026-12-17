@@ -821,6 +821,23 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertTrue(report.detail.contains("state partial"), report.detail)
     }
 
+    func testACancelledIdentityCacheReportStopsBeforeWalkingFiles() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vx-cancelled-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let shaders = root.appendingPathComponent("cache/shaders", isDirectory: true)
+        try FileManager.default.createDirectory(at: shaders, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4_096).write(to: shaders.appendingPathComponent("shader.bin"))
+        let cancellation = VXCacheScanCancellation()
+        cancellation.cancel()
+
+        let report = VXCache.report(cache: root.appendingPathComponent("cache"),
+                                    isCancelled: { cancellation.isCancelled })
+
+        XCTAssertEqual(report.files, 0)
+        XCTAssertEqual(report.bytes, 0)
+    }
+
     func testAPartialPrebuildMarkerBlocksACompletePrebuildClaim() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("vx-partial-prebuild-\(UUID().uuidString)", isDirectory: true)
@@ -976,5 +993,16 @@ final class VXPerformanceTests: XCTestCase {
         let clean = VXRunSignals(logText: "frame 1", titleExit: "0")
         XCTAssertTrue(clean.isClean)
         XCTAssertFalse(clean.outOfMemory)
+    }
+
+    func testTheSignalsSeparateAGPUQueueStopFromATitleAllocationFailure() {
+        let stopped = VXRunSignals(logText: "VIctory: host GPU failure: the host queue stopped running work",
+                                   titleExit: nil)
+        XCTAssertTrue(stopped.stoppedQueue)
+        XCTAssertFalse(stopped.outOfMemory)
+        XCTAssertFalse(stopped.isClean)
+        XCTAssertEqual(VXGPUFailure(logText: "MTL4CommandQueueErrorDomain Code=3 Insufficient Memory"),
+                       .outOfMemory)
+        XCTAssertNil(VXGPUFailure(logText: "the title's allocator reported out of memory"))
     }
 }

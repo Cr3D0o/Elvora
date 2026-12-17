@@ -280,6 +280,7 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
                 "prebuilt_index": result.prebuiltIndexPath ?? NSNull(),
                 "pending_library_promoted": result.pendingLibraryPromoted,
                 "partial": result.partial,
+                "status": result.effectiveStatus.rawValue,
                 "prebuilt_index_bytes": result.prebuiltIndexBytes ?? NSNull(),
                 "backup": result.backupPath ?? NSNull(), "backup_verified": result.backupVerified,
                 "duration_seconds": result.durationSeconds,
@@ -298,9 +299,9 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
         + "\(result.alreadyPrebuilt) already prebuilt, \(result.refused) refused "
         + "in \(String(format: "%.1f", result.durationSeconds)) s"
         + "; library \(byteText(result.libraryBytesBefore ?? 0)) → \(byteText(result.libraryBytesAfter ?? 0))"
-        + memory + (result.partial ? "; PARTIAL" : "") + (result.succeeded ? "" : "; NOT SUCCESSFUL")
+        + memory + (result.effectiveStatus == .succeeded ? "" : "; \(result.effectiveStatus.rawValue.uppercased())")
     return boundedJobOutcome(data: json, human: human,
-                             succeeded: result.succeeded, failure: result.failure)
+                             succeeded: result.isComplete, failure: result.failure)
 }
 
 /// A prepared launch: no pipeline booking, the same identity cache, and the runtime's own first

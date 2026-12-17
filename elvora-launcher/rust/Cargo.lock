@@ -30,8 +30,10 @@ dependencies = [
  "arcane-victory",
  "arcane-xbox",
  "elvora-self",
+ "flate2",
  "serde",
  "serde_json",
+ "xbox-detect",
 ]
 
 [[package]]
@@ -47,6 +49,7 @@ version = "0.1.0"
 dependencies = [
  "arcane-loader",
  "arcane-mem",
+ "sha2",
 ]
 
 [[package]]
@@ -103,6 +106,7 @@ version = "0.1.0"
 dependencies = [
  "block",
  "metal",
+ "sha2",
 ]
 
 [[package]]
@@ -298,6 +302,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elvora-openroad"
+version = "0.1.0"
+dependencies = [
+ "objc",
+]
+
+[[package]]
 name = "elvora-self"
 version = "0.1.0"
 
@@ -430,6 +441,7 @@ dependencies = [
  "krypta-assets",
  "krypta-core",
  "krypta-ps5",
+ "krypta-shaders",
  "krypta-xbox",
  "serde",
  "serde_json",
@@ -450,6 +462,15 @@ dependencies = [
  "elvora-self",
  "krypta-core",
  "serde",
+]
+
+[[package]]
+name = "krypta-shaders"
+version = "0.1.0"
+dependencies = [
+ "krypta-core",
+ "serde",
+ "sha2",
 ]
 
 [[package]]

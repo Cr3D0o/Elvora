@@ -58,6 +58,29 @@ final class VXPrebuildTests: XCTestCase {
         XCTAssertNil(VXPrebuildParser.parse("pipelines 1 records, 1.0 s: 0 excluded"))
     }
 
+    func testParserStreamsFilesWithCRLFAndNoFinalNewline() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = folder.appendingPathComponent("prebuild.log")
+        let text = "noise\r\nprebuild-ledger v2\r\nselection    2 requested keys, 1 matched keys, 1 unmatched keys\r\n"
+            + "pipelines    4 records, 1.5 s: 2 excluded, 0 duplicates, 0 without a key; 0 already prebuilt, 0 loaded, 1 newly built, 0 refused"
+        try Data(text.utf8).write(to: log)
+
+        let streamed = try XCTUnwrap(VXPrebuildParser.parse(file: log))
+        let inMemory = try XCTUnwrap(VXPrebuildParser.parse(text))
+        XCTAssertEqual(streamed.ledgerVersion, inMemory.ledgerVersion)
+        XCTAssertEqual(streamed.requested, inMemory.requested)
+        XCTAssertEqual(streamed.matched, inMemory.matched)
+        XCTAssertEqual(streamed.unmatched, inMemory.unmatched)
+        XCTAssertEqual(streamed.records, inMemory.records)
+        XCTAssertEqual(streamed.durationSeconds, inMemory.durationSeconds)
+        XCTAssertEqual(streamed.newlyBuilt, inMemory.newlyBuilt)
+        XCTAssertEqual(streamed.refused, inMemory.refused)
+        let invalid = folder.appendingPathComponent("invalid.log")
+        try (Data([0xFF, 0x0A]) + Data(text.utf8)).write(to: invalid)
+        XCTAssertNil(VXPrebuildParser.parse(file: invalid))
+    }
+
     func testArgumentsAlwaysUseTheSelectionAndOnePackRoot() {
         let arguments = VXPrebuildRunner.arguments(
             manifestURL: URL(fileURLWithPath: "/tmp/manifest.txt"),
@@ -202,6 +225,22 @@ final class VXPrebuildTests: XCTestCase {
         try Data(([String(repeating: "f", count: 64), first, second, "not-a-key"].joined(separator: "\n") + "\n").utf8)
             .write(to: index)
         XCTAssertEqual(VXPrebuildIndex.keys(at: index), [first, second])
+        XCTAssertTrue(VXPrebuildIndex.hasVerifiedKey(at: index))
+        XCTAssertEqual(VXPrebuildIndex.keys(at: index, matching: [second]), [second])
+        XCTAssertEqual(VXPrebuildIndex.keys(at: index, matching: [String(repeating: "c", count: 32)]), [])
+        let tagOnly = folder.appendingPathComponent("tag-only.txt")
+        try "tag\n".write(to: tagOnly, atomically: true, encoding: .utf8)
+        XCTAssertFalse(VXPrebuildIndex.hasVerifiedKey(at: tagOnly))
+        XCTAssertEqual(VXPrebuildIndex.keys(at: tagOnly), [])
+        let leadingBlank = folder.appendingPathComponent("leading-blank.txt")
+        try "\ntag\n\(first)\n".write(to: leadingBlank, atomically: true, encoding: .utf8)
+        XCTAssertTrue(VXPrebuildIndex.hasVerifiedKey(at: leadingBlank))
+        XCTAssertEqual(VXPrebuildIndex.keys(at: leadingBlank), [first])
+        let malformed = folder.appendingPathComponent("malformed.txt")
+        try (Data("tag\n\(first)\n".utf8) + Data([0xFF])).write(to: malformed)
+        XCTAssertFalse(VXPrebuildIndex.hasVerifiedKey(at: malformed))
+        XCTAssertEqual(VXPrebuildIndex.keys(at: malformed), [])
+        XCTAssertEqual(VXPrebuildIndex.keys(at: malformed, matching: [first]), [])
         let complete = VXPrebuildResult(manifestFingerprint: "m", mode: "checkout", titleID: "t",
                                         cacheIdentity: "c", packRoot: "/p", packBytes: 1,
                                         selectedKeys: 2, matchedKeys: 2, successfulKeys: 2,
@@ -271,5 +310,110 @@ final class VXPrebuildTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: pipelines.appendingPathComponent("host-pipelines.bin").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: pipelines.appendingPathComponent("prebuilt-pipelines.txt").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: pipelines.appendingPathComponent("early-pipelines.txt").path))
+    }
+
+    func testPersistedEvidenceKeepsAFullCountFailedPrebuildIncomplete() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let manifest = makeManifest()
+        let result = VXPrebuildResult(
+            manifestFingerprint: manifest.fingerprint, mode: manifest.mode,
+            titleID: manifest.titleID, cacheIdentity: manifest.identity,
+            packRoot: "/game/shaders.rpf", packBytes: 1_024,
+            selectedKeys: manifest.keys.count, requestedKeys: manifest.keys.count,
+            matchedKeys: manifest.keys.count, successfulKeys: manifest.keys.count,
+            successfulKeyList: manifest.keys, logPath: "/tmp/prebuild.log",
+            succeeded: false, completed: true,
+            failure: "The prebuild status marker could not be updated.", status: .failed)
+        let store = VXPrebuildStore(folder: folder)
+        try store.record(result)
+
+        let data = try Data(contentsOf: store.file)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let records = try XCTUnwrap(root["results"] as? [String: Any])
+        let record = try XCTUnwrap(records[manifest.fingerprint] as? [String: Any])
+        XCTAssertEqual(record["status"] as? String, "failed")
+
+        let loaded = try XCTUnwrap(store.result(for: manifest))
+        XCTAssertEqual(loaded.status, .failed)
+        XCTAssertEqual(loaded.effectiveStatus, .failed)
+        XCTAssertFalse(loaded.isComplete)
+    }
+
+    func testLegacyPrebuildWithoutStatusFallsBackConservatively() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let manifest = makeManifest()
+        let legacy = VXPrebuildResult(
+            manifestFingerprint: manifest.fingerprint, mode: manifest.mode,
+            titleID: manifest.titleID, cacheIdentity: manifest.identity,
+            packRoot: "/game/shaders.rpf", packBytes: 1_024,
+            selectedKeys: manifest.keys.count, requestedKeys: manifest.keys.count,
+            matchedKeys: manifest.keys.count, successfulKeys: manifest.keys.count,
+            successfulKeyList: manifest.keys, logPath: "/tmp/prebuild.log",
+            succeeded: false, completed: true)
+        XCTAssertNil(legacy.status)
+        XCTAssertEqual(legacy.effectiveStatus, .failed)
+        XCTAssertFalse(legacy.isComplete)
+
+        let store = VXPrebuildStore(folder: folder)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        try encoder.encode(VXPrebuildRecords(results: [manifest.fingerprint: legacy]))
+            .write(to: store.file, options: .atomic)
+        let loaded = try XCTUnwrap(store.result(for: manifest))
+        XCTAssertNil(loaded.status)
+        XCTAssertEqual(loaded.effectiveStatus, .failed)
+        XCTAssertFalse(loaded.isComplete)
+    }
+
+    func testStoreNormalizesALegacyPartialResultBeforeWriting() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let manifest = makeManifest()
+        let partial = VXPrebuildResult(
+            manifestFingerprint: manifest.fingerprint, mode: manifest.mode,
+            titleID: manifest.titleID, cacheIdentity: manifest.identity,
+            packRoot: "/game/shaders.rpf", packBytes: 1_024,
+            selectedKeys: manifest.keys.count, requestedKeys: manifest.keys.count,
+            matchedKeys: manifest.keys.count, refused: 1,
+            successfulKeys: manifest.keys.count - 1,
+            logPath: "/tmp/prebuild.log", completed: true)
+        let store = VXPrebuildStore(folder: folder)
+        try store.record(partial)
+
+        let loaded = try XCTUnwrap(store.result(for: manifest))
+        XCTAssertEqual(loaded.status, .partial)
+        XCTAssertEqual(loaded.effectiveStatus, .partial)
+        XCTAssertFalse(loaded.isComplete)
+    }
+
+    func testAContradictoryStoredSuccessNeverReportsComplete() {
+        let result = VXPrebuildResult(
+            manifestFingerprint: "m", mode: "checkout", titleID: "t",
+            cacheIdentity: "c", packRoot: "/p", packBytes: 1,
+            selectedKeys: 2, matchedKeys: 2, successfulKeys: 2,
+            logPath: "/l", succeeded: false, completed: true, status: .succeeded)
+        XCTAssertEqual(result.effectiveStatus, .failed)
+        XCTAssertFalse(result.isComplete)
+    }
+
+    func testSuccessNeedsCompletionAndCompleteCoverage() {
+        let incomplete = VXPrebuildResult(
+            manifestFingerprint: "m", mode: "checkout", titleID: "t",
+            cacheIdentity: "c", packRoot: "/p", packBytes: 1,
+            selectedKeys: 2, matchedKeys: 2, successfulKeys: 2,
+            logPath: "/l", succeeded: true, completed: false, status: .succeeded)
+        XCTAssertEqual(incomplete.effectiveStatus, .failed)
+        XCTAssertFalse(incomplete.isComplete)
+
+        let legacyPartial = VXPrebuildResult(
+            manifestFingerprint: "m", mode: "checkout", titleID: "t",
+            cacheIdentity: "c", packRoot: "/p", packBytes: 1,
+            selectedKeys: 2, matchedKeys: 2, refused: 1, successfulKeys: 1,
+            logPath: "/l", succeeded: true, completed: true)
+        XCTAssertEqual(legacyPartial.effectiveStatus, .partial)
+        XCTAssertFalse(legacyPartial.isComplete)
     }
 }

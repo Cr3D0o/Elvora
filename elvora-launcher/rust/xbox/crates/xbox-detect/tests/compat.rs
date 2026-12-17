@@ -241,6 +241,9 @@ fn a_synthetic_console_dump_is_readable_but_reported_as_not_runnable() {
     );
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("Elvora macOS compatibility report"), "{text}");
+    assert!(text.contains("Compatibility: Unsupported"), "{text}");
+    assert!(!text.contains("Compatibility: Fully supported"), "{text}");
+    assert!(text.contains("static capability coverage"), "{text}");
     assert!(text.contains("data.rpf"), "{text}");
     assert!(text.contains("generation 4"), "{text}");
     assert!(text.contains("Xbox Series X|S"), "{text}");
@@ -336,11 +339,13 @@ fn an_asset_only_dump_is_still_useful_and_does_not_claim_a_runtime() {
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("RPF9 archive(s) are readable"), "{text}");
+    assert!(text.contains("Compatibility: Not tested"), "{text}");
     assert!(
         text.contains("no Xbox Series executable was found"),
         "{text}"
     );
     assert!(text.contains("no console executable found"), "{text}");
+    assert!(!text.contains("Compatibility: Fully supported"), "{text}");
 }
 
 #[test]

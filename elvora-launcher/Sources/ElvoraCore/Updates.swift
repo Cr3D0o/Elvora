@@ -58,6 +58,8 @@ public enum Updates {
         /// A nightly build of `numbers` (before it is released): its day (YYYYMMDD) and its
         /// count that day; nil for the release itself.
         public var nightly: (day: Int, count: Int)?
+        /// A release candidate of `numbers`: its number; nil for a release or a nightly.
+        public var rc: Int?
         /// Commits past the tag (git describe).
         public var build: Int
 
@@ -75,25 +77,35 @@ public enum Updates {
                 guard let count = fields.count == 2 ? Int(fields[1]) : 0 else { return nil }
                 nightly = (day, count)
             }
+            rc = nil
+            if let part = parts.first(where: { $0 == "rc" || $0.hasPrefix("rc.") }) {
+                guard part.hasPrefix("rc.") else { return nil }
+                let field = part.dropFirst("rc.".count)
+                guard !field.isEmpty, field.allSatisfy(\.isNumber), let number = Int(field) else { return nil }
+                rc = number
+            }
             // git describe appends -<commits since the tag>-g<hash>.
             build = parts.count >= 3 && parts.last?.hasPrefix("g") == true ? Int(parts[parts.count - 2]) ?? 0 : 0
         }
 
-        /// The release number, a nightly's part after it: 0.2.17 or 0.2.17-nightly.20261025.1.
+        /// The release number and its prerelease part: 0.2.17, 0.2.17-nightly.20261025.1 or
+        /// 0.10.0-rc.1.
         public var description: String {
-            numbers.map(String.init).joined(separator: ".") + (nightly.map { "-nightly.\($0.day).\($0.count)" } ?? "")
+            numbers.map(String.init).joined(separator: ".")
+                + (nightly.map { "-nightly.\($0.day).\($0.count)" } ?? rc.map { "-rc.\($0)" } ?? "")
         }
 
         public var isNightly: Bool { nightly != nil }
 
         public static func < (a: Version, b: Version) -> Bool {
             if a.numbers != b.numbers { return a.numbers.lexicographicallyPrecedes(b.numbers) }
-            switch (a.nightly, b.nightly) {
-            case (nil, .some): return false
-            case (.some, nil): return true
-            case let (.some(x), .some(y)) where x != y: return (x.day, x.count) < (y.day, y.count)
-            default: return a.build < b.build
-            }
+            // Semver pre-release order: nightly < rc < release. A build past a tag (git
+            // describe) is after that tag and before the next version's pre-releases.
+            let rank: (Version) -> Int = { $0.nightly != nil ? 1 : $0.rc != nil ? 2 : 3 }
+            if rank(a) != rank(b) { return rank(a) < rank(b) }
+            if let x = a.nightly, let y = b.nightly, x != y { return (x.day, x.count) < (y.day, y.count) }
+            if let x = a.rc, let y = b.rc, x != y { return x < y }
+            return a.build < b.build
         }
 
         public static func == (a: Version, b: Version) -> Bool { !(a < b) && !(b < a) }

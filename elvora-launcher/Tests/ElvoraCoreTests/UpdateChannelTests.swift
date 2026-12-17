@@ -28,11 +28,30 @@ final class UpdateChannelTests: XCTestCase {
         XCTAssertEqual(v("0.2.17-arm-nightly.20261025.1-3-gabc1234").build, 3)
     }
 
+    /// Release candidates sort by number, before their release, and are past the previous release.
+    func testReleaseCandidatesSortBeforeTheirRelease() {
+        let ordered = ["v0.9.0-rc.20-arm", "v0.10.0-rc.1-arm", "v0.10.0-rc.2-arm", "v0.10.0-arm"]
+        for (a, b) in zip(ordered, ordered.dropFirst()) {
+            XCTAssertLessThan(v(a), v(b), "\(a) should come before \(b)")
+            XCTAssertTrue(Updates.isNewer(b, than: a))
+            XCTAssertFalse(Updates.isNewer(a, than: b))
+        }
+        let candidate = v("v0.10.0-rc.1-arm")
+        XCTAssertEqual(candidate.numbers, [0, 10, 0])
+        XCTAssertEqual(candidate.rc, 1)
+        XCTAssertEqual(candidate.description, "0.10.0-rc.1")
+        XCTAssertFalse(candidate.isNightly)
+        XCTAssertTrue(Updates.isNewer("v0.10.0-arm", than: "0.10.0-rc.1-arm"))
+        XCTAssertTrue(Updates.isNewer("v0.10.0-rc.2-arm", than: "0.10.0-rc.1-arm"))
+    }
+
     func testAMalformedNightlyIsNoVersion() {
         XCTAssertNil(Updates.Version("v0.2.17-arm-nightly.2026"))
         XCTAssertNil(Updates.Version("v0.2.17-arm-nightly.x.1"))
         XCTAssertNil(Updates.Version("nightly"))
         XCTAssertFalse(Updates.isNewer("v0.2.17-arm-nightly.oops", than: "0.2.16-arm"))
+        XCTAssertNil(Updates.Version("v0.10.0-rc"))
+        XCTAssertNil(Updates.Version("v0.10.0-rc.x"))
     }
 
     /// A list as GitHub sends it: newest created first, a draft, a nightly, a release without the

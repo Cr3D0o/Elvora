@@ -5,6 +5,13 @@
 //! supplies a game root and an image, and the engine either binds the exact imports it knows or
 //! reports the unbound identities.
 
+pub mod performance;
+
+pub use performance::{
+    BottleneckInputs, BottleneckKind, Diagnosis, FrameBasis, FrameSampleError, FrameStats,
+    FrameTimeSeries, MAX_SAMPLES,
+};
+
 use arcane_cpu::{CpuBackend, CpuError, Interpreter, RunResult};
 use arcane_elf::ElfInfo;
 use arcane_hle::Hle;
@@ -15,6 +22,7 @@ use arcane_platform::gpu::{Framebuffer, GpuBackend, GpuError, Rgba8, SoftwareGpu
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const PF_W: u32 = 2;
 
@@ -55,6 +63,7 @@ pub enum EngineError {
     Cpu(String),
     Hash(String),
     Container(String),
+    Profile(String),
 }
 
 impl fmt::Display for EngineError {
@@ -67,7 +76,8 @@ impl fmt::Display for EngineError {
             | Self::Gpu(message)
             | Self::Cpu(message)
             | Self::Hash(message)
-            | Self::Container(message) => f.write_str(message),
+            | Self::Container(message)
+            | Self::Profile(message) => f.write_str(message),
         }
     }
 }
@@ -180,7 +190,28 @@ impl Engine {
     /// An image with an import the registry does not implement fails before execution, with the
     /// exact NID/library identity. The bring-up guest is one-shot, so the runtime then presents
     /// `max_frames` deterministic frames; a real CPU/render loop will replace that pairing.
+    ///
+    /// This default path does not start a timer or allocate a per-frame sample buffer.
     pub fn run(&mut self, hle: &mut Hle) -> Result<EngineRun, EngineError> {
+        Ok(self.run_internal(hle, false)?.0)
+    }
+
+    /// The same execution as [`Self::run`], with per-software-frame timing enabled. These frames
+    /// are deterministic bring-up frames, not presented game frames; the returned basis is
+    /// [`FrameBasis::SoftwareFrame`].
+    pub fn run_with_profile(&mut self, hle: &mut Hle) -> Result<ProfiledEngineRun, EngineError> {
+        let (run, stats) = self.run_internal(hle, true)?;
+        Ok(ProfiledEngineRun {
+            run,
+            stats: stats.expect("profiled runs always produce a non-empty frame series"),
+        })
+    }
+
+    fn run_internal(
+        &mut self,
+        hle: &mut Hle,
+        profile: bool,
+    ) -> Result<(EngineRun, Option<FrameStats>), EngineError> {
         let stack_top = stack_top(&self.image).unwrap_or(self.image.entry);
         let mut interpreter =
             Interpreter::new().with_instruction_limit(self.config.max_instructions);
@@ -192,20 +223,44 @@ impl Engine {
             .map_err(|error| EngineError::Hle(error.to_string()))?;
         let result = interpreter.run(&mut self.image)?;
 
+        let mut frame_times = if profile {
+            Some(FrameTimeSeries::new(FrameBasis::SoftwareFrame))
+        } else {
+            None
+        };
+
         // The bring-up program is a one-shot guest, but the runtime still owns the frame
         // count. A future CPU/render loop will replace this with guest-driven frames.
         for _ in 0..self.config.max_frames.max(1) {
+            let started = frame_times.as_ref().map(|_| Instant::now());
             self.gpu.clear(Rgba8::BLACK);
             self.gpu.present()?;
             self.frames += 1;
+            if let (Some(series), Some(started)) = (frame_times.as_mut(), started) {
+                let frame_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                series
+                    .push(frame_ms)
+                    .map_err(|error| EngineError::Profile(error.to_string()))?;
+            }
         }
-        Ok(EngineRun {
-            result,
-            bound_imports: bound,
-            memory: self.image.arena.stats(),
-            frame: self.gpu.framebuffer().clone(),
-        })
+        let stats = frame_times.and_then(|series| series.summarize());
+        Ok((
+            EngineRun {
+                result,
+                bound_imports: bound,
+                memory: self.image.arena.stats(),
+                frame: self.gpu.framebuffer().clone(),
+            },
+            stats,
+        ))
     }
+}
+
+/// The result of a profiled execution. `run` is the normal result; `stats` describes the
+/// software bring-up frames only.
+pub struct ProfiledEngineRun {
+    pub run: EngineRun,
+    pub stats: FrameStats,
 }
 
 /// The observable result of one engine run.
@@ -388,6 +443,29 @@ mod tests {
         assert_eq!(run.memory.reserved_bytes, engine.image().arena.len());
         assert!(run.memory.committed_bytes > 0);
         assert!(run.memory.writable_bytes > 0);
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn profiled_and_unprofiled_runs_have_the_same_frames() {
+        let (config, folder) = fixture();
+        let mut unprofiled = Engine::open(config.clone()).expect("open unprofiled");
+        let mut profiled = Engine::open(config).expect("open profiled");
+        let plain = unprofiled.run(&mut Hle::new()).expect("plain run");
+        let measured = profiled
+            .run_with_profile(&mut Hle::new())
+            .expect("profiled run");
+        assert_eq!(plain.frame.width(), measured.run.frame.width());
+        assert_eq!(plain.frame.height(), measured.run.frame.height());
+        assert_eq!(plain.frame.pixels(), measured.run.frame.pixels());
+        assert_eq!(profiled.frames(), 1);
+        assert_eq!(measured.stats.sample_count, 1);
+        assert_eq!(measured.stats.basis, FrameBasis::SoftwareFrame);
+        assert!(measured
+            .stats
+            .reliability_notes
+            .iter()
+            .any(|note| note.contains("software")));
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
 

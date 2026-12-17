@@ -6,7 +6,11 @@
 //! second device or software shader substitute exists here.
 
 use crate::gpu::{GpuError, Rgba8};
-use std::collections::HashMap;
+use crate::shader_cache::{
+    ShaderCache, ShaderCacheConfig, ShaderCacheKey, ShaderCacheStats, ShaderDeviceIdentity,
+    ShaderIdentity, ShaderStage,
+};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -577,10 +581,12 @@ impl MetalCommandQueue {
         pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let handler = block::ConcreteBlock::new(move |command_buffer: &metal::CommandBufferRef| {
             let status = MetalCommandStatus::from(command_buffer.status());
+            // Retire this buffer before publishing the fence. A guest that observes the new
+            // fence value must not still see this completed buffer as pending work.
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             fence.mark_gpu_completed(value, status);
             // Keep the native queue alive until Metal has invoked this handler.
             let _ = &queue;
-            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         })
         .copy();
         command_buffer.add_completed_handler(&handler);
@@ -612,6 +618,9 @@ impl MetalCommandQueue {
         pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let handler = block::ConcreteBlock::new(move |command_buffer: &metal::CommandBufferRef| {
             let status = MetalCommandStatus::from(command_buffer.status());
+            // The wait buffer is finished before any fence error is published, so a caller that
+            // reacts to that error cannot still count this completed wait as pending work.
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             if status != MetalCommandStatus::Completed {
                 fence.record_error(format!(
                     "Metal queue wait finished with status {} instead of Completed",
@@ -619,7 +628,6 @@ impl MetalCommandQueue {
                 ));
             }
             let _ = &queue;
-            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         })
         .copy();
         command_buffer.add_completed_handler(&handler);
@@ -661,6 +669,240 @@ impl MetalComputePipeline {
     }
 }
 
+/// Shader cache and compilation counters for diagnostics. Persistent counters describe the
+/// on-disk artifact cache; the other counters describe this backend instance. The in-memory hot
+/// cache is bounded and evicts least-recently-used pipelines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetalShaderStats {
+    pub hot_hits: u64,
+    pub misses: u64,
+    pub source_compiles: u64,
+    pub source_compile_ns: u64,
+    pub pipeline_creates: u64,
+    pub pipeline_create_ns: u64,
+    pub hot_pipeline_entries: u64,
+    pub hot_pipeline_bytes: u64,
+    pub hot_cache_evictions: u64,
+    pub archive_hits: u64,
+    pub archive_misses: u64,
+    pub archive_stores: u64,
+    pub archive_store_failures: u64,
+    pub archive_load_failures: u64,
+    pub compile_failures: u64,
+    pub async_jobs: u64,
+    pub persistent: ShaderCacheStats,
+}
+
+#[derive(Default)]
+struct ShaderCounters {
+    hot_hits: u64,
+    misses: u64,
+    source_compiles: u64,
+    source_compile_ns: u64,
+    pipeline_creates: u64,
+    pipeline_create_ns: u64,
+    hot_cache_evictions: u64,
+    archive_hits: u64,
+    archive_misses: u64,
+    archive_stores: u64,
+    archive_store_failures: u64,
+    archive_load_failures: u64,
+    compile_failures: u64,
+    async_jobs: u64,
+}
+
+#[cfg(not(test))]
+const HOT_PIPELINE_MAX_ENTRIES: usize = 128;
+#[cfg(test)]
+const HOT_PIPELINE_MAX_ENTRIES: usize = 2;
+const HOT_PIPELINE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const ASYNC_PENDING_MAX: u64 = 16;
+
+fn pipeline_weight(pipeline: &MetalComputePipeline) -> usize {
+    pipeline
+        .source
+        .len()
+        .saturating_add(pipeline.entry.len())
+        .saturating_add(256)
+}
+
+/// A small LRU for compiled pipelines. The byte budget counts source, entry and a fixed estimate;
+/// native Metal pipeline allocation is additionally bounded by the entry cap.
+#[derive(Default)]
+struct HotShaderCache {
+    entries: HashMap<ShaderCacheKey, Arc<MetalComputePipeline>>,
+    order: VecDeque<ShaderCacheKey>,
+    bytes: usize,
+}
+
+impl HotShaderCache {
+    fn get(&mut self, key: &ShaderCacheKey) -> Option<Arc<MetalComputePipeline>> {
+        let pipeline = Arc::clone(self.entries.get(key)?);
+        if let Some(index) = self.order.iter().position(|value| value == key) {
+            if let Some(value) = self.order.remove(index) {
+                self.order.push_back(value);
+            }
+        }
+        Some(pipeline)
+    }
+
+    fn insert(&mut self, key: ShaderCacheKey, pipeline: Arc<MetalComputePipeline>) -> u64 {
+        let weight = pipeline_weight(&pipeline);
+        if weight > HOT_PIPELINE_MAX_BYTES {
+            return 0;
+        }
+        self.forget(&key);
+        let mut evicted = 0_u64;
+        while !self.entries.is_empty()
+            && (self.entries.len() >= HOT_PIPELINE_MAX_ENTRIES
+                || self.bytes.saturating_add(weight) > HOT_PIPELINE_MAX_BYTES)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(pipeline_weight(&old));
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        self.entries.insert(key, pipeline);
+        self.order.push_back(key);
+        self.bytes = self.bytes.saturating_add(weight);
+        evicted
+    }
+
+    fn forget(&mut self, key: &ShaderCacheKey) {
+        if let Some(old) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(pipeline_weight(&old));
+        }
+        if let Some(index) = self.order.iter().position(|value| value == key) {
+            self.order.remove(index);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+struct AsyncPendingGuard {
+    pending: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for AsyncPendingGuard {
+    fn drop(&mut self) {
+        self.pending
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+enum ShaderSlotState {
+    Pending,
+    Ready(Arc<MetalComputePipeline>),
+    Failed(String),
+}
+
+struct ShaderSlot {
+    state: Mutex<ShaderSlotState>,
+    ready: Condvar,
+}
+
+impl ShaderSlot {
+    fn pending() -> Self {
+        Self {
+            state: Mutex::new(ShaderSlotState::Pending),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn ready(pipeline: Arc<MetalComputePipeline>) -> Self {
+        Self {
+            state: Mutex::new(ShaderSlotState::Ready(pipeline)),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, result: &Result<Arc<MetalComputePipeline>, GpuError>) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = match result {
+                Ok(pipeline) => ShaderSlotState::Ready(Arc::clone(pipeline)),
+                Err(error) => ShaderSlotState::Failed(error.to_string()),
+            };
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Result<Arc<MetalComputePipeline>, GpuError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| GpuError::Shader("the shader compile slot is poisoned".to_owned()))?;
+        loop {
+            match &*state {
+                ShaderSlotState::Pending => {
+                    state = self.ready.wait(state).map_err(|_| {
+                        GpuError::Shader("the shader compile slot is poisoned".to_owned())
+                    })?;
+                }
+                ShaderSlotState::Ready(pipeline) => return Ok(Arc::clone(pipeline)),
+                ShaderSlotState::Failed(message) => {
+                    return Err(GpuError::Shader(message.clone()));
+                }
+            }
+        }
+    }
+
+    fn try_wait(&self) -> Option<Result<Arc<MetalComputePipeline>, GpuError>> {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                return Some(Err(GpuError::Shader(
+                    "the shader compile slot is poisoned".to_owned(),
+                )))
+            }
+        };
+        match &*state {
+            ShaderSlotState::Pending => None,
+            ShaderSlotState::Ready(pipeline) => Some(Ok(Arc::clone(pipeline))),
+            ShaderSlotState::Failed(message) => Some(Err(GpuError::Shader(message.clone()))),
+        }
+    }
+}
+
+/// A non-blocking handle for one background shader compilation. `wait` blocks until the result
+/// is published; `try_wait` returns `None` while the compiler is still running.
+#[derive(Clone)]
+pub struct ShaderCompileHandle {
+    slot: Arc<ShaderSlot>,
+}
+
+impl ShaderCompileHandle {
+    pub fn wait(&self) -> Result<Arc<MetalComputePipeline>, GpuError> {
+        self.slot.wait()
+    }
+
+    pub fn try_wait(&self) -> Option<Result<Arc<MetalComputePipeline>, GpuError>> {
+        self.slot.try_wait()
+    }
+}
+
+struct CompilePermit {
+    limiter: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for CompilePermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.limiter.0.lock() {
+            *active = active.saturating_sub(1);
+            self.limiter.1.notify_one();
+        }
+    }
+}
+
 /// Result of one real compute dispatch. `pixel` is the top-left RGBA8 texel read back from the
 /// destination texture after Metal reports Completed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -678,6 +920,52 @@ pub struct MetalFrame {
     pub pixels: Vec<u8>,
     pub status: MetalCommandStatus,
     pub draws: u32,
+}
+
+/// Cumulative facts from one reusable offscreen frame renderer. Allocation counts are actual
+/// native resources owned by the renderer, not estimates. Timing values cover CPU-side submit,
+/// wait and readback phases and are never presented as GPU utilisation counters.
+///
+/// The pinned `metal` 0.29 wrapper does not expose `MTLCommandBuffer.GPUStartTime` or
+/// `GPUEndTime`, so this layer cannot report GPU execution time, GPU utilisation or VRAM. Those
+/// metrics stay unavailable rather than being inferred from CPU wait time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetalFrameRendererStats {
+    pub frames: u64,
+    pub target_allocations: u64,
+    pub buffer_allocations: u64,
+    pub queue_allocations: u64,
+    pub submissions: u64,
+    pub waits: u64,
+    pub readbacks: u64,
+    pub submit_ns: u64,
+    pub wait_ns: u64,
+    pub readback_ns: u64,
+}
+
+impl MetalFrameRendererStats {
+    /// False because the pinned wrapper exposes no command-buffer GPU timestamps. Callers must
+    /// leave GPU execution time absent; CPU `submit_ns`, `wait_ns` and `readback_ns` are not a
+    /// substitute for GPU time or utilisation.
+    pub const GPU_EXECUTION_TIMESTAMPS_AVAILABLE: bool = false;
+}
+
+/// A reusable offscreen frame path over the backend's one Metal device. It owns one command
+/// queue, one shared RGBA8 target and the two shared vertex/colour buffers for its entire life.
+/// At most one submitted frame may be in flight, so the target and shared buffers cannot be
+/// overwritten before Metal reports completion.
+pub struct MetalFrameRenderer {
+    /// Retained so the `MTLDevice` cannot be released before the renderer's native resources.
+    _backend: Arc<MetalBackend>,
+    queue: MetalCommandQueue,
+    target: MetalTexture,
+    position_buffer: MetalBuffer,
+    colour_buffer: MetalBuffer,
+    pipeline: Arc<MetalRenderPipeline>,
+    width: u32,
+    height: u32,
+    pending: Option<metal::CommandBuffer>,
+    stats: MetalFrameRendererStats,
 }
 
 impl MetalFrame {
@@ -738,31 +1026,152 @@ fragment float4 triangle_fragment(constant float4 &color [[buffer(0)]]) {
 /// retained for the lifetime of the process that uses it.
 pub struct MetalBackend {
     device: metal::Device,
-    shader_cache: Mutex<HashMap<String, Arc<MetalComputePipeline>>>,
+    device_identity: ShaderDeviceIdentity,
+    shader_cache: Mutex<HotShaderCache>,
+    shader_slots: Mutex<HashMap<ShaderCacheKey, Arc<ShaderSlot>>>,
+    persistent_shader_cache: Option<Arc<ShaderCache>>,
+    shader_counters: Mutex<ShaderCounters>,
+    shader_cache_error: Option<String>,
+    compile_limiter: Arc<(Mutex<usize>, Condvar)>,
+    async_pending: Arc<std::sync::atomic::AtomicU64>,
     render_cache: Mutex<Option<Arc<MetalRenderPipeline>>>,
     render_pipeline_compiles: std::sync::atomic::AtomicU64,
 }
 
 impl MetalBackend {
-    /// Create the backend from the system's default Metal device. On a Mac without a usable GPU
-    /// (or where Metal refuses a device) this returns an error instead of a software substitute.
+    /// Create the backend from the system's default Metal device. The persistent shader cache is
+    /// optional: a cache setup failure leaves the Metal path fully usable in memory.
     pub fn initialize() -> Result<Self, GpuError> {
-        Self::from_device(metal::Device::system_default())
+        let (cache, error) = match ShaderCache::open(ShaderCacheConfig::default_engine()) {
+            Ok(cache) => (Some(Arc::new(cache)), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Self::build(metal::Device::system_default(), cache, error)
     }
 
+    /// Create a backend with a specific persistent cache. Tests and tools use a temporary
+    /// directory here; the engine default is [`ShaderCacheConfig::default_engine`].
+    pub fn initialize_with_shader_cache(config: ShaderCacheConfig) -> Result<Self, GpuError> {
+        let cache = ShaderCache::open(config)
+            .map_err(|error| GpuError::Resource(format!("shader cache: {error}")))?;
+        Self::build(metal::Device::system_default(), Some(Arc::new(cache)), None)
+    }
+
+    /// Create a backend with no disk cache. This is the isolated test path.
+    pub fn initialize_in_memory() -> Result<Self, GpuError> {
+        Self::build(metal::Device::system_default(), None, None)
+    }
+
+    #[cfg(test)]
     fn from_device(device: Option<metal::Device>) -> Result<Self, GpuError> {
+        Self::build(device, None, None)
+    }
+
+    fn build(
+        device: Option<metal::Device>,
+        persistent_shader_cache: Option<Arc<ShaderCache>>,
+        shader_cache_error: Option<String>,
+    ) -> Result<Self, GpuError> {
         let device = device.ok_or_else(|| {
             GpuError::Unavailable(
                 "Metal has no system default device; no native GPU backend can be created"
                     .to_owned(),
             )
         })?;
+        let info = MetalInfo {
+            name: device.name().to_owned(),
+            unified_memory: device.has_unified_memory(),
+            low_power: device.is_low_power(),
+            removable: device.is_removable(),
+            headless: device.is_headless(),
+            max_buffer_length: device.max_buffer_length(),
+            recommended_max_working_set_size: device.recommended_max_working_set_size(),
+        };
+        let device_identity = ShaderDeviceIdentity {
+            registry_id: device.registry_id(),
+            name: info.name.clone(),
+            unified_memory: info.unified_memory,
+            max_buffer_length: info.max_buffer_length,
+        };
         Ok(Self {
             device,
-            shader_cache: Mutex::new(HashMap::new()),
+            device_identity,
+            shader_cache: Mutex::new(HotShaderCache::default()),
+            shader_slots: Mutex::new(HashMap::new()),
+            persistent_shader_cache,
+            shader_counters: Mutex::new(ShaderCounters::default()),
+            shader_cache_error,
+            compile_limiter: Arc::new((Mutex::new(0), Condvar::new())),
+            async_pending: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             render_cache: Mutex::new(None),
             render_pipeline_compiles: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    pub fn shader_cache_error(&self) -> Option<&str> {
+        self.shader_cache_error.as_deref()
+    }
+
+    /// The validated persistent artifact cache, when it opened successfully. The current macOS
+    /// binary-archive writer is disabled because it crashes this host at process exit; callers may
+    /// use this cache for translated source artifacts until the Metal archive path is safe.
+    pub fn persistent_shader_cache(&self) -> Option<&Arc<ShaderCache>> {
+        self.persistent_shader_cache.as_ref()
+    }
+
+    pub fn shader_cache_stats(&self) -> MetalShaderStats {
+        let counters = self
+            .shader_counters
+            .lock()
+            .map(|counters| ShaderCounters {
+                hot_hits: counters.hot_hits,
+                misses: counters.misses,
+                source_compiles: counters.source_compiles,
+                source_compile_ns: counters.source_compile_ns,
+                pipeline_creates: counters.pipeline_creates,
+                pipeline_create_ns: counters.pipeline_create_ns,
+                hot_cache_evictions: counters.hot_cache_evictions,
+                archive_hits: counters.archive_hits,
+                archive_misses: counters.archive_misses,
+                archive_stores: counters.archive_stores,
+                archive_store_failures: counters.archive_store_failures,
+                archive_load_failures: counters.archive_load_failures,
+                compile_failures: counters.compile_failures,
+                async_jobs: counters.async_jobs,
+            })
+            .unwrap_or_default();
+        let (hot_pipeline_entries, hot_pipeline_bytes) = self
+            .shader_cache
+            .lock()
+            .map(|cache| (cache.len() as u64, cache.bytes() as u64))
+            .unwrap_or_default();
+        MetalShaderStats {
+            hot_hits: counters.hot_hits,
+            misses: counters.misses,
+            source_compiles: counters.source_compiles,
+            source_compile_ns: counters.source_compile_ns,
+            pipeline_creates: counters.pipeline_creates,
+            pipeline_create_ns: counters.pipeline_create_ns,
+            hot_pipeline_entries,
+            hot_pipeline_bytes,
+            hot_cache_evictions: counters.hot_cache_evictions,
+            archive_hits: counters.archive_hits,
+            archive_misses: counters.archive_misses,
+            archive_stores: counters.archive_stores,
+            archive_store_failures: counters.archive_store_failures,
+            archive_load_failures: counters.archive_load_failures,
+            compile_failures: counters.compile_failures,
+            async_jobs: counters.async_jobs,
+            persistent: self
+                .persistent_shader_cache
+                .as_ref()
+                .map(|cache| cache.stats())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn pipeline_compile_count(&self) -> u64 {
+        self.shader_cache_stats().source_compiles
     }
 
     /// How many times this backend actually compiled the bring-up render pipeline. A second
@@ -827,9 +1236,145 @@ impl MetalBackend {
         Ok(pipeline)
     }
 
+    fn shader_identity(&self, source: &str, entry: &str) -> Result<ShaderIdentity, GpuError> {
+        ShaderIdentity::new(
+            source.as_bytes(),
+            entry,
+            ShaderStage::Compute,
+            self.device_identity.clone(),
+            "metal:msl3.1:metal-compute-pipeline:v2",
+        )
+        .map_err(|error| GpuError::Shader(format!("shader identity: {error}")))
+    }
+
+    fn note_shader(&self, update: impl FnOnce(&mut ShaderCounters)) {
+        if let Ok(mut counters) = self.shader_counters.lock() {
+            update(&mut counters);
+        }
+    }
+
+    fn slot_for(&self, key: ShaderCacheKey) -> Result<(Arc<ShaderSlot>, bool), GpuError> {
+        let mut slots = self
+            .shader_slots
+            .lock()
+            .map_err(|_| GpuError::Shader("the Metal shader slot table is poisoned".to_owned()))?;
+        if let Some(slot) = slots.get(&key) {
+            return Ok((Arc::clone(slot), false));
+        }
+        let slot = Arc::new(ShaderSlot::pending());
+        slots.insert(key, Arc::clone(&slot));
+        Ok((slot, true))
+    }
+
+    fn remove_slot(&self, key: &ShaderCacheKey, slot: &Arc<ShaderSlot>) {
+        if let Ok(mut slots) = self.shader_slots.lock() {
+            if slots
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, slot))
+            {
+                slots.remove(key);
+            }
+        }
+    }
+
+    fn acquire_compile_permit(&self) -> Result<CompilePermit, GpuError> {
+        let mut active =
+            self.compile_limiter.0.lock().map_err(|_| {
+                GpuError::Shader("the Metal compile limiter is poisoned".to_owned())
+            })?;
+        while *active >= 2 {
+            active = self.compile_limiter.1.wait(active).map_err(|_| {
+                GpuError::Shader("the Metal compile limiter is poisoned".to_owned())
+            })?;
+        }
+        *active += 1;
+        Ok(CompilePermit {
+            limiter: Arc::clone(&self.compile_limiter),
+        })
+    }
+
+    fn compile_keyed(
+        &self,
+        key: ShaderCacheKey,
+        slot: &Arc<ShaderSlot>,
+        source: &str,
+        entry: &str,
+    ) -> Result<Arc<MetalComputePipeline>, GpuError> {
+        let result = match self.acquire_compile_permit() {
+            Ok(_permit) => self.compile_fresh(source, entry),
+            Err(error) => Err(error),
+        };
+        if let Ok(pipeline) = &result {
+            let mut evicted = 0_u64;
+            if let Ok(mut cache) = self.shader_cache.lock() {
+                evicted = cache.insert(key, Arc::clone(pipeline));
+            }
+            if evicted != 0 {
+                self.note_shader(|counters| {
+                    counters.hot_cache_evictions =
+                        counters.hot_cache_evictions.saturating_add(evicted);
+                });
+            }
+        } else {
+            self.note_shader(|counters| {
+                counters.compile_failures = counters.compile_failures.saturating_add(1);
+            });
+        }
+        slot.publish(&result);
+        self.remove_slot(&key, slot);
+        result
+    }
+
+    fn compile_fresh(
+        &self,
+        source: &str,
+        entry: &str,
+    ) -> Result<Arc<MetalComputePipeline>, GpuError> {
+        let options = metal::CompileOptions::new();
+        let source_started = Instant::now();
+        let library = self
+            .device
+            .new_library_with_source(source, &options)
+            .map_err(|error| {
+                GpuError::Shader(format!(
+                    "Metal compiler rejected shader entry {entry}: {error}"
+                ))
+            })?;
+        let source_compile_ns = elapsed_ns(source_started);
+        self.note_shader(|counters| {
+            counters.source_compiles = counters.source_compiles.saturating_add(1);
+            counters.source_compile_ns =
+                counters.source_compile_ns.saturating_add(source_compile_ns);
+        });
+        let function = library.get_function(entry, None).map_err(|error| {
+            GpuError::Shader(format!("Metal library has no function {entry}: {error}"))
+        })?;
+        let pipeline_started = Instant::now();
+        let pipeline = self
+            .device
+            .new_compute_pipeline_state_with_function(&function)
+            .map_err(|error| {
+                GpuError::Shader(format!(
+                    "Metal could not create a compute pipeline for {entry}: {error}"
+                ))
+            })?;
+        let pipeline_create_ns = elapsed_ns(pipeline_started);
+        self.note_shader(|counters| {
+            counters.pipeline_creates = counters.pipeline_creates.saturating_add(1);
+            counters.pipeline_create_ns = counters
+                .pipeline_create_ns
+                .saturating_add(pipeline_create_ns);
+        });
+        Ok(Arc::new(MetalComputePipeline {
+            pipeline,
+            entry: entry.to_owned(),
+            source: source.to_owned(),
+        }))
+    }
+
     /// Compile one MSL source string with Apple's Metal compiler and build a real compute
-    /// pipeline. The cache is in-process and keyed by entry point plus source; a compiler or
-    /// pipeline failure is returned, never replaced by a placeholder pipeline.
+    /// pipeline. The in-memory cache is keyed by the full shader identity; a compiler or pipeline
+    /// failure is returned, never replaced by a placeholder pipeline.
     pub fn compile_compute_pipeline(
         &self,
         source: &str,
@@ -841,42 +1386,112 @@ impl MetalBackend {
         if entry.trim().is_empty() {
             return Err(GpuError::Shader("empty Metal entry point".to_owned()));
         }
-        let key = format!("{entry}\0{source}");
-        let mut cache = self
-            .shader_cache
-            .lock()
-            .map_err(|_| GpuError::Shader("the Metal shader cache is poisoned".to_owned()))?;
-        if let Some(pipeline) = cache.get(&key) {
-            return Ok(Arc::clone(pipeline));
+        let identity = self.shader_identity(source, entry)?;
+        let key = identity.key();
+        if let Ok(mut cache) = self.shader_cache.lock() {
+            if let Some(pipeline) = cache.get(&key) {
+                self.note_shader(|counters| {
+                    counters.hot_hits = counters.hot_hits.saturating_add(1);
+                });
+                return Ok(pipeline);
+            }
         }
-
-        let options = metal::CompileOptions::new();
-        let library = self
-            .device
-            .new_library_with_source(source, &options)
-            .map_err(|error| {
-                GpuError::Shader(format!(
-                    "Metal compiler rejected shader entry {entry}: {error}"
-                ))
-            })?;
-        let function = library.get_function(entry, None).map_err(|error| {
-            GpuError::Shader(format!("Metal library has no function {entry}: {error}"))
-        })?;
-        let pipeline = self
-            .device
-            .new_compute_pipeline_state_with_function(&function)
-            .map_err(|error| {
-                GpuError::Shader(format!(
-                    "Metal could not create a compute pipeline for {entry}: {error}"
-                ))
-            })?;
-        let pipeline = Arc::new(MetalComputePipeline {
-            pipeline,
-            entry: entry.to_owned(),
-            source: source.to_owned(),
+        self.note_shader(|counters| {
+            counters.misses = counters.misses.saturating_add(1);
         });
-        cache.insert(key, Arc::clone(&pipeline));
-        Ok(pipeline)
+        let (slot, is_new) = self.slot_for(key)?;
+        if !is_new {
+            return slot.wait();
+        }
+        // The first hot-cache check and this slot check are not atomic. A compiler can finish
+        // between them, insert the hot result and remove its slot. Re-check the hot cache after
+        // acquiring the slot so a late caller cannot start a duplicate compile.
+        if let Ok(mut cache) = self.shader_cache.lock() {
+            if let Some(pipeline) = cache.get(&key) {
+                let result = Ok(pipeline);
+                slot.publish(&result);
+                self.remove_slot(&key, &slot);
+                return result;
+            }
+        }
+        self.compile_keyed(key, &slot, source, entry)
+    }
+
+    /// Start one shader compilation on a background thread. The call returns before Metal starts
+    /// compiling; only two background/synchronous compilations may be active at once.
+    pub fn compile_compute_pipeline_async(
+        self: &Arc<Self>,
+        source: String,
+        entry: String,
+    ) -> Result<ShaderCompileHandle, GpuError> {
+        if source.trim().is_empty() {
+            return Err(GpuError::Shader("empty Metal shader source".to_owned()));
+        }
+        if entry.trim().is_empty() {
+            return Err(GpuError::Shader("empty Metal entry point".to_owned()));
+        }
+        let identity = self.shader_identity(&source, &entry)?;
+        let key = identity.key();
+        if let Ok(mut cache) = self.shader_cache.lock() {
+            if let Some(pipeline) = cache.get(&key) {
+                self.note_shader(|counters| {
+                    counters.hot_hits = counters.hot_hits.saturating_add(1);
+                });
+                return Ok(ShaderCompileHandle {
+                    slot: Arc::new(ShaderSlot::ready(pipeline)),
+                });
+            }
+        }
+        self.note_shader(|counters| {
+            counters.misses = counters.misses.saturating_add(1);
+        });
+        let (slot, is_new) = self.slot_for(key)?;
+        if is_new {
+            // Same race as the synchronous path: the hot result may have appeared after the first
+            // check but before the slot was created. Do not spawn a duplicate compiler thread.
+            if let Ok(mut cache) = self.shader_cache.lock() {
+                if let Some(pipeline) = cache.get(&key) {
+                    let result = Ok(pipeline);
+                    slot.publish(&result);
+                    self.remove_slot(&key, &slot);
+                    return Ok(ShaderCompileHandle { slot });
+                }
+            }
+            if self
+                .async_pending
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                >= ASYNC_PENDING_MAX
+            {
+                self.async_pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let message =
+                    format!("async shader queue is full ({ASYNC_PENDING_MAX} requests pending)");
+                let result = Err(GpuError::Shader(message.clone()));
+                slot.publish(&result);
+                self.remove_slot(&key, &slot);
+                return Err(GpuError::Shader(message));
+            }
+            let backend = Arc::clone(self);
+            let worker_slot = Arc::clone(&slot);
+            let pending = Arc::clone(&self.async_pending);
+            let spawn = std::thread::Builder::new()
+                .name("elvora-metal-shader".to_owned())
+                .spawn(move || {
+                    let _pending = AsyncPendingGuard { pending };
+                    let _ = backend.compile_keyed(key, &worker_slot, &source, &entry);
+                });
+            if let Err(error) = spawn {
+                let message = format!("could not start async shader worker: {error}");
+                let result = Err(GpuError::Shader(message.clone()));
+                slot.publish(&result);
+                self.remove_slot(&key, &slot);
+                return Err(GpuError::Shader(message));
+            }
+            self.note_shader(|counters| {
+                counters.async_jobs = counters.async_jobs.saturating_add(1);
+            });
+        }
+        Ok(ShaderCompileHandle { slot })
     }
 
     /// Dispatch a compiled compute pipeline over `width` x `height` threads with zero scalar
@@ -1316,6 +1931,224 @@ impl MetalBackend {
     }
 }
 
+impl MetalFrameRenderer {
+    const MAX_DIMENSION: u32 = 16_384;
+
+    /// Allocate the renderer's one queue, target and two shared buffers. The backend's cached
+    /// triangle pipeline is compiled here once and reused for every frame. No per-frame
+    /// allocation happens except the caller-requested pixel vector returned by [`Self::wait`].
+    pub fn new(backend: Arc<MetalBackend>, width: u32, height: u32) -> Result<Self, GpuError> {
+        if width == 0 || height == 0 || width > Self::MAX_DIMENSION || height > Self::MAX_DIMENSION
+        {
+            return Err(GpuError::InvalidSize(width, height));
+        }
+        let mut stats = MetalFrameRendererStats::default();
+        let target = backend.allocate_texture(&MetalTextureSpec {
+            texture_type: MetalTextureType::D2,
+            width,
+            height,
+            depth: 1,
+            mip_levels: 1,
+            array_length: 1,
+            sample_count: 1,
+            pixel_format: metal::MTLPixelFormat::RGBA8Unorm,
+            storage: MetalResourceStorage::Shared,
+            render_target: true,
+            shader_write: false,
+        })?;
+        stats.target_allocations = stats.target_allocations.saturating_add(1);
+        let pipeline = backend.render_pipeline()?;
+        let position_buffer = backend.allocate_buffer(24, MetalResourceStorage::Shared)?;
+        stats.buffer_allocations = stats.buffer_allocations.saturating_add(1);
+        let colour_buffer = backend.allocate_buffer(16, MetalResourceStorage::Shared)?;
+        stats.buffer_allocations = stats.buffer_allocations.saturating_add(1);
+        let queue = backend.create_command_queue()?;
+        stats.queue_allocations = stats.queue_allocations.saturating_add(1);
+        Ok(Self {
+            _backend: backend,
+            queue,
+            target,
+            position_buffer,
+            colour_buffer,
+            pipeline,
+            width,
+            height,
+            pending: None,
+            stats,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// True while one committed command buffer has not been consumed by [`Self::wait`] or
+    /// [`Self::wait_without_readback`].
+    pub fn has_pending_frame(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Commit one triangle frame without waiting. The shared target and buffers stay owned by
+    /// this renderer until [`Self::wait`] or [`Self::wait_without_readback`] completes; a second
+    /// submit before then is refused.
+    pub fn submit(
+        &mut self,
+        background: Rgba8,
+        vertices_ndc: [[f32; 2]; 3],
+        color: Rgba8,
+    ) -> Result<(), GpuError> {
+        if self.pending.is_some() {
+            return Err(GpuError::Submission(
+                "a frame is already in flight; wait before submitting another".to_owned(),
+            ));
+        }
+        let started = Instant::now();
+
+        let mut positions = [0f32; 6];
+        for (index, vertex) in vertices_ndc.iter().enumerate() {
+            positions[index * 2] = vertex[0];
+            positions[index * 2 + 1] = vertex[1];
+        }
+        write_shared(&self.position_buffer, &positions)?;
+
+        let colour = [
+            f32::from(color.r) / 255.0,
+            f32::from(color.g) / 255.0,
+            f32::from(color.b) / 255.0,
+            f32::from(color.a) / 255.0,
+        ];
+        write_shared(&self.colour_buffer, &colour)?;
+
+        let pass = metal::RenderPassDescriptor::new();
+        let colour_attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
+            GpuError::Submission("the render pass has no colour attachment 0".to_owned())
+        })?;
+        colour_attachment.set_texture(Some(self.target.texture_ref()));
+        colour_attachment.set_load_action(metal::MTLLoadAction::Clear);
+        colour_attachment.set_store_action(metal::MTLStoreAction::Store);
+        colour_attachment.set_clear_color(metal::MTLClearColor::new(
+            f64::from(background.r) / 255.0,
+            f64::from(background.g) / 255.0,
+            f64::from(background.b) / 255.0,
+            f64::from(background.a) / 255.0,
+        ));
+
+        let command_buffer = self.queue.raw().new_command_buffer().to_owned();
+        let encoder = command_buffer.new_render_command_encoder(pass);
+        encoder.set_render_pipeline_state(&self.pipeline.pipeline);
+        encoder.set_vertex_buffer(0, Some(self.position_buffer.buffer_ref()), 0);
+        encoder.set_fragment_buffer(0, Some(self.colour_buffer.buffer_ref()), 0);
+        encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+        encoder.end_encoding();
+        command_buffer.commit();
+
+        self.stats.submissions = self.stats.submissions.saturating_add(1);
+        self.stats.submit_ns = self.stats.submit_ns.saturating_add(elapsed_ns(started));
+        self.pending = Some(command_buffer);
+        Ok(())
+    }
+
+    /// Wait for the one submitted frame and check its real Metal status, without copying the
+    /// target back to the CPU. The pending handle is consumed before returning, so the target
+    /// can be reused safely after a completed frame. A failed wait leaves no uncollectable frame.
+    pub fn wait_without_readback(&mut self) -> Result<MetalCommandStatus, GpuError> {
+        let started = Instant::now();
+        let command_buffer = self.pending.take().ok_or_else(|| {
+            GpuError::Submission("there is no submitted frame to wait for".to_owned())
+        })?;
+        command_buffer.wait_until_completed();
+        let status = MetalCommandStatus::from(command_buffer.status());
+        self.stats.waits = self.stats.waits.saturating_add(1);
+        self.stats.wait_ns = self.stats.wait_ns.saturating_add(elapsed_ns(started));
+        if !status.is_completed() {
+            return Err(GpuError::Submission(format!(
+                "the Metal render pass did not complete: {status:?}"
+            )));
+        }
+        self.stats.frames = self.stats.frames.saturating_add(1);
+        Ok(status)
+    }
+
+    /// Wait for the one submitted frame, check its real Metal status and read back the target.
+    /// The pending handle is consumed by [`Self::wait_without_readback`] before the readback, so
+    /// a failed wait does not leave a frame that can never be collected.
+    pub fn wait(&mut self) -> Result<MetalFrame, GpuError> {
+        let status = self.wait_without_readback()?;
+
+        let readback_started = Instant::now();
+        let pixels_len = usize::try_from(self.width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(GpuError::InvalidSize(self.width, self.height))?;
+        let mut pixels = vec![0u8; pixels_len];
+        self.target.read_rgba8(&mut pixels)?;
+        self.stats.readbacks = self.stats.readbacks.saturating_add(1);
+        self.stats.readback_ns = self
+            .stats
+            .readback_ns
+            .saturating_add(elapsed_ns(readback_started));
+
+        Ok(MetalFrame {
+            width: self.width,
+            height: self.height,
+            pixels,
+            status,
+            draws: 1,
+        })
+    }
+
+    /// The synchronous convenience form: submit then wait. Callers that need CPU/GPU overlap can
+    /// split this into [`Self::submit`] and [`Self::wait`] without changing resource ownership.
+    pub fn render(
+        &mut self,
+        background: Rgba8,
+        vertices_ndc: [[f32; 2]; 3],
+        color: Rgba8,
+    ) -> Result<MetalFrame, GpuError> {
+        self.submit(background, vertices_ndc, color)?;
+        self.wait()
+    }
+
+    /// Submit and wait for one frame without a pixel readback. This is the display/completion
+    /// path for callers that do not need the target on the CPU; it avoids the full RGBA8 copy.
+    pub fn render_without_readback(
+        &mut self,
+        background: Rgba8,
+        vertices_ndc: [[f32; 2]; 3],
+        color: Rgba8,
+    ) -> Result<MetalCommandStatus, GpuError> {
+        self.submit(background, vertices_ndc, color)?;
+        self.wait_without_readback()
+    }
+
+    pub fn stats(&self) -> MetalFrameRendererStats {
+        self.stats
+    }
+}
+
+impl Drop for MetalFrameRenderer {
+    /// Do not destroy the target, buffers or queue while a committed command buffer still uses
+    /// them. The normal path consumes the pending handle in `wait`; this covers early drop.
+    fn drop(&mut self) {
+        if let Some(command_buffer) = self.pending.take() {
+            command_buffer.wait_until_completed();
+        }
+    }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Copy a typed slice into a shared Metal buffer, checking the destination length first.
 fn write_shared<T: Copy>(buffer: &MetalBuffer, values: &[T]) -> Result<(), GpuError> {
     let bytes = std::mem::size_of_val(values);
@@ -1438,8 +2271,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn backend() -> MetalBackend {
-        MetalBackend::initialize().expect("the test Mac has a Metal device")
+        MetalBackend::initialize_in_memory().expect("the test Mac has a Metal device")
     }
+
+    const COPY_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    dst.write(src.read(gid), gid);
+}
+"#;
 
     fn rgba8_spec() -> MetalTextureSpec {
         MetalTextureSpec {
@@ -1591,6 +2435,157 @@ kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
             .expect_err("malformed MSL must not compile");
         assert!(matches!(error, GpuError::Shader(_)), "{error:?}");
         assert!(error.to_string().contains("Metal compiler"), "{error}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hot_shader_hit_does_not_compile_the_source_again() {
+        let backend = backend();
+        let source = format!("{COPY_SOURCE}\n// hot hit\n");
+        let first = backend
+            .compile_compute_pipeline(&source, "arcane_copy")
+            .expect("first compile");
+        let second = backend
+            .compile_compute_pipeline(&source, "arcane_copy")
+            .expect("hot compile");
+        assert!(Arc::ptr_eq(&first, &second));
+        let stats = backend.shader_cache_stats();
+        assert_eq!(stats.source_compiles, 1);
+        assert!(stats.hot_hits >= 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hot_shader_reuse_stays_stable_over_many_requests() {
+        let backend = backend();
+        let source = format!("{COPY_SOURCE}\n// long session\n");
+        let first = backend
+            .compile_compute_pipeline(&source, "arcane_copy")
+            .expect("first compile");
+        for _ in 0..10_000 {
+            let pipeline = backend
+                .compile_compute_pipeline(&source, "arcane_copy")
+                .expect("hot request");
+            assert!(Arc::ptr_eq(&first, &pipeline));
+        }
+        let stats = backend.shader_cache_stats();
+        assert_eq!(stats.source_compiles, 1);
+        assert!(stats.hot_hits >= 10_000);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hot_cache_evicts_the_oldest_pipeline_at_the_limit() {
+        let backend = backend();
+        for index in 0..3 {
+            let source = format!("{COPY_SOURCE}\n// eviction {index}\n");
+            backend
+                .compile_compute_pipeline(&source, "arcane_copy")
+                .expect("unique compile");
+        }
+        let stats = backend.shader_cache_stats();
+        assert_eq!(stats.source_compiles, 3);
+        assert!(stats.hot_pipeline_entries <= 2);
+        assert!(stats.hot_cache_evictions >= 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn concurrent_same_key_requests_share_one_compilation() {
+        let backend = Arc::new(
+            MetalBackend::initialize_in_memory().expect("the test Mac has a Metal device"),
+        );
+        let source = format!("{COPY_SOURCE}\n// concurrent same key\n");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let backend = Arc::clone(&backend);
+            let barrier = Arc::clone(&barrier);
+            let source = source.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                backend
+                    .compile_compute_pipeline(&source, "arcane_copy")
+                    .expect("concurrent compile")
+            }));
+        }
+        let pipelines: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().expect("compile thread"))
+            .collect();
+        assert!(pipelines
+            .iter()
+            .all(|pipeline| Arc::ptr_eq(pipeline, &pipelines[0])));
+        assert_eq!(backend.shader_cache_stats().source_compiles, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn distinct_keys_can_compile_concurrently() {
+        let backend = Arc::new(
+            MetalBackend::initialize_in_memory().expect("the test Mac has a Metal device"),
+        );
+        let mut threads = Vec::new();
+        for index in 0..2 {
+            let backend = Arc::clone(&backend);
+            let source = format!("{COPY_SOURCE}\n// distinct {index}\n");
+            threads.push(std::thread::spawn(move || {
+                backend
+                    .compile_compute_pipeline(&source, "arcane_copy")
+                    .expect("distinct compile")
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("distinct thread");
+        }
+        assert_eq!(backend.shader_cache_stats().source_compiles, 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn async_compilation_returns_a_handle_and_propagates_failure() {
+        let backend = Arc::new(
+            MetalBackend::initialize_in_memory().expect("the test Mac has a Metal device"),
+        );
+        let source = format!("{COPY_SOURCE}\n// async\n");
+        let handle = backend
+            .compile_compute_pipeline_async(source, "arcane_copy".to_owned())
+            .expect("async handle");
+        let mut result = None;
+        for _ in 0..1_000 {
+            if let Some(value) = handle.try_wait() {
+                result = Some(value);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pipeline = match result {
+            Some(result) => result.expect("async pipeline"),
+            None => handle.wait().expect("async wait"),
+        };
+        assert_eq!(pipeline.entry(), "arcane_copy");
+
+        let bad = backend
+            .compile_compute_pipeline_async("kernel void broken(".to_owned(), "broken".to_owned())
+            .expect("async bad handle");
+        let error = bad.wait().expect_err("malformed async shader");
+        assert!(matches!(error, GpuError::Shader(_)));
+        assert!(backend.shader_cache_stats().compile_failures >= 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_compile_does_not_poison_a_later_retry() {
+        let backend = backend();
+        assert!(backend
+            .compile_compute_pipeline("kernel void broken(", "broken")
+            .is_err());
+        let source = format!("{COPY_SOURCE}\n// retry\n");
+        let pipeline = backend
+            .compile_compute_pipeline(&source, "arcane_copy")
+            .expect("retry after failure");
+        assert_eq!(pipeline.entry(), "arcane_copy");
+        assert_eq!(backend.shader_cache_stats().source_compiles, 1);
     }
 
     #[cfg(target_os = "macos")]
@@ -1943,6 +2938,234 @@ kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
         assert!(matches!(
             backend.render_triangle(16_385, 64, Rgba8::BLACK, [[0.0, 0.0]; 3], Rgba8::RED),
             Err(GpuError::InvalidSize(16_385, 64))
+        ));
+    }
+
+    #[test]
+    fn frame_stats_explicitly_report_unavailable_gpu_timestamps() {
+        const { assert!(!MetalFrameRendererStats::GPU_EXECUTION_TIMESTAMPS_AVAILABLE) };
+        let stats = MetalFrameRendererStats {
+            submit_ns: 4,
+            wait_ns: 5,
+            readback_ns: 6,
+            ..MetalFrameRendererStats::default()
+        };
+        assert_eq!(stats.submit_ns, 4);
+        assert_eq!(stats.wait_ns, 5);
+        assert_eq!(stats.readback_ns, 6);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reusable_renderer_matches_the_one_shot_render_pass() {
+        let backend = Arc::new(backend());
+        let mut renderer =
+            MetalFrameRenderer::new(Arc::clone(&backend), 64, 64).expect("reusable renderer");
+        let vertices = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
+        let reusable = renderer
+            .render(Rgba8::BLACK, vertices, Rgba8::RED)
+            .expect("reusable frame");
+        let one_shot = backend
+            .render_triangle(64, 64, Rgba8::BLACK, vertices, Rgba8::RED)
+            .expect("one-shot frame");
+        assert_eq!(
+            reusable, one_shot,
+            "the reusable renderer must produce exactly the one-shot frame"
+        );
+        assert_eq!(renderer.stats().frames, 1);
+        assert_eq!(renderer.stats().target_allocations, 1);
+        assert_eq!(renderer.stats().buffer_allocations, 2);
+        assert_eq!(renderer.stats().queue_allocations, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reusable_renderer_keeps_its_resources_across_many_frames() {
+        let backend = Arc::new(backend());
+        let mut renderer =
+            MetalFrameRenderer::new(Arc::clone(&backend), 64, 64).expect("reusable renderer");
+        let compiles_before = backend.render_pipeline_compiles();
+        for frame_index in 0..32 {
+            let frame = renderer
+                .render(
+                    Rgba8::BLACK,
+                    [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                    Rgba8::RED,
+                )
+                .expect("repeated frame");
+            assert!(frame.status.is_completed(), "frame {frame_index}");
+            assert_eq!(frame.pixel(32, 32), Some([255, 0, 0, 255]));
+            assert!(!renderer.has_pending_frame());
+        }
+        let stats = renderer.stats();
+        assert_eq!(stats.frames, 32);
+        assert_eq!(stats.submissions, 32);
+        assert_eq!(stats.waits, 32);
+        assert_eq!(stats.readbacks, 32);
+        assert_eq!(stats.target_allocations, 1);
+        assert_eq!(stats.buffer_allocations, 2);
+        assert_eq!(stats.queue_allocations, 1);
+        assert_eq!(
+            backend.render_pipeline_compiles(),
+            compiles_before,
+            "repeated frames must not compile the cached pipeline again"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reusable_renderer_refuses_a_second_frame_until_wait() {
+        let backend = Arc::new(backend());
+        let mut renderer = MetalFrameRenderer::new(backend, 16, 16).expect("renderer");
+        let vertices = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
+        renderer
+            .submit(Rgba8::BLACK, vertices, Rgba8::RED)
+            .expect("first submit");
+        assert!(renderer.has_pending_frame());
+        assert!(matches!(
+            renderer.submit(Rgba8::BLACK, vertices, Rgba8::RED),
+            Err(GpuError::Submission(_))
+        ));
+        let frame = renderer.wait().expect("first wait");
+        assert!(frame.status.is_completed());
+        assert!(!renderer.has_pending_frame());
+        assert_eq!(renderer.stats().submissions, 1);
+        assert_eq!(renderer.stats().waits, 1);
+        assert!(matches!(renderer.wait(), Err(GpuError::Submission(_))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reusable_renderer_can_complete_without_reading_pixels() {
+        let backend = Arc::new(backend());
+        let mut renderer =
+            MetalFrameRenderer::new(Arc::clone(&backend), 64, 64).expect("reusable renderer");
+        let vertices = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
+        let first = renderer
+            .render(Rgba8::BLACK, vertices, Rgba8::RED)
+            .expect("baseline frame");
+        assert!(first.status.is_completed());
+        let readbacks_before = renderer.stats().readbacks;
+        for frame_index in 0..8 {
+            let status = renderer
+                .render_without_readback(Rgba8::BLACK, vertices, Rgba8::RED)
+                .expect("no-readback frame");
+            assert!(status.is_completed(), "frame {frame_index}");
+            assert!(!renderer.has_pending_frame());
+        }
+        let stats = renderer.stats();
+        assert_eq!(stats.frames, 9);
+        assert_eq!(stats.submissions, 9);
+        assert_eq!(stats.waits, 9);
+        assert_eq!(stats.readbacks, readbacks_before);
+        assert!(matches!(
+            renderer.wait_without_readback(),
+            Err(GpuError::Submission(_))
+        ));
+
+        // The target must be reusable after the no-readback completion, and must still hold the
+        // same rendered pixels as the one-shot path.
+        let reusable = renderer
+            .render(Rgba8::BLACK, vertices, Rgba8::RED)
+            .expect("readback after no-readback frames");
+        let one_shot = backend
+            .render_triangle(64, 64, Rgba8::BLACK, vertices, Rgba8::RED)
+            .expect("one-shot frame");
+        assert_eq!(reusable, one_shot);
+        assert_eq!(renderer.stats().frames, 10);
+        assert_eq!(renderer.stats().readbacks, readbacks_before + 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn independent_reusable_renderers_submit_from_two_threads() {
+        let Ok(backend) = MetalBackend::initialize() else {
+            eprintln!("skipping multithreaded Metal renderer test: no Metal device");
+            return;
+        };
+        let backend = Arc::new(backend);
+        let mut threads = Vec::new();
+        for thread_index in 0..2 {
+            let thread_backend = Arc::clone(&backend);
+            threads.push(std::thread::spawn(move || {
+                let mut renderer =
+                    MetalFrameRenderer::new(thread_backend, 32, 32).expect("thread renderer");
+                for frame_index in 0..8 {
+                    let frame = renderer
+                        .render(
+                            Rgba8::BLACK,
+                            [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                            Rgba8::RED,
+                        )
+                        .expect("thread frame");
+                    assert!(
+                        frame.status.is_completed(),
+                        "thread {thread_index} frame {frame_index}"
+                    );
+                    assert_eq!(frame.pixel(16, 16), Some([255, 0, 0, 255]));
+                }
+                renderer.stats()
+            }));
+        }
+        for thread in threads {
+            let stats = thread.join().expect("renderer thread");
+            assert_eq!(stats.frames, 8);
+            assert_eq!(stats.target_allocations, 1);
+            assert_eq!(stats.buffer_allocations, 2);
+            assert_eq!(stats.queue_allocations, 1);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_renderer_retains_the_backend_and_drains_a_pending_frame_on_drop() {
+        let backend = Arc::new(backend());
+        let mut renderer = MetalFrameRenderer::new(Arc::clone(&backend), 32, 32)
+            .expect("renderer with retained backend");
+        drop(backend);
+        let frame = renderer
+            .render(
+                Rgba8::BLACK,
+                [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                Rgba8::RED,
+            )
+            .expect("frame after the caller dropped the backend");
+        assert_eq!(frame.pixel(16, 16), Some([255, 0, 0, 255]));
+
+        renderer
+            .submit(
+                Rgba8::BLACK,
+                [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                Rgba8::RED,
+            )
+            .expect("pending frame");
+        drop(renderer);
+
+        // A new renderer proves the dropped renderer did not leave the device or queue unusable.
+        let backend = Arc::new(self::backend());
+        let mut next = MetalFrameRenderer::new(backend, 32, 32).expect("next renderer");
+        let frame = next
+            .render(
+                Rgba8::BLACK,
+                [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]],
+                Rgba8::RED,
+            )
+            .expect("frame after early drop");
+        assert_eq!(frame.pixel(16, 16), Some([255, 0, 0, 255]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reusable_renderer_refuses_invalid_sizes() {
+        let backend = Arc::new(backend());
+        assert!(matches!(
+            MetalFrameRenderer::new(backend, 0, 64),
+            Err(GpuError::InvalidSize(0, 64))
+        ));
+        let backend = Arc::new(self::backend());
+        assert!(matches!(
+            MetalFrameRenderer::new(backend, 64, 16_385),
+            Err(GpuError::InvalidSize(64, 16_385))
         ));
     }
 }

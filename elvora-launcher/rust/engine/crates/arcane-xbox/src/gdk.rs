@@ -3587,9 +3587,10 @@ impl Gdk {
 
     /// Dispatches one guest indirect call through the D3D12.X device vtable. The only guest
     /// Development diagnostic used by `xbox-start` when `ELVORA_ARCANE_QUEUE_PROBE=1` is set.
-    /// It creates a real queue through the guest ABI, submits an empty Metal command buffer via
-    /// `ExecuteCommandLists(0, null)`, then submits a real blit fill through that queue and
-    /// verifies the bytes. It is an app-level diagnostic, not a GTA guest submission.
+    /// It creates a real queue through the guest ABI, verifies that `ExecuteCommandLists(0, null)`
+    /// is a no-work call that creates no native submission, then submits a real blit fill through
+    /// that queue and verifies the bytes. It is an app-level diagnostic, not a GTA guest
+    /// submission.
     #[cfg(target_os = "macos")]
     pub fn d3d12_queue_probe(&mut self, memory: &mut dyn Memory) -> Result<String, String> {
         let mut probe_device = 0_u64;
@@ -3683,14 +3684,23 @@ impl Gdk {
                     empty.value
                 ));
             }
-            let empty_status = self
+            let empty_record = self
                 .d3d12
                 .queue(probe_queue)
-                .and_then(|record| record.last_submission)
-                .map(|submission| submission.label())
-                .unwrap_or("none");
-            if empty_status != "Completed" {
-                return Err(format!("empty Metal submission ended in {empty_status}"));
+                .ok_or_else(|| "queue record disappeared after the no-work call".to_owned())?;
+            if empty_record.submissions != 0 || empty_record.last_submission.is_some() {
+                return Err("a zero-list submission created native GPU work".to_owned());
+            }
+            if empty_record.native.pending_submissions() != 0 {
+                return Err("a zero-list submission left native queue work pending".to_owned());
+            }
+            if self.d3d12.queue_submissions != 0 {
+                return Err(
+                    "a zero-list submission advanced the native submission counter".to_owned(),
+                );
+            }
+            if self.d3d12.last_queue_submission.as_deref() != Some("NoWork") {
+                return Err("a zero-list submission was not recorded as NoWork".to_owned());
             }
 
             let heap = self.probe_alloc(memory, crate::d3d12::HEAP_PROPERTIES_BYTES as u64)?;
@@ -3816,8 +3826,8 @@ impl Gdk {
                 return Err("queue probe completed with live resources".to_owned());
             }
             Ok(format!(
-                "real Metal queue type=DIRECT submissions=2 empty=Completed fill=Completed filled=64/64 queues_created={} live=0",
-                status.queues_created
+                "real Metal queue type=DIRECT submissions={} empty=NoWork fill=Completed filled=64/64 queues_created={} live=0",
+                status.queue_submissions, status.queues_created
             ))
         })();
         if result.is_err() {
@@ -5376,40 +5386,21 @@ impl Gdk {
                 let count = raw_count as u32;
                 let lists = arguments.get(2).copied().unwrap_or(0);
                 if count == 0 {
-                    let (queue_type, submission, error) = {
-                        let record = self.d3d12.queue_mut(this).expect("checked queue");
-                        let queue_type = record.desc.list_type;
-                        match record.native.submit_empty() {
-                            Ok(submission) => {
-                                record.submissions = record.submissions.saturating_add(1);
-                                record.last_submission = Some(submission);
-                                (queue_type, Some(submission), None)
-                            }
-                            Err(error) => (queue_type, None, Some(error.to_string())),
-                        }
-                    };
-                    self.d3d12.queue_submissions = self.d3d12.queue_submissions.saturating_add(1);
+                    // D3D12 permits a null list array when the count is zero. No GPU command
+                    // exists, so committing and waiting for an empty Metal command buffer would
+                    // add a useless CPU/GPU round trip. Report an explicit no-work outcome and
+                    // leave every native submission counter unchanged.
+                    let queue_type = self
+                        .d3d12
+                        .queue(this)
+                        .expect("checked queue")
+                        .desc
+                        .list_type;
                     self.d3d12.last_queue_type = Some(queue_type);
-                    if let Some(submission) = submission {
-                        self.d3d12.last_queue_submission = Some(submission.label().to_owned());
-                        self.d3d12.last_queue_error = None;
-                        self.d3d12.note(
-                            function,
-                            if submission.is_completed() {
-                                0
-                            } else {
-                                E_FAIL as u32
-                            },
-                        );
-                        return Ok((
-                            if submission.is_completed() { 0 } else { E_FAIL },
-                            GdkStatus::Success,
-                        ));
-                    }
-                    self.d3d12.last_queue_submission = Some("Error".to_owned());
-                    self.d3d12.last_queue_error = error;
-                    self.d3d12.note(function, E_FAIL as u32);
-                    return Ok((E_FAIL, GdkStatus::Success));
+                    self.d3d12.last_queue_submission = Some("NoWork".to_owned());
+                    self.d3d12.last_queue_error = None;
+                    self.d3d12.note(function, 0);
+                    return Ok((0, GdkStatus::Success));
                 }
                 if lists == 0 {
                     self.d3d12.last_queue_error =
@@ -5477,38 +5468,14 @@ impl Gdk {
                     self.d3d12.note(function, E_NOTIMPL as u32);
                     return Ok((E_NOTIMPL, GdkStatus::Success));
                 }
-                // A closed list with no recorded commands has a real empty Metal equivalent.
-                let (submission, error) = {
-                    let record = self.d3d12.queue_mut(this).expect("checked queue");
-                    match record.native.submit_empty() {
-                        Ok(submission) => {
-                            record.submissions = record.submissions.saturating_add(1);
-                            record.last_submission = Some(submission);
-                            (Some(submission), None)
-                        }
-                        Err(error) => (None, Some(error.to_string())),
-                    }
-                };
-                self.d3d12.queue_submissions = self.d3d12.queue_submissions.saturating_add(1);
+                // A closed list with no recorded commands contains no GPU work. Preserve the
+                // D3D12 no-op semantics without creating an empty Metal submission; only the
+                // diagnostic changes, and no native submission counter moves.
                 self.d3d12.last_queue_type = Some(queue_type);
-                if let Some(submission) = submission {
-                    self.d3d12.last_queue_submission = Some(submission.label().to_owned());
-                    if submission.is_completed() {
-                        self.d3d12.last_queue_error = None;
-                        self.d3d12.note(function, 0);
-                        return Ok((0, GdkStatus::Success));
-                    }
-                    self.d3d12.last_queue_error = Some(format!(
-                        "empty command-list submission finished as {}",
-                        submission.label()
-                    ));
-                    self.d3d12.note(function, E_FAIL as u32);
-                    return Ok((E_FAIL, GdkStatus::Success));
-                }
-                self.d3d12.last_queue_submission = Some("Error".to_owned());
-                self.d3d12.last_queue_error = error;
-                self.d3d12.note(function, E_FAIL as u32);
-                Ok((E_FAIL, GdkStatus::Success))
+                self.d3d12.last_queue_submission = Some("NoWork".to_owned());
+                self.d3d12.last_queue_error = None;
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
             }
             "D3D12CommandQueueGetDesc" => {
                 let out = arguments.get(1).copied().unwrap_or(0);
@@ -10956,6 +10923,15 @@ mod tests {
             .value,
             0
         );
+        assert_eq!(gdk.d3d12.queue(queue).expect("queue record").submissions, 0);
+        assert!(gdk
+            .d3d12
+            .queue(queue)
+            .expect("queue record")
+            .last_submission
+            .is_none());
+        assert_eq!(gdk.d3d12.queue_submissions, 0);
+        assert_eq!(gdk.d3d12.last_queue_submission.as_deref(), Some("NoWork"));
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -11070,20 +11046,18 @@ mod tests {
                 &mut image,
                 "d3d12_xs.dll",
                 "D3D12CommandQueueExecuteCommandLists",
-                &[direct, 0, 0]
+                &[direct, 0, 0x400]
             )
-            .expect("empty Metal submission")
+            .expect("zero-list no-work submission")
             .value,
             0
         );
-        assert_eq!(
-            gdk.d3d12
-                .queue(direct)
-                .expect("direct record")
-                .last_submission
-                .map(|s| s.label()),
-            Some("Completed")
-        );
+        let direct_record = gdk.d3d12.queue(direct).expect("direct record");
+        assert_eq!(direct_record.submissions, 0);
+        assert_eq!(direct_record.native.pending_submissions(), 0);
+        assert!(direct_record.last_submission.is_none());
+        assert_eq!(gdk.d3d12.queue_submissions, 0);
+        assert_eq!(gdk.d3d12.last_queue_submission.as_deref(), Some("NoWork"));
         image
             .write(0x450, &0xdead_beef_u64.to_le_bytes())
             .expect("query queue sentinel");
@@ -11191,7 +11165,7 @@ mod tests {
         );
         assert_eq!(
             gdk.d3d12.queue(direct).expect("direct record").submissions,
-            1,
+            0,
             "an invalid list submission does not reach Metal"
         );
 
@@ -11918,12 +11892,20 @@ mod tests {
                 "D3D12CommandQueueExecuteCommandLists",
                 &[queue, 1, 0x300]
             )
-            .expect("empty list submission")
+            .expect("empty list no-work submission")
             .value,
             0,
-            "a closed list with no recorded commands has a real empty Metal submission"
+            "a closed list with no recorded commands is a no-op with no Metal submission"
         );
-        assert_eq!(gdk.d3d12.queue(queue).expect("queue record").submissions, 1);
+        assert_eq!(gdk.d3d12.queue(queue).expect("queue record").submissions, 0);
+        assert!(gdk
+            .d3d12
+            .queue(queue)
+            .expect("queue record")
+            .last_submission
+            .is_none());
+        assert_eq!(gdk.d3d12.queue_submissions, 0);
+        assert_eq!(gdk.d3d12.last_queue_submission.as_deref(), Some("NoWork"));
 
         assert_eq!(
             gdk.call(
@@ -11989,7 +11971,7 @@ mod tests {
         );
         assert_eq!(
             gdk.d3d12.queue(queue).expect("queue record").submissions,
-            1,
+            0,
             "the refused recorded list did not reach Metal"
         );
         assert_eq!(
@@ -12019,12 +12001,14 @@ mod tests {
                 "D3D12CommandQueueExecuteCommandLists",
                 &[queue, 1, 0x300]
             )
-            .expect("empty submission after Reset")
+            .expect("no-work submission after Reset")
             .value,
             0,
             "Reset must discard the previous refused recording"
         );
-        assert_eq!(gdk.d3d12.queue(queue).expect("queue record").submissions, 2);
+        assert_eq!(gdk.d3d12.queue(queue).expect("queue record").submissions, 0);
+        assert_eq!(gdk.d3d12.queue_submissions, 0);
+        assert_eq!(gdk.d3d12.last_queue_submission.as_deref(), Some("NoWork"));
 
         image
             .write(0x320, &crate::d3d12::ID3D12_GRAPHICS_COMMAND_LIST)
@@ -12399,7 +12383,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn d3d12_queue_probe_submits_empty_and_filled_metal_work() {
+    fn d3d12_queue_probe_skips_empty_work_and_submits_filled_metal_work() {
         let Ok(metal) = MetalBackend::initialize() else {
             eprintln!("skipping D3D12 queue probe test: this Mac has no Metal device");
             return;
@@ -12411,7 +12395,8 @@ mod tests {
             .d3d12_queue_probe(&mut image)
             .expect("real Metal queue probe");
         assert!(report.contains("real Metal queue type=DIRECT"));
-        assert!(report.contains("empty=Completed"));
+        assert!(report.contains("submissions=1"));
+        assert!(report.contains("empty=NoWork"));
         assert!(report.contains("fill=Completed"));
         assert!(report.contains("filled=64/64"));
         assert!(report.contains("live=0"));

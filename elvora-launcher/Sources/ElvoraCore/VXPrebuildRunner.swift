@@ -173,15 +173,13 @@ public enum VXPrebuildRunner {
 
         let finished = Date()
         try? handle.synchronize()
-        let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-        let parsed = VXPrebuildParser.parse(text)
+        let parsed = VXPrebuildParser.parse(file: log)
         let prebuiltIndex = cacheURL.appendingPathComponent("pipelines/prebuilt-pipelines.txt")
         let prebuiltIndexBytes = fileBytes(prebuiltIndex)
         // The runtime's index describes the whole host library, which may contain pipelines from
         // earlier manifests. Report only keys selected by this exact manifest.
         let selectedKeys = Set(manifest.keys.map { $0.lowercased() })
-        let successfulKeyList = VXPrebuildIndex.keys(at: prebuiltIndex)
-            .filter(selectedKeys.contains)
+        let successfulKeyList = VXPrebuildIndex.keys(at: prebuiltIndex, matching: selectedKeys)
         let successfulKeys = successfulKeyList.count
         // Never read terminationStatus after a failed launch: Foundation raises an uncatchable
         // exception for a task that never started.
@@ -241,6 +239,17 @@ public enum VXPrebuildRunner {
             failure = "The prebuild status marker could not be updated: \(error.localizedDescription)"
             succeeded = false
         }
+        let prebuildStatus: VXPrebuildStatus
+        if succeeded {
+            prebuildStatus = .succeeded
+        } else if failure == nil, parsed != nil, status == 0 {
+            // The runtime completed and printed its summary, but coverage was incomplete (for
+            // example a refused pipeline or a missing selected key). This is partial, not a
+            // successful prebuild and not an execution failure.
+            prebuildStatus = .partial
+        } else {
+            prebuildStatus = .failed
+        }
         return VXPrebuildResult(
             manifestFingerprint: manifest.fingerprint,
             mode: mode,
@@ -281,7 +290,8 @@ public enum VXPrebuildRunner {
             finishedAt: finished,
             succeeded: succeeded,
             completed: parsed != nil,
-            failure: failure
+            failure: failure,
+            status: prebuildStatus
         )
     }
 

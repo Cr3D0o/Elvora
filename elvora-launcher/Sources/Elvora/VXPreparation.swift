@@ -3,8 +3,8 @@ import Foundation
 
 /// The visible preparation phase for one Xbox title. `warming` is local to the launcher; a
 /// stopped or crashed warm is shown as partial from the persisted result instead.
-struct VXPreparationState: Equatable {
-    enum Phase: String, Equatable {
+struct VXPreparationState: Equatable, Sendable {
+    enum Phase: String, Equatable, Sendable {
         case idle, recording, warming, prebuilding, failed
     }
 
@@ -16,6 +16,60 @@ struct VXPreparationState: Equatable {
     var prebuild: VXPrebuildResult? = nil
 
     var isBusy: Bool { phase == .warming || phase == .prebuilding }
+}
+
+/// One display-only read of the manifest and the two result stores. The performance panel needs
+/// all three together; loading them through the individual accessors repeats the manifest scan
+/// and decodes the warm/prebuild history more than once.
+struct VXPreparationSnapshot: Sendable {
+    var manifest: VXManifest?
+    var warm: VXWarmResult?
+    var prebuild: VXPrebuildResult?
+
+    init(manifest: VXManifest? = nil, warm: VXWarmResult? = nil,
+         prebuild: VXPrebuildResult? = nil) {
+        self.manifest = manifest
+        self.warm = warm
+        self.prebuild = prebuild
+    }
+
+    /// Reads the exact manifest and both result stores for one cache identity. This is display
+    /// data only; it is safe to call off the main actor and is used by the Performance lab's
+    /// prepared snapshot so no store is decoded in a SwiftUI body.
+    static func read(cache: VXCacheState?,
+                     manifestStore: VXManifestStore = VXManifestStore(),
+                     warmStore: VXWarmStore = VXWarmStore(),
+                     prebuildStore: VXPrebuildStore = VXPrebuildStore()) -> VXPreparationSnapshot {
+        guard let cache else { return VXPreparationSnapshot() }
+        guard let manifest = manifestStore.loadLatest(titleID: cache.identity.titleID,
+                                                     identity: cache.identity.digest) else {
+            return VXPreparationSnapshot()
+        }
+        let warm = (try? warmStore.load())?.result(for: manifest)
+        let prebuild = prebuildStore.result(for: manifest)
+        return VXPreparationSnapshot(manifest: manifest, warm: warm, prebuild: prebuild)
+    }
+
+    /// Live preparation data may be used only for the cache it was prepared against. The
+    /// manifest must match the current identity, and each result must belong to that exact
+    /// manifest fingerprint; otherwise the matching field is dropped and the caller reads the
+    /// current store. The phase and message stay for activity labels.
+    static func validatedLive(_ live: VXPreparationState?,
+                              cacheIdentity: String?,
+                              cacheTitleID: String?) -> VXPreparationState? {
+        guard let live, let manifest = live.manifest,
+              let cacheIdentity, let cacheTitleID,
+              manifest.identity == cacheIdentity,
+              manifest.titleID == cacheTitleID else { return nil }
+        var validated = live
+        validated.result = live.result?.manifestFingerprint == manifest.fingerprint
+            ? live.result
+            : nil
+        validated.prebuild = live.prebuild?.manifestFingerprint == manifest.fingerprint
+            ? live.prebuild
+            : nil
+        return validated
+    }
 }
 
 /// A cancellation flag read by the synchronous warm runner. NSLock keeps the main actor's
@@ -92,6 +146,8 @@ extension AppModel {
                                                       activity: activity)
             if vxPreparationProgressByGame[id] != progress {
                 vxPreparationProgressByGame[id] = progress
+                invalidateVXCacheReport()
+                invalidatePerformanceLabSnapshot()
             }
             return
         }
@@ -118,6 +174,8 @@ extension AppModel {
                   self.vxPreparationIdentity(for: id) == identity else { return }
             if self.vxPreparationProgressByGame[id] != progress {
                 self.vxPreparationProgressByGame[id] = progress
+                self.invalidateVXCacheReport()
+                self.invalidatePerformanceLabSnapshot()
             }
             if self.vxPerformanceOverlay != nil, self.xboxVX?.gameID == id {
                 self.updateVXPerformanceOverlay()
@@ -347,26 +405,30 @@ extension AppModel {
             switch outcome {
             case .prebuilt(let manifest, let result):
                 // A refusal is a real, expected outcome (the runtime cannot translate a compute
-                // pipeline), not a failed run. It stays visible as PARTIAL, not as an error.
-                let partialSuccess = result.completed && result.failure == nil
-                    && !result.succeeded && result.partial
+                // pipeline), not a failed run. The persisted effective status is authoritative:
+                // a completed full-count record marked failed must stay failed.
+                let status = result.effectiveStatus
+                let partialSuccess = status == .partial
+                let complete = status == .succeeded
+                let failureMessage = result.failure
+                    ?? "The prebuild record is marked \(status.rawValue)."
                 self.xboxVXPreparation = VXPreparationState(gameID: id,
-                                                            phase: result.succeeded || partialSuccess ? .idle : .failed,
+                                                            phase: complete || partialSuccess ? .idle : .failed,
                                                             message: partialSuccess
                                                                 ? "Partial: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected pipeline(s) ready; \(result.refused) refused; \(max(0, result.matchedKeys - (result.successfulKeys ?? 0))) matched but missing."
-                                                                : result.failure,
+                                                                : (complete ? nil : failureMessage),
                                                             manifest: manifest,
                                                             result: self.currentVXWarmResult(gameID: id),
                                                             prebuild: result)
                 self.refreshVXPreparationProgress(gameID: id)
-                if result.succeeded {
+                if complete {
                     self.show("VORTEX host prebuild matched \(result.matchedKeys)/\(result.requestedKeys) key(s); \(result.newlyBuilt) newly built.",
                               symbol: "shippingbox")
                 } else if partialSuccess {
                     self.show("VORTEX host prebuild finished partially: \(result.successfulKeys ?? 0)/\(result.requestedKeys) selected ready, \(result.refused) refused.",
                               symbol: "exclamationmark.triangle.fill")
                 } else {
-                    self.show("VORTEX host prebuild could not complete: \(result.failure ?? "the runtime did not report a result")",
+                    self.show("VORTEX host prebuild could not complete: \(failureMessage)",
                               symbol: "exclamationmark.triangle.fill")
                 }
             case .failed(let message):

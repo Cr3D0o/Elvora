@@ -34,6 +34,8 @@ final class VXLiveStatsTests: XCTestCase {
 
     private func prebuild(_ manifest: VXManifest, requested: Int, matched: Int,
                           refused: Int, successful: Int?, succeeded: Bool = false,
+                          completed: Bool? = nil, failure: String? = nil,
+                          status: VXPrebuildStatus? = nil,
                           fingerprint: String? = nil) -> VXPrebuildResult {
         VXPrebuildResult(manifestFingerprint: fingerprint ?? manifest.fingerprint,
                          mode: manifest.mode, titleID: manifest.titleID,
@@ -42,7 +44,8 @@ final class VXLiveStatsTests: XCTestCase {
                          requestedKeys: requested, matchedKeys: matched,
                          unmatchedKeys: max(0, requested - matched), refused: refused,
                          successfulKeys: successful, logPath: "/tmp/prebuild.log",
-                         succeeded: succeeded, completed: succeeded)
+                         succeeded: succeeded, completed: completed ?? succeeded,
+                         failure: failure, status: status)
     }
 
     func testAppendParsesOnlyMeasuredReportWindowsAndKeepsLatest() {
@@ -162,22 +165,24 @@ final class VXLiveStatsTests: XCTestCase {
     func testExactPrebuildCountsOnlyMeasuredSuccessfulKeysAndSetsAsideUnavailableOnes() {
         let manifest = manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
-        let host = prebuild(manifest, requested: 100, matched: 95, refused: 3, successful: 92)
+        let host = prebuild(manifest, requested: 100, matched: 95, refused: 0, successful: 95,
+                            succeeded: true, status: .succeeded)
         let progress = VXPreparationProgress.make(manifest: manifest, warm: warmed,
                                                   prebuild: host, activity: .idle)
         XCTAssertEqual(progress.stage, .ready)
-        XCTAssertEqual(progress.hostTotal, 92)
-        XCTAssertEqual(progress.hostReady, 92)
+        XCTAssertEqual(progress.hostTotal, 95)
+        XCTAssertEqual(progress.hostReady, 95)
         XCTAssertEqual(progress.hostRemaining, 0)
-        XCTAssertEqual(progress.hostUnavailable, 8)
-        XCTAssertEqual(progress.hostRefused, 3)
+        XCTAssertEqual(progress.hostUnavailable, 5)
+        XCTAssertEqual(progress.hostRefused, 0)
         XCTAssertEqual(try XCTUnwrap(progress.fraction), 1)
     }
 
     func testPartialPrebuildKeepsOnlyItsSuccessfulKeysReady() throws {
         let manifest = manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
-        let host = prebuild(manifest, requested: 100, matched: 95, refused: 3, successful: 80)
+        let host = prebuild(manifest, requested: 100, matched: 95, refused: 3, successful: 80,
+                            completed: true, status: .partial)
         let progress = VXPreparationProgress.make(manifest: manifest, warm: warmed,
                                                   prebuild: host, activity: .prebuilding)
         XCTAssertEqual(progress.stage, .prebuilding)
@@ -186,6 +191,47 @@ final class VXLiveStatsTests: XCTestCase {
         XCTAssertEqual(progress.hostRemaining, 12)
         XCTAssertEqual(progress.hostUnavailable, 8)
         XCTAssertLessThan(try XCTUnwrap(progress.fraction), 1)
+    }
+
+    func testFailedFullCountPrebuildIsNeverReady() throws {
+        let manifest = manifest(keys: 100)
+        let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
+        let host = prebuild(manifest, requested: 100, matched: 100, refused: 0, successful: 100,
+                            succeeded: false, completed: true,
+                            failure: "The prebuild status marker could not be updated.",
+                            status: .failed)
+        let progress = VXPreparationProgress.make(manifest: manifest, warm: warmed,
+                                                  prebuild: host, activity: .idle)
+        XCTAssertEqual(progress.stage, .needsPrebuild)
+        XCTAssertEqual(progress.hostReady, 0)
+        XCTAssertEqual(progress.hostRemaining, 100)
+        XCTAssertEqual(try XCTUnwrap(progress.fraction), 0.5, accuracy: 0.0001)
+    }
+
+    func testPartialStatusCannotReachReadyEvenWhenAllKeysArePresent() throws {
+        let manifest = manifest(keys: 100)
+        let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
+        let host = prebuild(manifest, requested: 100, matched: 100, refused: 0, successful: 100,
+                            completed: true, status: .partial)
+        let progress = VXPreparationProgress.make(manifest: manifest, warm: warmed,
+                                                  prebuild: host, activity: .idle)
+        XCTAssertEqual(progress.stage, .needsPrebuild)
+        XCTAssertEqual(progress.hostReady, 100)
+        XCTAssertEqual(progress.hostRemaining, 0)
+        XCTAssertEqual(try XCTUnwrap(progress.fraction), 1)
+    }
+
+    func testSucceededStatusIsReadyOnlyWithACompleteWarm() throws {
+        let manifest = manifest(keys: 100)
+        let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
+        let host = prebuild(manifest, requested: 100, matched: 100, refused: 0, successful: 100,
+                            succeeded: true, completed: true, status: .succeeded)
+        let progress = VXPreparationProgress.make(manifest: manifest, warm: warmed,
+                                                  prebuild: host, activity: .idle)
+        XCTAssertEqual(progress.stage, .ready)
+        XCTAssertEqual(progress.hostReady, 100)
+        XCTAssertEqual(progress.hostRemaining, 0)
+        XCTAssertEqual(try XCTUnwrap(progress.fraction), 1)
     }
 
     func testStaleFingerprintsContributeNothingAndAreFlagged() {

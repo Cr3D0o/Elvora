@@ -185,7 +185,7 @@ func commandOutputSchema(_ name: String) -> [String: Any] {
     case "game status": keys = ["game", "execution_state", "running", "starting", "installed", "outdated", "gui_connected", "gui_game_absent", "note", "pid", "process", "progress"]
     case "game launch": keys = ["game_id", "title_id", "launch_method", "engine", "operation_id", "launch_state", "observed_state", "background", "started_at", "pid", "progress", "note"]
     case "game stop": keys = ["game_id", "pid", "stop"]
-    case "game test": keys = ["game", "ready", "checks", "note"]
+    case "game test": keys = ["game", "compatible", "tested", "status", "status_label", "checks", "note"]
     case "performance list": keys = ["runs", "count", "detailed", "source", "corrupt_count", "corrupt_files"]
     case "performance compare": keys = ["before_profile", "after_profile", "before_runs", "after_runs", "verdict", "claimable", "reasons", "frame_time_delta_percent", "fps_delta_percent", "before_id", "after_id", "p99_delta_percent", "peak_rss_delta_percent"]
     case "performance inspect": keys = ["schema_version", "format", "run", "raw_frame_samples", "limitations"]
@@ -220,7 +220,7 @@ func commandOutputSchema(_ name: String) -> [String: Any] {
     case "diagnostics crashes": keys = ["crash_reports", "launcher_problem", "launcher_crashes", "launcher_crash_unconfirmed"]
     case "diagnostics stalls": keys = ["stalls", "launcher_folder"]
     case "diagnostics collect": keys = ["path", "files"]
-    case "compatibility check", "compatibility report": keys = ["game", "compatible", "blockers", "warnings", "engine", "engine_capabilities", "execution"]
+    case "compatibility check", "compatibility report": keys = ["game", "compatible", "tested", "status", "status_label", "blockers", "warnings", "engine", "engine_capabilities", "execution"]
     case "engine status", "engine capabilities": keys = ["available", "path", "hello"]
     case "engine inspect": keys = ["game", "executable", "exit_code", "output"]
     case "engine self-test": keys = ["exit_code", "passed", "output", "timed_out"]
@@ -460,9 +460,9 @@ func gameStatus(context: Context) throws -> CLIOutcome {
     return CLIOutcome(data: data, human: "\(resolved.game.name): \(state.state)" + (gui == nil ? " (Elvora is not running)" : " (not yet in Elvora's live library)"))
 }
 
-func gameTest(context: Context) throws -> CLIOutcome {
+func gameTest(context: Context, library: LibraryView? = nil) throws -> CLIOutcome {
     try requireArguments(context, 1, "game test needs a game ID or title ID")
-    let resolved = try resolveGame(context.arguments[0])
+    let resolved = try resolveGame(context.arguments[0], in: library)
     let game = resolved.game, root = resolved.root
     var checks: [[String: Any]] = []
     func check(_ name: String, _ ok: Bool, _ detail: String, critical: Bool = false) {
@@ -473,7 +473,7 @@ func gameTest(context: Context) throws -> CLIOutcome {
     check("executable", FileManager.default.isReadableFile(atPath: folder.appendingPathComponent("eboot.bin").path), "eboot.bin", critical: true)
     check("metadata", FileManager.default.fileExists(atPath: folder.appendingPathComponent("sce_sys/param.json").path), "sce_sys/param.json")
     check("executable_format", game.executable != .unreadable, executableName(game.executable), critical: true)
-    check("platform_runtime", true, game.executable == .xbox ? "Xbox play is the GUI's VORTEX path" : "PS5")
+    check("runtime_execution", false, "not run by this command; game test is a static preflight", critical: false)
     let state = installState(of: game, root: root)
     check("installation", state.installed && !state.outdated, state.state, critical: true)
     let toolkit = Toolkit.locate()
@@ -484,11 +484,14 @@ func gameTest(context: Context) throws -> CLIOutcome {
     if let plan, let free, free < plan.needed { check("disk_space", false, "needs \(byteText(plan.needed)), \(byteText(free)) free", critical: true) }
     else { check("disk_space", true, free.map(byteText) ?? "not reported") }
     check("decoy", !game.isDecoy, game.isDecoy ? "decoy build has no executable" : "normal build", critical: game.isDecoy)
-    let ready = checks.filter { $0["critical"] as? Bool == true }.allSatisfy { $0["ok"] as? Bool == true }
-    let data: [String: Any] = ["game": gameObject(game, root: root, detailed: true), "ready": ready, "checks": checks,
-                               "note": ready ? "Preflight passed; this does not verify that the game starts." : "Preflight found blockers; no game was started."]
-    return CLIOutcome(data: data, human: "\(game.name): \(ready ? "preflight ready" : "preflight blocked")\n" + checks.map { "  [\($0["ok"] as? Bool == true ? "ok" : "fail")] \($0["check"]!): \($0["detail"]!)" }.joined(separator: "\n"),
-                      exit: ready ? 0 : 6)
+    let blocked = checks.contains { $0["critical"] as? Bool == true && $0["ok"] as? Bool != true }
+    let status: CompatibilityStatus = blocked ? .unsupported : .notTested
+    let data: [String: Any] = ["game": gameObject(game, root: root, detailed: true),
+                               "compatible": false, "tested": false,
+                               "status": status.rawValue, "status_label": status.label, "checks": checks,
+                               "note": blocked ? "Preflight found blockers; no game was started." : "Preflight found no blockers; this does not verify that the game starts."]
+    return CLIOutcome(data: data, human: "\(game.name): \(status.label) (static preflight; no game was run)\n" + checks.map { "  [\($0["ok"] as? Bool == true ? "ok" : "fail")] \($0["check"]!): \($0["detail"]!)" }.joined(separator: "\n"),
+                      exit: blocked ? 6 : 0)
 }
 
 func addLibraryDirectory(context: Context) throws -> CLIOutcome {

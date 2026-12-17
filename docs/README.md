@@ -12,6 +12,7 @@ covers the project overview and build steps.
 | [elvora-memory-review.md](elvora-memory-review.md) | Memory architecture investigation, option scores, the retain-and-harden decision and its evidence |
 | [findings-macos-address-space.md](findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS, with the experiments run |
 | [launcher-fixes.md](launcher-fixes.md) | Three launcher fixes, with their tests |
+| [windows-game-path-2026-12-09.md](windows-game-path-2026-12-09.md) | Scope and estimate for a third platform: owned Windows titles in the library, started through the user's own Wine |
 | [vortex-engine-2026-12-07.md](vortex-engine-2026-12-07.md) | VORTEX identity, the comparison with the external VIctory runtime, and evidence-based improvements for both layers |
 | [rank6-performance-evidence.md](rank6-performance-evidence.md) | Rank 6 unified frame/pipeline/system evidence, A/B gates, JSON format, panel/CLI surfaces and the real menu example |
 | [vx-warmup-2026-12-07.md](vx-warmup-2026-12-07.md) | Rank 7 warm/prebuild guardrails: cache identity and fingerprints, scoped ledgers, locks, timeouts, failure recovery, commands and 8 GB limits |
@@ -20,6 +21,7 @@ covers the project overview and build steps.
 | [victory-elvora-engineering-audit-2026-12-03.md](victory-elvora-engineering-audit-2026-12-03.md) | VIctory-macOS architecture and licensing audit, Elvora comparison, four-system map and the measured XMem/ASTRIX implementation |
 | [xbox-architecture-alignment-2026-12-03.md](xbox-architecture-alignment-2026-12-03.md) | VIctory source status after the takedown, exact loader/runtime/GPU comparison, process-wide TLS registry, host-execution decision, licensing and current blockers |
 | [victory-integration-2026-12-04.md](victory-integration-2026-12-04.md) | Vendored GPL-3.0-or-later VIctory tree, the separate `victory-bridge` process, protocol 1, the licence boundary and the measured title/DLL results |
+| [releases/0.10.0-rc.1.md](releases/0.10.0-rc.1.md) | 0.10.0-rc.1 release notes: Elvora: Open Road as the built-in original Rust showcase instead of the external Americas path, plus the pending ARCANE, KRYPTA and VORTEX changes |
 | [releases/0.5.0.md](releases/0.5.0.md) | 0.5.0 release notes: the bounded native ARCANE Xbox start, its measured stop and zero frames |
 | [releases/0.4.0.md](releases/0.4.0.md) | 0.4.0 release notes: the native ARCANE Xbox check gate and its measured blockers |
 | [releases/0.3.0.md](releases/0.3.0.md) | 0.3.0 release notes: VIctory readiness, APFS symlink staging and the verified Account Picker frame |
@@ -27,6 +29,7 @@ covers the project overview and build steps.
 
 The engine and Xbox documentation lives with the launcher's Rust workspace:
 
+- [elvora-launcher/rust/titles/openroad/README.md](../elvora-launcher/rust/titles/openroad/README.md)
 - [elvora-launcher/rust/engine/docs/ARCHITECTURE.md](../elvora-launcher/rust/engine/docs/ARCHITECTURE.md)
 - [elvora-launcher/rust/engine/docs/REPLACEMENT.md](../elvora-launcher/rust/engine/docs/REPLACEMENT.md)
 - [elvora-launcher/rust/xbox/docs/architecture.md](../elvora-launcher/rust/xbox/docs/architecture.md)

@@ -25,7 +25,7 @@ elvora logs --level error --lines 100 --json
 {"success":true,"command":"status","data":{"app":{"running":false}},"error":null,"metadata":{"cli_version":"1.0.0","schema_version":1}}
 ```
 
-- `success` says the command produced a result. A preflight can have `success: true` and `exit code 6` while `data.ready` is false; read both.
+- `success` says the command produced a result. A preflight can have `success: true` and `exit code 6`; read `data.status` and the exit code. A `not_tested` status is not a pass.
 - `error.code` is stable and compact. `error.details` contains bounded context.
 - `metadata.schema_version` gates parsing. `metadata.elapsed_ms` helps avoid repeated slow calls.
 - Game IDs are stable folder paths. Prefer them over titles. Use title IDs for user-facing references.
@@ -38,7 +38,7 @@ elvora logs --level error --lines 100 --json
 | Is the GUI open? | `status --summary --json` → `data.gui_connected` |
 | Which games exist? | `games list --json` |
 | Is this game installed? | `game info <id> --json` → `state`, `installed`, `outdated` |
-| Can it be launched? | `game test <id> --json` → `ready`, `checks` |
+| Can it be launched? | `game test <id> --json` → `status`, `compatible`, `tested`, `checks` |
 | Install it | `install inspect <id> --json`, then `install <id> --yes` |
 | Launch it | `game launch <id> --start-app --json` |
 | Is it actually running? | `game status <id> --json` or `processes list --json` |
@@ -64,6 +64,8 @@ The accepted launch response is deliberately not a success claim:
 Use `game status` after a short delay. States are observed from the GUI, not invented. Xbox titles use VORTEX, which drives the external VIctory process; ARCANE is early-stage, and a process existing or a request being accepted is not the same as a playable game.
 
 `elvora test simulation` is only the legacy remote interface's pretend-launch mode. Never report a simulation as a real launch.
+
+`game test` and `compatibility check` are static. Their `compatible` and `tested` fields are always false. A `not_tested` result is not a compatibility pass. `game test` reports `not_tested` when no critical static check fails and does not expose a `ready` success signal.
 
 ## Token and time efficiency
 

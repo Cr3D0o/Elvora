@@ -37,6 +37,17 @@ private func vxPercent(_ fraction: Double?) -> String {
     fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
 }
 
+/// The overlay's minimum sizes and the margins that keep it inside a display. Both styles are
+/// measured against their rendered content: a fixed height can cut off the detailed preparation
+/// section, and a fixed width can clip a minimal row's longer measured counts.
+enum VXPerformanceOverlayMetrics {
+    static let minimalWidth: CGFloat = 700
+    static let minimalHeight: CGFloat = 38
+    static let detailedWidth: CGFloat = 372
+    static let screenInset: CGFloat = 12
+    static let cornerMargin: CGFloat = 18
+}
+
 /// The values the overlay panel observes. It lives beside the SwiftUI view rather than on
 /// `AppModel`, so a two-second frame report does not redraw the launcher's whole home screen.
 @MainActor
@@ -92,7 +103,8 @@ final class VXPerformanceOverlayPanel {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
-        let hosting = NSHostingView(rootView: VXPerformanceOverlayView(model: model, style: style, accent: accent))
+        let hosting = NSHostingView(rootView: Self.view(model: model, style: style,
+                                                        accent: accent, width: nil))
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
         self.panel = panel
@@ -125,20 +137,86 @@ final class VXPerformanceOverlayPanel {
             panel.orderOut(nil)
             return
         }
-        let width: CGFloat = style == .minimal ? 700 : 372
-        hosting.frame = NSRect(x: 0, y: 0, width: width, height: 0)
-        hosting.layoutSubtreeIfNeeded()
-        // The rendered detailed panel is about 372 pt tall. A zero fitting size before the
-        // hosting view has a window must not clip its lower preparation section on first show.
-        let height = max(style == .minimal ? 38 : 372, hosting.fittingSize.height)
-        let size = NSSize(width: width, height: height)
-        panel.setContentSize(size)
-        guard let frame = Self.placement(size: size, corner: corner, window: window) else {
+        guard let target = Self.target(window: window) else {
             panel.orderOut(nil)
             return
         }
+        let available = target.screen.visibleFrame
+            .insetBy(dx: VXPerformanceOverlayMetrics.screenInset,
+                     dy: VXPerformanceOverlayMetrics.screenInset).size
+        let size = Self.contentSize(style: style, model: model, accent: accent, available: available)
+        resize(to: size)
+        let frame = Self.placement(size: size, corner: corner, screen: target.screen,
+                                   anchor: target.anchor)
         panel.setFrame(frame, display: true)
         if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+
+    /// Applies a measured content size to the live host and panel. Separated from placement so the
+    /// host frame and root width can be checked without putting a window on screen.
+    func resize(to size: NSSize) {
+        guard let panel, let hosting else { return }
+        if hosting.rootView.width != size.width {
+            hosting.rootView = Self.view(model: model, style: style, accent: accent,
+                                         width: size.width)
+        }
+        panel.setContentSize(size)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        // The first frame after replacing the root must use the new width, not the previous
+        // layout pass, or the bottom of the overlay can be clipped for one display cycle.
+        hosting.layoutSubtreeIfNeeded()
+    }
+
+#if DEBUG
+    /// Test-only readback of the live hosting view; production has no reason to inspect it.
+    var liveHostingFrame: NSRect? { hosting?.frame }
+    var liveRootWidth: CGFloat? { hosting?.rootView.width }
+#endif
+
+    /// Measures the SwiftUI root at its final width in a temporary, non-zero-height hosting view.
+    /// A fixed height hid the detailed preparation section, and a fixed minimal width hid longer
+    /// counts. The root is re-measured at the final width so a display cap cannot leave it wider
+    /// than the panel, and the result is capped only by the display's visible frame.
+    static func contentSize(style: GameSettings.OverlayStyle, model: VXPerformanceOverlayModel,
+                            accent: Color, available: CGSize) -> NSSize {
+        let minimumWidth = style == .minimal
+            ? VXPerformanceOverlayMetrics.minimalWidth
+            : VXPerformanceOverlayMetrics.detailedWidth
+        let minimumHeight = style == .minimal ? VXPerformanceOverlayMetrics.minimalHeight : 1
+        let probeWidth = min(minimumWidth, max(1, available.width))
+        let probeHeight = max(1, available.height)
+        // Measure without a rendered width first: the minimal row uses this to report its natural
+        // width, while the detailed view uses its 372 pt layout width.
+        let host = NSHostingView(rootView: Self.view(model: model, style: style,
+                                                     accent: accent, width: nil))
+        host.frame = NSRect(x: 0, y: 0, width: probeWidth, height: probeHeight)
+        host.layoutSubtreeIfNeeded()
+        let natural = host.fittingSize
+        let measuredWidth = natural.width.isFinite && natural.width > 0
+            ? natural.width : minimumWidth
+        let width = min(max(measuredWidth, minimumWidth), max(1, available.width))
+
+        // Measure again with exactly the width the panel will give the view. This keeps a long
+        // minimal row or a narrowed detailed grid from rendering outside its own window.
+        host.rootView = Self.view(model: model, style: style, accent: accent, width: width)
+        host.frame = NSRect(x: 0, y: 0, width: width, height: probeHeight)
+        host.layoutSubtreeIfNeeded()
+        let final = host.fittingSize
+        // A hosting view before its window exists can report no size. Use the display's available
+        // height rather than restoring a fixed floor that could clip the detailed section.
+        let fallbackHeight = style == .minimal ? VXPerformanceOverlayMetrics.minimalHeight
+            : max(1, available.height)
+        let measuredHeight = final.height.isFinite && final.height > 0
+            ? final.height : fallbackHeight
+        let height = min(max(measuredHeight, minimumHeight), max(1, available.height))
+        return NSSize(width: ceil(width), height: ceil(height))
+    }
+
+    /// One view factory for both the live panel and its sizing probe, so environment, style and
+    /// width cannot drift between what is measured and what is drawn.
+    private static func view(model: VXPerformanceOverlayModel, style: GameSettings.OverlayStyle,
+                             accent: Color, width: CGFloat?) -> VXPerformanceOverlayView {
+        VXPerformanceOverlayView(model: model, style: style, accent: accent, width: width)
     }
 
     /// The title's largest normal-layer window, from the launcher process when macOS names it,
@@ -169,27 +247,30 @@ final class VXPerformanceOverlayPanel {
         }.max { $0.width * $0.height < $1.width * $1.height }
     }
 
-    /// Places the panel inside the title window's corner when there is a window, and inside the
-    /// screen's corner while the title's window is not yet named. Window-server bounds use the
-    /// main screen's top-left origin; AppKit uses its bottom-left origin.
-    private static func placement(size: NSSize, corner: GameSettings.Overlay,
-                                  window: CGRect?) -> CGRect? {
+    /// The display and anchor for the panel: the title window when macOS names one, and the active
+    /// screen until it does. Window-server bounds use the main screen's top-left origin; AppKit
+    /// uses its bottom-left origin.
+    private static func target(window: CGRect?) -> (screen: NSScreen, anchor: CGRect)? {
         let screens = NSScreen.screens
         guard let primary = screens.first else { return nil }
-        let screen: NSScreen
-        let anchor: CGRect
         if let window {
             let index = StartCoverPlace.screen(of: window, screens: screens.map(\.frame),
                                                primaryHeight: primary.frame.height)
-            screen = index.map { screens[$0] } ?? (NSScreen.main ?? primary)
-            anchor = CGRect(x: window.minX, y: primary.frame.height - window.maxY,
-                            width: window.width, height: window.height)
-        } else {
-            screen = NSScreen.main ?? primary
-            anchor = screen.frame
+            let screen = index.map { screens[$0] } ?? (NSScreen.main ?? primary)
+            return (screen, CGRect(x: window.minX, y: primary.frame.height - window.maxY,
+                                   width: window.width, height: window.height))
         }
-        let bounds = screen.visibleFrame.insetBy(dx: 12, dy: 12)
-        let margin: CGFloat = 18
+        let screen = NSScreen.main ?? primary
+        return (screen, screen.frame)
+    }
+
+    /// Places the panel inside the title window's corner, clamped to the active display's visible
+    /// frame. The panel is already sized to fit that frame before this runs.
+    private static func placement(size: NSSize, corner: GameSettings.Overlay,
+                                  screen: NSScreen, anchor: CGRect) -> CGRect {
+        let bounds = screen.visibleFrame.insetBy(dx: VXPerformanceOverlayMetrics.screenInset,
+                                                 dy: VXPerformanceOverlayMetrics.screenInset)
+        let margin = VXPerformanceOverlayMetrics.cornerMargin
         var x: CGFloat
         var y: CGFloat
         switch corner {
@@ -217,6 +298,9 @@ struct VXPerformanceOverlayView: View {
     @ObservedObject var model: VXPerformanceOverlayModel
     let style: GameSettings.OverlayStyle
     let accent: Color
+    /// The panel's final width. Measurement leaves this nil so a minimal row can report its
+    /// natural width; the live panel sets it so the view never overflows its own window.
+    var width: CGFloat? = nil
 
     var body: some View {
         Group {
@@ -227,6 +311,28 @@ struct VXPerformanceOverlayView: View {
     }
 
     private var minimal: some View {
+        Group {
+            if let width {
+                minimalRow.frame(width: width, alignment: .leading)
+                    .frame(minHeight: VXPerformanceOverlayMetrics.minimalHeight,
+                           alignment: .leading)
+            } else {
+                // No rendered width: report the row's natural width instead of compressing it
+                // into the old fixed 700 pt frame. The panel measures this, then gives the view
+                // its final width so long counts expand up to the display without overflowing.
+                minimalRow.frame(minWidth: VXPerformanceOverlayMetrics.minimalWidth,
+                                 minHeight: VXPerformanceOverlayMetrics.minimalHeight,
+                                 alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color.black.opacity(0.82)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+    }
+
+    private var minimalRow: some View {
         HStack(spacing: 10) {
             Text(number(model.stats.latestFPS, format: "%.0f"))
                 .font(.system(size: 17, weight: .bold, design: .monospaced))
@@ -244,13 +350,9 @@ struct VXPerformanceOverlayView: View {
             }
         }
         .lineLimit(1)
+        .minimumScaleFactor(0.75)
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .frame(width: 700, height: 38, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(Color.black.opacity(0.82)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
     }
 
     private func metric(_ label: String, _ value: String) -> Text {
@@ -296,11 +398,13 @@ struct VXPerformanceOverlayView: View {
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.45))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         Spacer(minLength: 4)
                         Text(row.value)
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.92))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                 }
             }
@@ -314,7 +418,7 @@ struct VXPerformanceOverlayView: View {
                 .lineLimit(1)
         }
         .padding(14)
-        .frame(width: 372, alignment: .leading)
+        .frame(width: width ?? VXPerformanceOverlayMetrics.detailedWidth, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
             .fill(Color.black.opacity(0.84)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -401,6 +505,7 @@ struct VXPerformanceOverlayView: View {
                 .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.42))
                 .lineLimit(1)
+                .minimumScaleFactor(0.75)
             }
             if progress.hostUnavailable > 0 {
                 Text(TVX.format(.overlayUnavailable, progress.hostUnavailable))

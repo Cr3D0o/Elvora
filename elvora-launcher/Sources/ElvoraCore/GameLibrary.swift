@@ -11,6 +11,8 @@ public struct Game: Identifiable, Hashable, Sendable {
         case unreadable
         /// An Xbox Series title (`xbox`): a console PE32+ the launcher recognises but cannot start.
         case xbox
+        /// A built-in Elvora title in Rust, launched natively with no external game files.
+        case native
     }
 
     /// What the launcher keeps per game under (last played, sizes, records): the folder's path.
@@ -35,6 +37,13 @@ public struct Game: Identifiable, Hashable, Sendable {
     public var decoySizeBytes: Int64? = nil
     /// The Xbox Series image an `.xbox` title is (`XboxReader`); nil for every other game.
     public var xbox: XboxImage? = nil
+
+    /// The built-in original Rust title shown in every library: no game files are needed, and
+    /// its virtual folder is never scanned, sized or written to.
+    public static let openRoadID = "/Elvora/Open Road"
+    public static let openRoad = Game(folder: URL(fileURLWithPath: openRoadID), titleID: OpenRoadGame.titleID,
+                                      name: OpenRoadGame.title, version: OpenRoadGame.version,
+                                      icon: nil, background: nil, music: nil, executable: .native)
 
     public var bundleIdentifier: String {
         "org.elvora." + titleID.lowercased().filter { $0.isLetter || $0.isNumber }
@@ -181,6 +190,12 @@ public enum GameLibrary {
         }
         library.games.sort(by: byName)
         return library
+    }
+
+    /// The scanned games with the built-in Elvora: Open Road entry first. A scan can never
+    /// duplicate it or remove it, and the built-in is not in the monitor's `added` list.
+    public static func withBuiltIn(_ games: [Game]) -> [Game] {
+        [.openRoad] + games.filter { $0.id != Game.openRoad.id && $0.titleID != Game.openRoad.titleID }
     }
 
     /// Whether two scans show the same library: the same folders, names, art and states.

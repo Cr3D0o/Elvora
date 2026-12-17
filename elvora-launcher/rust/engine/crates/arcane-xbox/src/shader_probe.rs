@@ -10,10 +10,13 @@ use crate::shader::read_gta_shader;
 use arcane_platform::gpu::{
     MetalBackend, MetalResourceStorage, MetalTextureSpec, MetalTextureType,
 };
+use arcane_platform::shader_cache::{ShaderDeviceIdentity, ShaderIdentity, ShaderStage};
 use std::path::Path;
 
 /// The MSL entry point emitted by [`translate_gta_image_copy`].
 pub const ENTRY: &str = "arcane_gta_image_copy";
+/// Identity of the translated-MSL artifact. Bump this when the emitted source contract changes.
+const MSL_CACHE_CONFIG: &str = "metal:msl3.1:gta-image-copy-msl:v2";
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 16;
 const TILE: u32 = 8;
@@ -42,16 +45,105 @@ pub fn run_unsupported(archive: &Path) -> Result<String, String> {
     }
 }
 
+fn cache_identity(metal: &MetalBackend, words: &[u32]) -> Result<ShaderIdentity, String> {
+    let info = metal.info();
+    let mut source = Vec::with_capacity(words.len().saturating_mul(4));
+    for word in words {
+        source.extend_from_slice(&word.to_le_bytes());
+    }
+    ShaderIdentity::new(
+        &source,
+        ENTRY,
+        ShaderStage::Compute,
+        ShaderDeviceIdentity {
+            registry_id: metal.device().registry_id(),
+            name: info.name,
+            unified_memory: info.unified_memory,
+            max_buffer_length: info.max_buffer_length,
+        },
+        MSL_CACHE_CONFIG,
+    )
+    .map_err(|error| format!("shader cache identity: {error}"))
+}
+
 /// Runs the selected real GTA VI shader through ARCANE's existing Metal backend. Returns a
 /// single-line report suitable for `S SHADER`; every failure is explicit and no fallback is used.
+///
+/// The persistent artifact is the translated MSL, not a compiled Metal pipeline. A cache hit skips
+/// the RDNA translation step only; Apple's Metal compiler still runs for the returned source.
 pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
     let shader = read_gta_shader(archive).map_err(|error| format!("shader asset: {error}"))?;
     let program =
         RdnaProgram::parse(&shader.words).map_err(|error| format!("RDNA container: {error}"))?;
-    let msl = translate_gta_image_copy(&program).map_err(|error| format!("translator: {error}"))?;
-    let pipeline = metal
-        .compile_compute_pipeline(&msl, ENTRY)
-        .map_err(|error| format!("Metal compiler/pipeline: {error}"))?;
+    let cache = metal.persistent_shader_cache();
+    let identity = cache.and_then(|_| cache_identity(metal, &shader.words).ok());
+    let mut msl_cache_hit = false;
+    let mut cache_bytes = 0_usize;
+    let mut cache_store = "Skipped";
+    let invalidate_cached_msl = || {
+        if let (Some(cache), Some(identity)) = (cache, identity.as_ref()) {
+            cache.invalidate(identity);
+        }
+    };
+
+    let mut cached_msl = None;
+    if let (Some(cache), Some(identity)) = (cache, identity.as_ref()) {
+        if let Some(path) = cache.lookup(identity) {
+            match std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            {
+                Some(msl) => {
+                    msl_cache_hit = true;
+                    cache_bytes = msl.len();
+                    cached_msl = Some(msl);
+                }
+                None => cache.invalidate(identity),
+            }
+        }
+    }
+
+    let pipeline = if let Some(cached) = cached_msl {
+        match metal.compile_compute_pipeline(&cached, ENTRY) {
+            Ok(pipeline) => pipeline,
+            Err(_) => {
+                // A stale or incompatible translated artifact must not fail the probe. Remove it
+                // and rebuild from the real RDNA input.
+                if let (Some(cache), Some(identity)) = (cache, identity.as_ref()) {
+                    cache.invalidate(identity);
+                }
+                msl_cache_hit = false;
+                let msl = translate_gta_image_copy(&program)
+                    .map_err(|error| format!("translator: {error}"))?;
+                let pipeline = metal
+                    .compile_compute_pipeline(&msl, ENTRY)
+                    .map_err(|error| format!("Metal compiler/pipeline: {error}"))?;
+                if let (Some(cache), Some(identity)) = (cache, identity.as_ref()) {
+                    cache_store = match cache.store(identity, msl.as_bytes()) {
+                        Ok(_) => "Stored",
+                        Err(_) => "Error",
+                    };
+                    cache_bytes = msl.len();
+                }
+                pipeline
+            }
+        }
+    } else {
+        let msl =
+            translate_gta_image_copy(&program).map_err(|error| format!("translator: {error}"))?;
+        let pipeline = metal
+            .compile_compute_pipeline(&msl, ENTRY)
+            .map_err(|error| format!("Metal compiler/pipeline: {error}"))?;
+        // Store only source that Metal accepted. A failed compile never poisons the cache.
+        if let (Some(cache), Some(identity)) = (cache, identity.as_ref()) {
+            cache_store = match cache.store(identity, msl.as_bytes()) {
+                Ok(_) => "Stored",
+                Err(_) => "Error",
+            };
+            cache_bytes = msl.len();
+        }
+        pipeline
+    };
 
     let spec = MetalTextureSpec {
         texture_type: MetalTextureType::D2,
@@ -109,6 +201,7 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
     let expected = pixels[0];
     let expected = [expected, expected, expected, expected];
     if first.pixel != expected {
+        invalidate_cached_msl();
         return Err(format!(
             "readback pixel {:?} does not equal the translated shader's expected {:?}",
             first.pixel, expected
@@ -123,6 +216,7 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
         readback[second_at + 3],
     ];
     if second != [second_expected; 4] {
+        invalidate_cached_msl();
         return Err(format!(
             "second readback pixel {:?} does not equal the translated shader's expected {:?}",
             second, [second_expected; 4]
@@ -154,17 +248,19 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
         readback[offset_at + 3],
     ];
     if offset != [offset_expected; 4] {
+        invalidate_cached_msl();
         return Err(format!(
             "offset readback pixel {:?} does not equal the translated shader's expected {:?}",
             offset, [offset_expected; 4]
         ));
     }
     if readback[0..4] != expected {
+        invalidate_cached_msl();
         return Err("the zero-offset result was overwritten by the offset dispatch".to_owned());
     }
 
     Ok(format!(
-        "source={} shader={} hash=0x{:016x} stage=compute record=0x{:X} code=0x{:X} words={} msl=Compiled pipeline=Created queue=Created dispatch={} pixel={:?} second={:?} offset={} offset_pixel={:?}",
+        "source={} shader={} hash=0x{:016x} stage=compute record=0x{:X} code=0x{:X} words={} msl=Compiled msl_cache={} cache_bytes={} cache_store={} pipeline=Created queue=Created dispatch={} pixel={:?} second={:?} offset={} offset_pixel={:?}",
         archive
             .file_name()
             .and_then(|name| name.to_str())
@@ -174,6 +270,9 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
         shader.record_offset,
         shader.code_offset,
         shader.words.len(),
+        if msl_cache_hit { "Hit" } else { "Miss" },
+        cache_bytes,
+        cache_store,
         first.status.label(),
         first.pixel,
         second,

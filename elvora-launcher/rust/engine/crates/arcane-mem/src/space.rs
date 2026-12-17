@@ -12,7 +12,8 @@
 
 use crate::{GuestArena, Protection};
 use std::io;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The guest page every region is aligned to.
 pub const GUEST_PAGE: u64 = 0x1000;
@@ -144,6 +145,10 @@ pub struct GuestSpace {
     regions: Vec<Region>,
     free: Vec<FreeRun>,
     conflicts: Vec<SharedPage>,
+    /// Incremented after any change that can alter executable guest bytes. The main-thread
+    /// instruction cache reads this without taking the space mutex; guest-thread writes go
+    /// through the same `GuestSpace`, so they invalidate it too.
+    epoch: Arc<AtomicU64>,
 }
 
 impl GuestSpace {
@@ -184,6 +189,7 @@ impl GuestSpace {
             regions: Vec::new(),
             free: vec![FreeRun { start: base, len }],
             conflicts: Vec::new(),
+            epoch: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -277,6 +283,9 @@ impl GuestSpace {
             protection,
             kind,
         };
+        // Bump before the first guest-visible mutation. If the host refuses a page and the
+        // rollback is partial, the epoch must already be ahead of every cached window.
+        self.bump_epoch();
         self.regions.push(region.clone());
         self.regions.sort_by_key(|region| region.start);
         // The bytes are installed while the range is writable; the region's own protection is
@@ -339,6 +348,9 @@ impl GuestSpace {
             .position(|region| region.start == start)
             .ok_or(SpaceError::NoRegion)?;
         let previous_free = self.free.clone();
+        // Bump before touching the mapping, so a failed host decommit cannot leave a cached
+        // window ahead of the rollback.
+        self.bump_epoch();
         let region = self.regions.remove(index);
         self.free.push(FreeRun {
             start: region.start,
@@ -387,6 +399,9 @@ impl GuestSpace {
             .iter()
             .map(|index| self.regions[*index].protection)
             .collect();
+        // Bump before changing guest protections; a failed host mprotect must not leave the
+        // instruction window valid against a partially changed mapping.
+        self.bump_epoch();
         for index in &targets {
             self.regions[*index].protection = protection;
         }
@@ -449,7 +464,21 @@ impl GuestSpace {
         self.arena
             .write(offset_of(self.base, address)?, bytes.len())?
             .copy_from_slice(bytes);
+        // A cached instruction window cannot cheaply prove which guest page a write reached —
+        // aliases and mixed-protection host pages make that unsafe. Invalidate on every
+        // successful write; the fetch window is only an optimisation, never a coherence claim.
+        self.bump_epoch();
         Ok(())
+    }
+
+    /// The shared executable-memory revision. It is exposed separately so an adapter can check
+    /// its instruction window without taking the guest-space mutex.
+    pub fn epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.epoch)
+    }
+
+    fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn read_u32(&self, address: u64) -> Result<u32, SpaceError> {
@@ -750,6 +779,45 @@ mod tests {
 
     fn space() -> GuestSpace {
         GuestSpace::reserve(BASE, 0x4_0000).expect("reserve")
+    }
+
+    #[test]
+    fn writes_and_layout_changes_advance_the_epoch() {
+        let mut space = space();
+        let epoch = Arc::clone(&space.epoch);
+        assert!(epoch.load(Ordering::Acquire) == 0);
+
+        space
+            .map(
+                BASE,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "data",
+                Some(b"data"),
+            )
+            .expect("map data");
+        let after_map = epoch.load(Ordering::Acquire);
+        assert!(after_map > 0, "mapping changes executable layout");
+
+        space.write(BASE, b"text").expect("write data");
+        let after_write = epoch.load(Ordering::Acquire);
+        assert!(
+            after_write > after_map,
+            "a guest write invalidates the window"
+        );
+
+        space
+            .protect(BASE, 0x1000, Protection::Read)
+            .expect("protect data");
+        let after_protect = epoch.load(Ordering::Acquire);
+        assert!(after_protect > after_write, "protection changes invalidate");
+
+        space.unmap(BASE).expect("unmap data");
+        assert!(
+            epoch.load(Ordering::Acquire) > after_protect,
+            "unmapping invalidates"
+        );
     }
 
     #[test]

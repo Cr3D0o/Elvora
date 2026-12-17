@@ -175,6 +175,7 @@ public struct VXPreparationProgress: Equatable, Sendable {
         let selected = max(0, manifest.keys.count)
         let matchingWarm = warm.flatMap { $0.manifestFingerprint == manifest.fingerprint ? $0 : nil }
         let matchingPrebuild = prebuild.flatMap { $0.manifestFingerprint == manifest.fingerprint ? $0 : nil }
+        let prebuildStatus = matchingPrebuild?.effectiveStatus
         let warmState = matchingWarm?.state(for: manifest)
 
         // The runtime's selected-known count is the meaningful warming target. A legacy zero has
@@ -202,8 +203,11 @@ public struct VXPreparationProgress: Equatable, Sendable {
         if let matchingPrebuild {
             hostTotal = matched > 0 ? max(0, matched - refused) : selected
             let successful = matchingPrebuild.successfulKeys
-                ?? (matchingPrebuild.completed && matchingPrebuild.succeeded ? matched : 0)
-            hostReady = min(hostTotal, max(0, successful))
+                ?? (matchingPrebuild.effectiveStatus == .succeeded ? matched : 0)
+            let measuredReady = min(hostTotal, max(0, successful))
+            // A failed record contributes no ready host work even if its successful-key index
+            // still holds every selected key; the index alone is not proof of a complete run.
+            hostReady = matchingPrebuild.effectiveStatus == .failed ? 0 : measuredReady
             hostRemaining = max(0, hostTotal - hostReady)
             hostUnavailable = max(0, hostRequested - hostTotal)
         } else {
@@ -224,7 +228,7 @@ public struct VXPreparationProgress: Equatable, Sendable {
         case .idle:
             if !warmPrepared {
                 stage = .needsWarm
-            } else if matchingPrebuild == nil || hostRemaining > 0 {
+            } else if prebuildStatus != .succeeded || hostRemaining > 0 {
                 stage = .needsPrebuild
             } else {
                 stage = .ready

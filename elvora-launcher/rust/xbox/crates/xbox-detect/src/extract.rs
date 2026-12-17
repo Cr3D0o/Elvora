@@ -22,6 +22,13 @@ use std::thread::JoinHandle;
 /// A single resource is never inflated past this; the largest real page is a few MiB.
 pub const MAX_RESOURCE: u64 = 256 << 20;
 
+/// One-pass extraction keeps only a small window of resources in flight. The previous 256-entry
+/// producer queue could hold many large decoded buffers at once, especially on an 8 GiB machine.
+/// These bounds are deliberately count-based; a single resource is still capped by
+/// [`MAX_RESOURCE`].
+const ONE_PASS_STREAM_QUEUE: usize = 16;
+const ONE_PASS_WRITE_QUEUE: usize = 4;
+
 /// Which decoded resource kinds are written. Raw is deliberately off by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kinds {
@@ -343,7 +350,8 @@ impl Output {
         &mut self,
     ) -> std::io::Result<&std::sync::mpsc::SyncSender<(PathBuf, Vec<u8>)>> {
         if self.writer.is_none() {
-            let (queued, received) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(32);
+            let (queued, received) =
+                std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(ONE_PASS_WRITE_QUEUE);
             let failure = Arc::clone(&self.write_error);
             let handle = std::thread::Builder::new()
                 .name("xbox-output-writer".into())
@@ -1107,7 +1115,8 @@ fn extract_one_pass(
     // streams does not wait for the previous resource's decode and disk write. The bounded
     // channel keeps peak memory to a small window rather than the archive's inflated size.
     // Written buffers are returned to the carver so a small pool serves all 28k streams.
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<(Stream, Vec<u8>)>(256);
+    let (sender, receiver) =
+        std::sync::mpsc::sync_channel::<(Stream, Vec<u8>)>(ONE_PASS_STREAM_QUEUE);
     let (returned_sender, returned_receiver) = std::sync::mpsc::channel::<Vec<u8>>();
     let mut consumer = OnePass::new(&mut writer, returned_sender);
     let path = archive.to_path_buf();

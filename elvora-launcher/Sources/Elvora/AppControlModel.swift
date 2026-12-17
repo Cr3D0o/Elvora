@@ -53,6 +53,7 @@ extension AppModel {
             case .container: executable = "self"
             case .unreadable: executable = "unreadable"
             case .xbox: executable = "xbox"
+            case .native: executable = "native"
             }
             return AppControlGame(id: game.id, titleID: game.titleID, name: game.name, version: game.version,
                                   folder: game.folder.path, executable: executable, state: stateName, installed: installed,

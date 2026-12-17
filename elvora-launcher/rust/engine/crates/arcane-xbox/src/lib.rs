@@ -31,6 +31,7 @@ pub mod windows;
 use std::io;
 use std::path::Path;
 pub use xbox_detect::compat::{clean, CompatibilityReport};
+pub use xbox_detect::probe::{probe_package, AssetProbe, AssetProbeError};
 
 #[derive(Clone, Debug)]
 pub struct Inspection {

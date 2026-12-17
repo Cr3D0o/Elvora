@@ -316,9 +316,9 @@ func diagnosticsCollect(context: Context) throws -> CLIOutcome {
 
 // MARK: - Compatibility and engine
 
-func compatibility(context: Context) throws -> CLIOutcome {
+func compatibility(context: Context, library: LibraryView? = nil) throws -> CLIOutcome {
     try requireArguments(context, 1, "compatibility check needs a game ID or title ID")
-    let resolved = try resolveGame(context.arguments[0])
+    let resolved = try resolveGame(context.arguments[0], in: library)
     let game = resolved.game, root = resolved.root
     var blockers: [String] = []
     var warnings: [String] = []
@@ -334,10 +334,13 @@ func compatibility(context: Context) throws -> CLIOutcome {
         do { hello = try engineHello() } catch { blockers.append(error.localizedDescription) }
     }
     let capabilities = hello?["capabilities"] as? [String] ?? []
-    let data: [String: Any] = ["game": gameObject(game, root: root, detailed: true), "compatible": blockers.isEmpty,
+    let status = CompatibilityStatus.fromStaticChecks(blockers: blockers)
+    let data: [String: Any] = ["game": gameObject(game, root: root, detailed: true),
+                               "compatible": false, "tested": false,
+                               "status": status.rawValue, "status_label": status.label,
                                "blockers": blockers, "warnings": warnings, "engine": hello ?? NSNull(), "engine_capabilities": capabilities,
                                "execution": game.executable == .xbox ? "gui_vx" : state.installed ? "launch_available" : "install_first"]
-    let human = "\(game.name): \(blockers.isEmpty ? "no known blockers" : "blocked")" +
+    let human = "\(game.name): \(status.label) (static preflight; no game was run)" +
         (blockers.isEmpty ? "" : "\n" + blockers.map { "  blocker: \($0)" }.joined(separator: "\n")) +
         (warnings.isEmpty ? "" : "\n" + warnings.map { "  warning: \($0)" }.joined(separator: "\n"))
     return CLIOutcome(data: data, human: human, exit: blockers.isEmpty ? 0 : 6)

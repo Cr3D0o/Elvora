@@ -42,6 +42,74 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(try CLICommandSpec.match(["performance", "list", "--vx"]).spec.name, "performance list")
     }
 
+    func testStaticCompatibilityNeverTurnsAnEmptyBlockerListIntoSuccess() {
+        XCTAssertEqual(CompatibilityStatus.fromStaticChecks(blockers: []), .notTested)
+        XCTAssertEqual(CompatibilityStatus.fromStaticChecks(blockers: ["missing executable"]), .unsupported)
+        XCTAssertFalse(CompatibilityStatus.fromStaticChecks(blockers: []).isSuccess)
+        XCTAssertTrue(CompatibilityStatus.fullySupported.isSuccess)
+    }
+
+    func testCompatibilityStatusLabelsAreStableAndOnlyFullSupportSucceeds() {
+        XCTAssertEqual(CompatibilityStatus.fullySupported.rawValue, "fully_supported")
+        XCTAssertEqual(CompatibilityStatus.partiallySupported.rawValue, "partially_supported")
+        XCTAssertEqual(CompatibilityStatus.unsupported.rawValue, "unsupported")
+        XCTAssertEqual(CompatibilityStatus.notTested.rawValue, "not_tested")
+        XCTAssertEqual(CompatibilityStatus.fullySupported.label, "Fully supported")
+        XCTAssertEqual(CompatibilityStatus.partiallySupported.label, "Partially supported")
+        XCTAssertEqual(CompatibilityStatus.unsupported.label, "Unsupported")
+        XCTAssertEqual(CompatibilityStatus.notTested.label, "Not tested")
+        XCTAssertTrue(CompatibilityStatus.fullySupported.isSuccess)
+        XCTAssertFalse(CompatibilityStatus.partiallySupported.isSuccess)
+        XCTAssertFalse(CompatibilityStatus.unsupported.isSuccess)
+        XCTAssertFalse(CompatibilityStatus.notTested.isSuccess)
+    }
+
+    func testCompatibilityReportsExposeTheFourStateFields() throws {
+        let compatibility = try XCTUnwrap(commandOutputSchema("compatibility check")["data"] as? [String: Any])
+        let keys = try XCTUnwrap(compatibility["keys"] as? [String])
+        for key in ["compatible", "tested", "status", "status_label"] {
+            XCTAssertTrue(keys.contains(key), key)
+        }
+        let test = try XCTUnwrap(commandOutputSchema("game test")["data"] as? [String: Any])
+        let testKeys = try XCTUnwrap(test["keys"] as? [String])
+        for key in ["compatible", "tested", "status", "status_label"] {
+            XCTAssertTrue(testKeys.contains(key), key)
+        }
+        XCTAssertFalse(testKeys.contains("ready"), "game test must not expose a ready success signal")
+    }
+
+    func testCompatibilityCommandsCannotReportAFailedStaticGameAsSuccess() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("elvora-compat-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let game = Game(folder: root, titleID: "PPSA00001", name: "Synthetic", version: "1.0",
+                        icon: nil, background: nil, music: nil, executable: .elf)
+        let library = LibraryView(games: [game], roots: [game.id: root], folders: [],
+                                  incomplete: [], source: "test")
+        let compatibilityContext = Context(
+            options: try ParsedArguments(["compatibility", "check", "PPSA00001", "--json"]),
+            command: "compatibility check", arguments: ["PPSA00001"], started: Date())
+        let compatibilityReport = try compatibility(context: compatibilityContext, library: library)
+        let compatibilityData = try XCTUnwrap(compatibilityReport.data as? [String: Any])
+        XCTAssertEqual(compatibilityData["compatible"] as? Bool, false)
+        XCTAssertEqual(compatibilityData["tested"] as? Bool, false)
+        XCTAssertEqual(compatibilityData["status"] as? String, "unsupported")
+        XCTAssertEqual(compatibilityData["status_label"] as? String, "Unsupported")
+        XCTAssertEqual(compatibilityReport.exit, 6)
+
+        let testContext = Context(
+            options: try ParsedArguments(["game", "test", "PPSA00001", "--json"]),
+            command: "game test", arguments: ["PPSA00001"], started: Date())
+        let testReport = try gameTest(context: testContext, library: library)
+        let testData = try XCTUnwrap(testReport.data as? [String: Any])
+        XCTAssertNil(testData["ready"])
+        XCTAssertEqual(testData["compatible"] as? Bool, false)
+        XCTAssertEqual(testData["tested"] as? Bool, false)
+        XCTAssertEqual(testData["status"] as? String, "unsupported")
+        XCTAssertEqual(testReport.exit, 6)
+    }
+
     func testUnknownCommandIsInvalidArguments() {
         XCTAssertThrowsError(try CLICommandSpec.match(["not-a-command"])) { error in
             XCTAssertEqual((error as? CLIError)?.exit, 2)

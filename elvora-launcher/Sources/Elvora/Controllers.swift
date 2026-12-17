@@ -71,7 +71,7 @@ final class Controllers: ObservableObject {
             Input.shared.external(id, state: state, previous: previous)
         }
         ds3.batteryChanged = { [weak self] id, battery in
-            guard let self, var info = self.roster.pad(id) else { return }
+            guard let self, var info = self.roster.pad(id), info.battery != battery else { return }
             info.battery = battery
             self.roster.update(info)
             self.refreshFindings()
@@ -251,12 +251,14 @@ final class Controllers: ObservableObject {
     func refresh() {
         refreshHID()
         for (id, controller) in controllers {
-            if var info = roster.pad(id) {
+            if let info = roster.pad(id) {
                 let fresh = self.info(for: controller, id: id)
-                info.connection = fresh.connection
-                info.vendor = fresh.vendor ?? info.vendor
-                info.product = fresh.product ?? info.product
-                roster.update(info)
+                var updated = info
+                updated.connection = fresh.connection
+                updated.vendor = fresh.vendor ?? info.vendor
+                updated.product = fresh.product ?? info.product
+                guard updated != info else { continue }
+                roster.update(updated)
             }
         }
         refreshBatteries()
@@ -264,7 +266,15 @@ final class Controllers: ObservableObject {
 
     func refreshFindings() {
         let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier ?? $0.executableURL?.lastPathComponent }
-        findings = PadTroubleshooter.diagnose(.init(pads: roster.pads, hidControllers: hid.map { ($0.name, $0.vendor, $0.product) }, running: running))
+        updateFindings(PadTroubleshooter.diagnose(.init(pads: roster.pads, hidControllers: hid.map { ($0.name, $0.vendor, $0.product) }, running: running)))
+    }
+
+    /// Publish a diagnosis only when it differs. The 20-second timer still computes one, so a
+    /// newly running app or a changed battery can surface a new finding, but an unchanged refresh
+    /// does not redraw the whole app.
+    func updateFindings(_ fresh: [PadTroubleshooter.Finding]) {
+        guard fresh != findings else { return }
+        findings = fresh
     }
 
     // MARK: Lights, vibration

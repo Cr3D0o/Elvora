@@ -11,9 +11,16 @@ public enum ArcanePlay {
     /// held in memory whole.
     public static let largestReport = 8 << 20
 
-    /// The three stages that decide whether this title can start. The other stages are useful
-    /// context but do not make a blocked entry, graphics device or renderer playable.
-    public static let playableStages = ["F", "H", "J"]
+    /// Every stage that must be backed by successful evidence before a title can be called fully
+    /// supported. A static report alone is not execution evidence.
+    public static let requiredStages = ["D", "F", "G", "H", "I", "J", "K"]
+
+    private static let blockedStates: Set<String> = ["BLOCKED", "REJECTED", "MISSING", "UNSUPPORTED"]
+    private static let partialStates: Set<String> = ["PARTIAL", "STOPPED"]
+    private static let knownStates: Set<String> = [
+        "READY", "PARTIAL", "STOPPED", "BLOCKED", "REJECTED", "MISSING", "UNSUPPORTED",
+        "NOT RUN", "NOT PRESENT",
+    ]
 
     /// The first native-start milestone runs the real entry for this many guest instructions.
     public static let defaultStartInstructions = 10_000_000
@@ -48,23 +55,61 @@ public enum ArcanePlay {
     public struct Report: Equatable, Sendable {
         public let output: String
         public let stages: [String: Stage]
+        /// True only when a bounded native start actually ran and produced this report.
+        public let executed: Bool
 
-        public init(output: String, stages: [String: Stage]) {
+        public init(output: String, stages: [String: Stage], executed: Bool = false) {
             self.output = output
             self.stages = stages
+            self.executed = executed
         }
 
         public func stage(_ code: String) -> Stage? { stages[code] }
 
-        /// F ENTRY, H GFX and J RENDER all have to pass. A missing stage is not a pass.
-        public var isPlayable: Bool {
-            ArcanePlay.playableStages.allSatisfy { stages[$0]?.isReady == true }
+        /// The four-state outcome. A static inspection, a missing stage or an unknown state is
+        /// never promoted to a success claim.
+        public var status: CompatibilityStatus {
+            let blocked = ArcanePlay.blockedStates
+            let partial = ArcanePlay.partialStates
+            let known = ArcanePlay.knownStates
+            let required = ArcanePlay.requiredStages
+
+            guard executed else {
+                // H and J are always BLOCKED in the static command because it does not run a
+                // guest, create a frame or present one. Those are limitations, not a test
+                // failure. Only a definitive static import/API/asset blocker can prove
+                // unsupported without execution.
+                let proofStages: Set<String> = ["D", "F", "G", "I"]
+                if required.contains(where: {
+                    proofStages.contains($0) && potentiallyBlocked($0, blocked)
+                }) {
+                    return .unsupported
+                }
+                return .notTested
+            }
+            if required.contains(where: { potentiallyBlocked($0, blocked) }) {
+                return .unsupported
+            }
+            guard required.allSatisfy({ stages[$0] != nil }) else { return .notTested }
+            guard required.allSatisfy({ known.contains(stages[$0]?.state ?? "") }) else {
+                return .notTested
+            }
+            if required.allSatisfy({ stages[$0]?.isReady == true }) {
+                return .fullySupported
+            }
+            if required.contains(where: { partial.contains(stages[$0]?.state ?? "") }) {
+                return .partiallySupported
+            }
+            return .notTested
         }
 
-        /// The F/H/J stages that stop this title, in the order ARCANE reports them. A stage the
-        /// report omitted is shown as not run rather than silently treated as ready.
+        /// Only a fully supported result can produce a success message or unlock Play.
+        public var isPlayable: Bool { status == .fullySupported }
+
+        /// Every required stage that is not READY, in report order. A stage the report omitted is
+        /// shown as not run rather than silently treated as ready.
         public var blockers: [Stage] {
-            ArcanePlay.playableStages.compactMap { code in
+            ArcanePlay.requiredStages.compactMap { code in
                 if let stage = stages[code] { return stage.isReady ? nil : stage }
                 return Stage(code: code,
                              name: ArcanePlay.stageName(code),
@@ -73,16 +118,17 @@ public enum ArcanePlay {
             }
         }
 
-        /// The exact blocked stages, plus the bounded start result and ARCANE's own verdict when
-        /// it printed one. `K START` is deliberately not a playability pass: it can be STOPPED at
-        /// the instruction budget while H and J remain blocked.
+        /// The outcome label and exact evidence gaps. A staged or partial report can never show
+        /// ARCANE's old success sentence.
         public var summary: String {
-            if isPlayable { return "ARCANE passed its Xbox checks." }
-            var lines = ["ARCANE cannot start this title yet."]
-            lines.append(contentsOf: blockers.map(\.line))
-            if let launch = stage("K"), !launch.isReady {
-                lines.append(launch.line)
+            if status == .fullySupported {
+                return "\(status.label): ARCANE passed all required Xbox checks."
             }
+            var lines = ["\(status.label): ARCANE did not establish full compatibility."]
+            if !executed {
+                lines.append("No bounded native start ran; static checks cannot prove compatibility.")
+            }
+            lines.append(contentsOf: blockers.map(\.line))
             if let verdict = output
                 .split(separator: "\n", omittingEmptySubsequences: false)
                 .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
@@ -90,6 +136,11 @@ public enum ArcanePlay {
                 lines.append(verdict)
             }
             return lines.joined(separator: "\n")
+        }
+
+        private func potentiallyBlocked(_ code: String, _ blocked: Set<String>) -> Bool {
+            guard let state = stages[code]?.state else { return false }
+            return blocked.contains(state)
         }
     }
 
@@ -295,7 +346,7 @@ public enum ArcanePlay {
             throw Failure("ARCANE said nothing",
                           "The Xbox check exited without a report.")
         }
-        return parse(text)
+        return parse(text, executed: false)
     }
 
     /// Runs `arcane xbox-start <title> --execute <n>`: the first bounded native-start milestone.
@@ -406,11 +457,11 @@ public enum ArcanePlay {
             throw Failure("ARCANE said nothing",
                           "The native start exited without a report.")
         }
-        return parse(text)
+        return parse(text, executed: true)
     }
 
     /// Parses the stage lines and ignores `image:`, `verdict:` and other free-form lines.
-    public static func parse(_ output: String) -> Report {
+    public static func parse(_ output: String, executed: Bool = false) -> Report {
         var stages: [String: Stage] = [:]
         for raw in output.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -429,7 +480,8 @@ public enum ArcanePlay {
             guard !split.state.isEmpty else { continue }
             stages[code] = Stage(code: code, name: name, state: split.state, detail: split.detail)
         }
-        return Report(output: output.trimmingCharacters(in: .whitespacesAndNewlines), stages: stages)
+        return Report(output: output.trimmingCharacters(in: .whitespacesAndNewlines),
+                      stages: stages, executed: executed)
     }
 
     private static func splitStateAndDetail(_ text: String) -> (state: String, detail: String) {
@@ -444,8 +496,11 @@ public enum ArcanePlay {
 
     private static func stageName(_ code: String) -> String {
         switch code {
+        case "D": return "IAT"
         case "F": return "ENTRY"
+        case "G": return "GDK"
         case "H": return "GFX"
+        case "I": return "ASSET"
         case "J": return "RENDER"
         case "K": return "START"
         default: return "STAGE"

@@ -762,7 +762,8 @@ public struct VXEvidenceArchive: @unchecked Sendable {
 
     /// Newest first, plus every file that could not be decoded. A corrupt document is skipped as
     /// a run, never repaired or guessed at, but it is reported so a listing cannot hide it.
-    public func listing(limit: Int = 250) -> VXEvidenceArchiveListing {
+    public func listing(limit: Int = 250,
+                        isCancelled: @Sendable () -> Bool = { false }) -> VXEvidenceArchiveListing {
         guard let urls = try? fileManager.contentsOfDirectory(at: folder,
                                                                includingPropertiesForKeys: [.contentModificationDateKey],
                                                                options: [.skipsHiddenFiles]) else {
@@ -773,6 +774,7 @@ public struct VXEvidenceArchive: @unchecked Sendable {
         var documents: [VXEvidenceDocument] = []
         var corrupt: [URL] = []
         for url in urls where url.lastPathComponent.hasPrefix("vx-run-") && url.pathExtension == "json" {
+            if isCancelled() { break }
             guard let data = try? Data(contentsOf: url),
                   let document = try? decoder.decode(VXEvidenceDocument.self, from: data) else {
                 corrupt.append(url)
@@ -787,8 +789,9 @@ public struct VXEvidenceArchive: @unchecked Sendable {
     }
 
     /// Newest first. A corrupt document is skipped, never repaired or guessed at.
-    public func all(limit: Int = 250) -> [VXEvidenceDocument] {
-        listing(limit: limit).documents
+    public func all(limit: Int = 250,
+                    isCancelled: @Sendable () -> Bool = { false }) -> [VXEvidenceDocument] {
+        listing(limit: limit, isCancelled: isCancelled).documents
     }
 
     public func latest(titleID: String? = nil, scene: VXScene? = nil) -> VXEvidenceDocument? {

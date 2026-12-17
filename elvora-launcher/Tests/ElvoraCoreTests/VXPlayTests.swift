@@ -716,6 +716,94 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(plan.environment["VICTORY_DATA_DIR"], "/saves")
     }
 
+    /// GTA VI on an 8 GB Mac uses the memory ladder and the measured low-detail draws by default,
+    /// because the checkout profile filled unified memory before the world loaded. This is a
+    /// memory-safety choice, not a frame-rate claim; every other launch keeps the checkout baseline.
+    func testGTAVIOnAnEightGigabyteMacDefaultsToTheMemoryLadder() throws {
+        let plan = try plan(memory: 8 << 30, titleID: VXPlay.emptyAccountPickerTitleID)
+
+        XCTAssertEqual(plan.performance.mode, .optimised)
+        XCTAssertEqual(plan.environment["VICTORY_TEXTURE_HEAP_MB"], "16")
+        XCTAssertEqual(plan.environment["VICTORY_TEXTURE_HEAP_SPARE"], "0")
+        XCTAssertTrue(plan.performance.tuning.lowDetail)
+        XCTAssertEqual(plan.environment["VICTORY_LEAVE_OUT"], VXTuning.lowDetailDraws)
+        XCTAssertEqual(plan.environment["VICTORY_RENDER_SCALE"], "0.5")
+        XCTAssertEqual(plan.environment["VICTORY_UPSCALER"], "6")
+        XCTAssertTrue(plan.performance.summary.contains("16 MB texture heaps"),
+                      plan.performance.summary)
+        XCTAssertTrue(plan.performance.summary.contains("low-detail draws"),
+                      plan.performance.summary)
+    }
+
+    func testGTAVIOnALargerMacStillDefaultsToCheckout() throws {
+        let plan = try plan(memory: 16 << 30, titleID: VXPlay.emptyAccountPickerTitleID)
+
+        XCTAssertEqual(plan.performance.mode, .checkout)
+        XCTAssertEqual(plan.performance.profile, "checkout-default")
+        XCTAssertNil(plan.environment["VICTORY_TEXTURE_HEAP_MB"])
+        XCTAssertNil(plan.environment["VICTORY_LEAVE_OUT"])
+    }
+
+    func testGTAVIOnALargerMacWithTheOptimisedSideGetsLowDetail() throws {
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"],
+                            memory: 16 << 30, titleID: VXPlay.emptyAccountPickerTitleID)
+
+        XCTAssertEqual(plan.performance.mode, .optimised)
+        XCTAssertTrue(plan.performance.tuning.lowDetail)
+        XCTAssertEqual(plan.environment["VICTORY_LEAVE_OUT"], VXTuning.lowDetailDraws)
+    }
+
+    func testGTAVIIgnoresLowDetailOffOnTheNormalOptimisedLaunch() throws {
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised",
+                                          "VX_LOW_DETAIL": "0"],
+                            titleID: VXPlay.emptyAccountPickerTitleID)
+
+        XCTAssertTrue(plan.performance.tuning.lowDetail)
+        XCTAssertEqual(plan.environment["VICTORY_LEAVE_OUT"], VXTuning.lowDetailDraws)
+    }
+
+    func testGTAVIWithASelectedSingleLeverDoesNotMixInLowDetail() throws {
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"],
+                            titleID: VXPlay.emptyAccountPickerTitleID,
+                            lever: .writtenCache)
+
+        XCTAssertFalse(plan.performance.tuning.lowDetail)
+        XCTAssertNil(plan.environment["VICTORY_LEAVE_OUT"])
+        XCTAssertEqual(plan.environment["VICTORY_WRITTEN_CACHE"], "1")
+    }
+
+    func testAnotherXboxTitleOnAnEightGigabyteMacStaysOnCheckout() throws {
+        let plan = try plan(memory: 8 << 30, titleID: "XBXF0001")
+
+        XCTAssertEqual(plan.performance.mode, .checkout)
+        XCTAssertEqual(plan.performance.profile, "checkout-default")
+        XCTAssertNil(plan.environment["VICTORY_TEXTURE_HEAP_MB"])
+    }
+
+    func testAnotherXboxTitleOnTheOptimisedSideDoesNotGetLowDetail() throws {
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"],
+                            titleID: "XBXF0001")
+
+        XCTAssertFalse(plan.performance.tuning.lowDetail)
+        XCTAssertNil(plan.environment["VICTORY_LEAVE_OUT"])
+    }
+
+    func testAnExplicitCheckoutChoiceWinsOnAnEightGigabyteGTAVIMac() throws {
+        let environment = try plan(environment: ["VX_PERFORMANCE_MODE": "checkout"],
+                                   memory: 8 << 30, titleID: VXPlay.emptyAccountPickerTitleID)
+        XCTAssertEqual(environment.performance.mode, .checkout)
+        XCTAssertNil(environment.environment["VICTORY_TEXTURE_HEAP_MB"])
+        XCTAssertFalse(environment.performance.tuning.lowDetail)
+        XCTAssertNil(environment.environment["VICTORY_LEAVE_OUT"])
+
+        let stored = try plan(memory: 8 << 30, tuning: VXTuningState(mode: "checkout"),
+                              titleID: VXPlay.emptyAccountPickerTitleID)
+        XCTAssertEqual(stored.performance.mode, .checkout)
+        XCTAssertNil(stored.environment["VICTORY_TEXTURE_HEAP_MB"])
+        XCTAssertFalse(stored.performance.tuning.lowDetail)
+        XCTAssertNil(stored.environment["VICTORY_LEAVE_OUT"])
+    }
+
     /// The 8 GB ladder is applied on the optimised side only, and every value is one the runtime
     /// documents; the checkout side stays untouched.
     func testThe8GBProfileAddsTheDocumentedMemoryLadder() throws {
@@ -730,7 +818,8 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(optimised.performance.tuning.textureHeapMB, 16)
         XCTAssertTrue(optimised.performance.summary.contains("16 MB texture heaps"), optimised.performance.summary)
 
-        let checkout = try plan()
+        let checkout = try plan(environment: ["VX_PERFORMANCE_MODE": "checkout"],
+                                titleID: VXPlay.emptyAccountPickerTitleID)
         XCTAssertNil(checkout.environment["VICTORY_TEXTURE_HEAP_MB"])
         XCTAssertNil(checkout.environment["VICTORY_WRITTEN_CACHE"])
     }
@@ -863,6 +952,15 @@ final class VXPlayTests: XCTestCase {
         XCTAssertFalse(missing.isReady)
         XCTAssertEqual(Set(missing.missing.map(\.requirement)), [.victory, .packages])
         XCTAssertTrue(missing.summary.contains("victory.exe"))
+    }
+
+    func testReadinessWarnsForGTAVIOnAnEightGBMac() throws {
+        let ready = VXPlay.readiness(executable: game, titleID: "XBXF944C", environment: [:],
+                                     script: script, physicalMemory: 8 << 30, home: root,
+                                     fileManager: manager, driverCacheURL: driverCache)
+        XCTAssertTrue(ready.isReady, ready.summary)
+        XCTAssertTrue(ready.warning?.contains("8 GB") ?? false, ready.warning ?? "no warning")
+        XCTAssertTrue(ready.warning?.contains("black screen") ?? false, ready.warning ?? "no warning")
     }
 
     func testANetworkVolumeIsAWarningThatStillAllowsPlay() {
@@ -1101,6 +1199,50 @@ final class VXPlayTests: XCTestCase {
         let status = VXPlay.status(log: log)
         XCTAssertEqual(status.titleExit, "0")
         XCTAssertEqual(status.summary, "The title exited (0). GPU d3d12.")
+    }
+
+    func testStatusReadsAGPUOutOfMemoryStop() throws {
+        let text = """
+        build          Series 1.0.2.1 (abc)
+        [DoExecute_block_invoke:1347][ERROR] ExecuteCL MTL4 completion error: Error Domain=MTL4CommandQueueErrorDomain Code=3 "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+        VIctory: host GPU failure: the host queue stopped running work, and a new queue does not run it either
+        """
+        try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: log, atomically: true, encoding: .utf8)
+        let status = VXPlay.status(log: log)
+        XCTAssertEqual(status.gpuFailure, .outOfMemory)
+        XCTAssertNil(status.titleExit)
+        XCTAssertEqual(status.summary, "The GPU ran out of memory.")
+    }
+
+    func testStatusReadsAGPUQueueStopWithoutClaimingTheTitleRanOutOfMemory() throws {
+        let text = """
+        build          Series 1.0.2.1 (abc)
+        VIctory: host GPU failure: the host queue stopped running work, and a new queue does not run it either
+        """
+        try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: log, atomically: true, encoding: .utf8)
+        let status = VXPlay.status(log: log)
+        XCTAssertEqual(status.gpuFailure, .stoppedQueue)
+        XCTAssertEqual(status.summary, "The GPU stopped running the title.")
+    }
+
+    func testStatusDoesNotCallAnOrdinaryStopAGPUOutOfMemoryStop() throws {
+        let text = """
+        build          Series 1.0.2.1 (abc)
+        VIctory: quit: 0 audio stream(s) closed (0 capture), 0 threads ended, 2 ms; exiting with 0
+        """
+        try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: log, atomically: true, encoding: .utf8)
+        let status = VXPlay.status(log: log)
+        XCTAssertNil(status.gpuFailure)
+        XCTAssertEqual(status.titleExit, "0")
+    }
+
+    func testGTAVIOnEightGBGetsAMemoryWarningBeforeLaunch() {
+        XCTAssertNotNil(VXPlay.memoryWarning(titleID: "XBXF944C", memory: 8 << 30))
+        XCTAssertNil(VXPlay.memoryWarning(titleID: "XBXF944C", memory: 16 << 30))
+        XCTAssertNil(VXPlay.memoryWarning(titleID: "XBXF0001", memory: 8 << 30))
     }
 
     func testStatusShowsTheGPUTheRuntimeSelected() throws {

@@ -15,14 +15,17 @@ empty module stubs:
   without keeping duplicate copies.
 - `krypta-ps5` — read-only PS5 SELF inspection. It bounds the input, unwraps the container with
   the shared `elvora-self` reader, and reports the container and ELF hashes and ELF header facts.
+- `krypta-shaders` — read-only DXBC and SPIR-V container inspection. It validates header and
+  chunk bounds, hashes the file and reports container metadata. It does not decode or execute
+  shader bytecode.
 - `krypta-cli` — the `krypta` command line.
 
 Build and test from the launcher's Rust workspace:
 
 ```sh
 cd elvora-launcher/rust
-cargo test -p xbox-detect -p krypta-core -p krypta-xbox -p krypta-assets -p krypta-ps5 -p krypta-cli
-cargo clippy -p xbox-detect -p krypta-core -p krypta-xbox -p krypta-assets -p krypta-ps5 -p krypta-cli --all-targets -- -D warnings
+cargo test -p xbox-detect -p krypta-core -p krypta-xbox -p krypta-assets -p krypta-ps5 -p krypta-shaders -p krypta-cli
+cargo clippy -p xbox-detect -p krypta-core -p krypta-xbox -p krypta-assets -p krypta-ps5 -p krypta-shaders -p krypta-cli --all-targets -- -D warnings
 cargo build --release -p krypta-cli
 ```
 
@@ -33,6 +36,7 @@ target/release/krypta version
 target/release/krypta hash <file>
 target/release/krypta inspect <path> [--json]
 target/release/krypta ps5 <self> [--json]
+target/release/krypta shader <file> [--json]
 target/release/krypta scan <path> [--jobs N] [--json]
 target/release/krypta extract <archive.rpf> --out DIR [--limit BYTES] \
   [--max-bytes BYTES] [--only mesh,rbf0,psi,meta,xml,raw] [--json]
@@ -42,6 +46,13 @@ target/release/krypta extract <archive.rpf> --out DIR [--limit BYTES] \
 sidecars, `.DS_Store`, symlinks and non-regular entries, and returns entries in sorted path
 order. A scan that cannot read part of a directory exits 1 and reports `complete: false`; an
 inspect with a read error also exits 1. A scan of an empty directory reports zero workers.
+
+`shader` reads one DXBC or SPIR-V container, limited to 512 MiB. It validates the DXBC
+chunk table and reports each FourCC and size, including whether a `DXIL` chunk is present. It
+reports the SPIR-V version, generator, bound, schema and instruction-word count. It does not
+decode shader programs. Unknown, truncated and out-of-bounds containers exit 1. The tests use
+synthetic DXBC and SPIR-V fixtures: no real shader asset was found in the available PS5 dataset,
+so real-game shader compatibility is not claimed.
 
 `ps5` reads one PS5 `eboot.bin` or other SELF container, limited to 512 MiB. It hashes the
 container, unwraps it in memory (with a 576 MiB output ceiling), and reports the unwrapped ELF's
@@ -80,7 +91,15 @@ writers were replaced by one lazily started writer, on the current zlib-rs build
 the fingerprint, and KRYPTA peak RSS was higher in three of four. This is a current-build
 observation, not an isolated writer-speedup claim; a local same-build A/B with a temporary
 six-writer control measured 3.242 s for one writer versus 3.280 s for six over six warm,
-alternating rounds, with exact tree and manifest parity. See
+alternating rounds, with exact tree and manifest parity.
+
+A 2026-12-10 recheck after bounding the one-pass in-flight window to 16 queued resources and
+4 writer buffers measured four alternating-order pairs: **3.65 s** median for KRYPTA versus
+**7.34 s** for `xbox-extract` (**2.01×**), with **232,882,176 B** versus **445,890,560 B** peak
+RSS (**1.91×** lower median for KRYPTA). Each pair ran the extractors in the opposite order so
+one tool did not always get the warmer cache. Pair speedups ranged from 1.72× to 2.11×. All four
+pairs matched the 21,918-file fingerprint exactly. This is one archive, one machine and four
+runs; it is not a universal 2× or lower-memory claim. See
 [`benchmarks/krypta/`](../../../benchmarks/krypta/README.md) for the profile, exact runs and
 limitations.
 
@@ -94,8 +113,8 @@ cache and filesystem state, so it is not a universal speed or memory claim.
 
 ## Scope and limits
 
-The other KRYPTA components (`krypta-shaders`, `krypta-scripts`, `krypta-convert`) and Elvora
-GUI integration are not in this increment. The existing external
+The other KRYPTA components (`krypta-scripts`, `krypta-convert`) and Elvora GUI integration are
+not in this increment. The existing external
 PS5 Toolkit relinker is closed-source and remains the conversion path; no PS5 conversion
 replacement or 2× conversion claim is made here. There is no PS5 `.pkg`, `.ffpfsc`, `.ucas` or
 `.utoc` fixture in the workspace, and GTA V remains unsupported by the installed Toolkit.

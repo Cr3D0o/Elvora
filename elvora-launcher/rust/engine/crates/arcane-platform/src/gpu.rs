@@ -9,8 +9,9 @@ use std::fmt;
 #[cfg(target_os = "macos")]
 pub use crate::metal_backend::{
     MetalBackend, MetalBuffer, MetalCommandQueue, MetalCommandStatus, MetalComputePipeline,
-    MetalComputeRun, MetalFence, MetalFrame, MetalInfo, MetalResourceStorage, MetalSubmission,
-    MetalTexture, MetalTextureSpec, MetalTextureType,
+    MetalComputeRun, MetalFence, MetalFrame, MetalFrameRenderer, MetalFrameRendererStats,
+    MetalInfo, MetalResourceStorage, MetalShaderStats, MetalSubmission, MetalTexture,
+    MetalTextureSpec, MetalTextureType, ShaderCompileHandle,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

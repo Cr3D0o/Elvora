@@ -32,14 +32,14 @@ listed below.
 | Image | ELF64 program/dynamic headers, TLS, RELA/RELR | `arcane-elf`, `arcane-loader` | ELF + RELA/JMPREL import path |
 | Modules | `.prx` loading, SONAME graph, exports/imports, initialization ordering | not yet | not started |
 | Memory | reserved arena, page protection, aliases, write tracking, guest stacks/TLS | `arcane-mem` | arena + protections; aliases/watch not started |
-| CPU | x86-64 decode, native arm64 translation, TSO/barriers, faults, TLS, threads | `arcane-cpu` | bring-up interpreter; JIT not started |
+| CPU | x86-64 decode, native arm64 translation, TSO/barriers, faults, TLS, threads | `arcane-cpu` | interpreter + tested JIT, optimizer, cache, interpreter fallback and opt-in adaptive profile-guided levels; not wired into `Engine::run` |
 | HLE core | libkernel/libc, time, sync, threads, APR/AMM, error contracts | `arcane-hle` | registry + one host-call spine; libraries not started |
 | HLE services | VideoOut, AudioOut, Pad, SaveData, Net, NP, dialogs, decoders | not yet | not started |
-| Graphics | AGC packet builders, PM4 processor, RDNA shader translation, Metal/Vulkan resources | `arcane-platform::gpu` reference only | software clear/triangle; real path not started |
+| Graphics | AGC packet builders, PM4 processor, RDNA shader translation, Metal/Vulkan resources | `arcane-platform::gpu` and `shader_cache` reference only | software clear/triangle; real Metal offscreen probe and reusable frame path (Part 9); shader identity/cache and translated-MSL persistence (Part 10); AGC/PM4, general RDNA translation, presenter and command-list lowering not started |
 | Audio | CoreAudio callback, mixing, resampling, ATRAC9 | `arcane-platform::audio` reference only | bounded mixer; device backend not started |
 | Input | DualSense/HID, keyboard mapping, remote pad merge | `arcane-platform::input` reference only | deterministic state/merge; HID not started |
 | Filesystem | FIOS2/PFS, mounts, overlays, read-only game root, saves | `arcane-platform::fs` | contained read-only root; game filesystem shims not started |
-| Diagnostics | traces, import coverage, crash envelope, replay/probe reports | runtime/protocol beginnings | protocol + explicit missing imports |
+| Diagnostics | traces, import coverage, crash envelope, replay/probe reports | runtime/protocol beginnings | protocol + explicit missing imports; Part 11 has synthetic frame/JIT profiles, Part 12 adds exact unsupported bytes/registers and a coverage matrix, and Part 13 adds adaptive profile/recompile diagnostics; no presented-game or Rosetta measurement |
 | Launcher | child process, hello/initialize/job events, fd passing, cancellation | `arcane-protocol`, `arcane` | CLI protocol + runtime; Swift integration not started |
 
 ## What the current spine actually proves
@@ -56,7 +56,8 @@ listed below.
    returns an error with that identity, and no slot is written on that failure.
 7. The interpreter owns a checked guest stack, `call`/`ret`, `FF 15`/`FF 25` GOT calls and a
    reserved-token host boundary.
-8. The runtime loads an image, binds HLE, executes, and presents deterministic RGBA frames.
+8. The runtime loads an image, binds HLE, executes, and produces deterministic software RGBA
+   frames. The real Metal layer is an offscreen primitive probe; it does not present a game frame.
 9. The protocol module emits a versioned hello and typed session/job messages.
 
 That is a real engine spine. It is not commercial compatibility.

@@ -32,6 +32,42 @@ impl Readiness {
     }
 }
 
+/// The four outcomes an overall compatibility report may state. This preflight never executes a
+/// console program, so it cannot earn `FullySupported` or `PartiallySupported` by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompatibilityStatus {
+    FullySupported,
+    PartiallySupported,
+    Unsupported,
+    NotTested,
+}
+
+impl CompatibilityStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            CompatibilityStatus::FullySupported => "Fully supported",
+            CompatibilityStatus::PartiallySupported => "Partially supported",
+            CompatibilityStatus::Unsupported => "Unsupported",
+            CompatibilityStatus::NotTested => "Not tested",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            CompatibilityStatus::FullySupported => {
+                "all required capabilities passed a runtime test"
+            }
+            CompatibilityStatus::PartiallySupported => {
+                "some required capabilities passed a runtime test"
+            }
+            CompatibilityStatus::Unsupported => {
+                "a required provider or runtime capability is missing"
+            }
+            CompatibilityStatus::NotTested => "this static preflight executed no console program",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Component {
     pub name: &'static str,
@@ -104,6 +140,18 @@ impl CompatibilityReport {
         false
     }
 
+    /// Overall outcome. A static scan can prove a missing provider, but it cannot prove support.
+    /// `FullySupported` requires `runtime_ready`, which this preflight never sets.
+    pub fn compatibility_status(&self) -> CompatibilityStatus {
+        if self.runtime_ready() {
+            return CompatibilityStatus::FullySupported;
+        }
+        if self.has_console_program() && self.modules_needing_provider() > 0 {
+            return CompatibilityStatus::Unsupported;
+        }
+        CompatibilityStatus::NotTested
+    }
+
     pub fn verdict(&self) -> String {
         if !self.has_console_program() {
             if self.archives.is_empty() {
@@ -158,6 +206,13 @@ impl CompatibilityReport {
             "Files: {} in the scan, {} total",
             self.files,
             bytes(self.bytes)
+        );
+        let status = self.compatibility_status();
+        let _ = writeln!(
+            out,
+            "Compatibility: {} — {}",
+            status.label(),
+            status.reason()
         );
         let _ = writeln!(out, "\nFiles by format:");
         if self.formats.is_empty() {
@@ -253,6 +308,10 @@ impl CompatibilityReport {
         }
 
         let _ = writeln!(out, "\nRuntime support on macOS:");
+        let _ = writeln!(
+            out,
+            "  (static capability coverage; this preflight executed no console program)"
+        );
         let has_console = self.has_console_program();
         for (readiness, name, detail) in runtime_layers() {
             let _ = writeln!(out, "  [{}] {name} — {detail}", readiness.label());
@@ -631,21 +690,60 @@ mod tests {
         assert!(report.has_console_program());
         assert_eq!(report.modules_needing_provider(), 1);
         assert!(!report.runtime_ready());
+        assert_eq!(
+            report.compatibility_status(),
+            CompatibilityStatus::Unsupported
+        );
         let text = report.render();
         assert!(text.contains("title:"), "{text}");
         assert!(text.contains("Xbox Series X|S"), "{text}");
         assert!(text.contains("d3d12_xs.dll"), "{text}");
         assert!(text.contains("D3D12.X → Metal"), "{text}");
+        assert!(text.contains("Compatibility: Unsupported"), "{text}");
         assert!(text.contains("Runtime ready on macOS: no"), "{text}");
         assert!(text.contains("cannot launch the title yet"), "{text}");
+        assert!(!text.contains("Compatibility: Fully supported"), "{text}");
+    }
+
+    #[test]
+    fn the_four_compatibility_labels_are_stable() {
+        assert_eq!(
+            CompatibilityStatus::FullySupported.label(),
+            "Fully supported"
+        );
+        assert_eq!(
+            CompatibilityStatus::PartiallySupported.label(),
+            "Partially supported"
+        );
+        assert_eq!(CompatibilityStatus::Unsupported.label(), "Unsupported");
+        assert_eq!(CompatibilityStatus::NotTested.label(), "Not tested");
+    }
+
+    #[test]
+    fn a_static_report_never_becomes_fully_or_partially_supported() {
+        let mut report = report(&["d3d12_xs.dll"]);
+        report.title.as_mut().unwrap().missing.clear();
+        assert_eq!(
+            report.compatibility_status(),
+            CompatibilityStatus::NotTested
+        );
+        let text = report.render();
+        assert!(text.contains("Compatibility: Not tested"), "{text}");
+        assert!(!text.contains("Fully supported"), "{text}");
+        assert!(!text.contains("Partially supported"), "{text}");
     }
 
     #[test]
     fn a_windows_build_is_not_called_an_xbox_title() {
         let report = report(&["KERNEL32.dll", "user32.dll"]);
         assert!(!report.has_console_program());
+        assert_eq!(
+            report.compatibility_status(),
+            CompatibilityStatus::NotTested
+        );
         let text = report.render();
         assert!(text.contains("no console executable found"), "{text}");
+        assert!(text.contains("Compatibility: Not tested"), "{text}");
         assert!(!text.contains("Xbox Series X|S"), "{text}");
     }
 
@@ -712,5 +810,9 @@ mod tests {
         };
         assert!(report.verdict().contains("No Xbox Series executable"));
         assert!(!report.runtime_ready());
+        assert_eq!(
+            report.compatibility_status(),
+            CompatibilityStatus::NotTested
+        );
     }
 }

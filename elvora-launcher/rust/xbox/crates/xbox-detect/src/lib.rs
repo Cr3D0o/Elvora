@@ -16,6 +16,7 @@ pub mod formats;
 pub mod memory;
 pub mod metadata;
 pub mod pe;
+pub mod probe;
 pub mod rpf;
 pub mod runtime;
 pub mod scan;

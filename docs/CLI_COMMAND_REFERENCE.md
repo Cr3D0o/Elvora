@@ -48,7 +48,7 @@ Uses the GUI's live game state when connected (`locked`, `queued`, `installing`,
 elvora game test <game-id|title-id> --json
 ```
 
-Read-only preflight: folder, `eboot.bin`, `sce_sys/param.json`, executable format, platform runtime, installation, toolkit availability, engine availability, free space and decoy state. `ready` is true only when critical checks pass. Exit 6 when blocked. It does not launch the game or claim a startup milestone.
+Read-only preflight: folder, `eboot.bin`, `sce_sys/param.json`, executable format, installation, toolkit availability, engine availability, free space and decoy state. Exit 6 when blocked. It does not launch the game or claim a startup milestone. `status` is `not_tested` when no critical static check fails and `unsupported` when one fails; `compatible` and `tested` are always false. The `runtime_execution` check is non-critical and reports that no runtime test was run. There is no `ready` success field.
 
 `game test-runtime` is intentionally unsupported (exit 4): this build has no reliable verified game-start milestone. Use `game test`, `game launch`, then `game status`.
 
@@ -150,7 +150,7 @@ elvora engine inspect <game-id>
 elvora engine self-test
 ```
 
-Compatibility reports static blockers and warnings: Xbox/decoy/not installed, missing ARCANE, toolkit version, and the engine's own `hello` capabilities. It does not claim PS5 or Xbox compatibility. Engine status runs ARCANE's real `hello`; inspect runs `arcane inspect` on the installed host executable or the source eboot; self-test runs ARCANE's bounded synthetic self-test and returns its exact exit code and bounded output.
+Compatibility reports static blockers and warnings: Xbox/decoy/not installed, missing ARCANE, toolkit version, and the engine's own `hello` capabilities. It does not claim PS5 or Xbox compatibility. `status` is `not_tested` when no static blocker is found and `unsupported` when a blocker is found; `compatible` and `tested` are always false. A clean static report is not a successful compatibility result. Engine status runs ARCANE's real `hello`; inspect runs `arcane inspect` on the installed host executable or the source eboot; self-test runs ARCANE's bounded synthetic self-test and returns its exact exit code and bounded output.
 
 ## Backend and archives
 

@@ -25,7 +25,8 @@ public struct VXTuning: Equatable, Sendable {
     public var pipelineAhead: Bool
     /// `VICTORY_RENDER_SCALE`: 0.5 to 1.0; nil leaves the title's own 2/3.
     public var renderScale: Double?
-    /// `VICTORY_LEAVE_OUT`: the measured low-detail draw set, only when the user opts in.
+    /// `VICTORY_LEAVE_OUT`: the measured low-detail draw set. GTA VI's normal optimised launch
+    /// forces it; other titles opt in through the persisted toggle or `VX_LOW_DETAIL=1`.
     public var lowDetail: Bool
     /// `VICTORY_RAM_LOW` / `VICTORY_RAM_FREE`, only after the pressure watchdog saw pressure.
     public var ramLow: Double?
@@ -56,8 +57,8 @@ public struct VXTuning: Equatable, Sendable {
 
     /// The 8 GB ladder: 16 MB heaps with no empty spare, unused host copies given up after 30 s,
     /// the 420 MiB shader arena and the warm pipeline cache. Those are the documented levers that
-    /// lower resident memory or repeat work; the render scale, low-detail set and pipeline-ahead
-    /// experiment stay off until the user asks for them.
+    /// lower resident memory or repeat work; the render scale and pipeline-ahead experiment stay
+    /// off until the user asks for them. GTA VI's normal optimised launch forces the low-detail set on.
     ///
     /// Macs above 8 GB keep their measured sets unchanged: only an explicit governor scale, a
     /// pressure threshold or a low-detail opt-in is added there.
@@ -250,7 +251,7 @@ public enum VXPipelineAheadPolicy {
         // runtime's own seal, before the gate opens.
         let pipelines = cacheURL.appendingPathComponent("pipelines", isDirectory: true)
         let prebuiltIndex = pipelines.appendingPathComponent("prebuilt-pipelines.txt")
-        guard !VXPrebuildIndex.keys(at: prebuiltIndex).isEmpty else {
+        guard VXPrebuildIndex.hasVerifiedKey(at: prebuiltIndex) else {
             return .disabled("the host pipeline prebuild has no verified keys")
         }
         let hostLibrary = pipelines.appendingPathComponent("host-pipelines.bin")
@@ -955,6 +956,34 @@ public enum VXResolutionGovernor {
 
 // MARK: - Pressure watchdog
 
+/// The runtime's own host-GPU failure lines. The GPU is not the title: an allocator failure in
+/// the title must not be reported as a GPU stop, and the queue stop that follows an out-of-memory
+/// error must not replace its cause.
+public enum VXGPUFailure: Equatable, Sendable {
+    case outOfMemory
+    case stoppedQueue
+
+    public init?(logText: String) {
+        if logText.contains("kIOGPUCommandBufferCallbackErrorOutOfMemory")
+            || (logText.contains("MTL4CommandQueueErrorDomain")
+                && logText.contains("Insufficient Memory")) {
+            self = .outOfMemory
+        } else if logText.contains("host GPU failure")
+            || logText.contains("host queue stopped running work") {
+            self = .stoppedQueue
+        } else {
+            return nil
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .outOfMemory: return "The GPU ran out of memory."
+        case .stoppedQueue: return "The GPU stopped running the title."
+        }
+    }
+}
+
 /// What the runtime's log says about a finished run. A run that hit an out-of-memory stop is not
 /// a clean measurement, and a budget that caused one steps back rather than further up.
 public struct VXRunSignals: Equatable, Sendable {
@@ -965,9 +994,10 @@ public struct VXRunSignals: Equatable, Sendable {
 
     public init(logText: String, titleExit: String?) {
         let text = logText
+        let gpu = VXGPUFailure(logText: text)
         outOfMemory = text.contains("OutOfMemory") || text.contains("out of memory")
-            || text.contains("out-of-memory")
-        stoppedQueue = text.contains("host queue stopped running work")
+            || text.contains("out-of-memory") || gpu == .outOfMemory
+        stoppedQueue = text.contains("host queue stopped running work") || gpu == .stoppedQueue
         // The runtime names `crashes.log` at start-up on a healthy run; only an actual unhandled
         // exception (or a fatal report) marks the run as crashed.
         crashed = text.contains("unhandled exception") || text.contains("fatal error")
@@ -1172,7 +1202,8 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     public var ramFree: Double?
     /// The performance side the next launch takes when `VX_PERFORMANCE_MODE` is unset.
     public var mode: String?
-    /// The opt-in low-detail experiment, applied at the next launch.
+    /// The low-detail experiment for titles that do not force it, applied at the next launch.
+    /// GTA VI's normal optimised launch uses low-detail.
     public var lowDetail: Bool
     /// A one-run black-screen diagnostic (`VICTORY_NO_DRAWS=1`) that measures the CPU ceiling.
     public var ceilingProbe: Bool
@@ -1429,8 +1460,8 @@ public struct VXTuningStore: Sendable {
         try encoder.encode(state).write(to: file, options: .atomic)
     }
 
-    /// Forgets the ladder, governor, pressure thresholds and A/B history; the next launch is the
-    /// untouched checkout again.
+    /// Forgets the ladder, governor, pressure thresholds and A/B history; the next launch returns
+    /// to the default side for this Mac, which is the 8 GB ladder for GTA VI on 8 GB.
     public func reset(fileManager: FileManager = .default) {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
@@ -1657,6 +1688,28 @@ public enum VXCacheRetention {
     public static let identityBudgetFiles = 50_000
 }
 
+/// A cooperative stop for a bounded cache measurement. A display refresh can replace a scan
+/// before it finishes; the scan checks this between files so an old identity does not keep
+/// walking a large cache beside the current one.
+public final class VXCacheScanCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    public init() {}
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 public enum VXCache {
     public static let maximumFiles = VXCacheRetention.identityBudgetFiles
 
@@ -1665,7 +1718,8 @@ public enum VXCache {
     public static func report(cache: URL, driver: URL? = nil, limit: Int = maximumFiles,
                               libraryMapped: Bool? = nil,
                               runtimeFingerprint: String? = nil,
-                              fileManager: FileManager = .default) -> VXCacheReport {
+                              fileManager: FileManager = .default,
+                              isCancelled: @Sendable () -> Bool = { false }) -> VXCacheReport {
         var report = VXCacheReport(bytes: 0, files: 0, libraryMapped: libraryMapped)
         let root = cache.standardizedFileURL
         let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
@@ -1676,6 +1730,7 @@ public enum VXCache {
                                                                                 .isRegularFileKey],
                                                    options: [.skipsHiddenFiles]) {
             for case let file as URL in enumerator {
+                if isCancelled() { return report }
                 guard report.files < limit else {
                     report.reachedLimit = true
                     break
@@ -1729,7 +1784,7 @@ public enum VXCache {
         // An empty or malformed list is not a prebuild. The gate checks this separately; the
         // panel and cache-state line must not call an empty file "present" either.
         if report.prebuilt {
-            report.prebuilt = !VXPrebuildIndex.keys(at: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt")).isEmpty
+            report.prebuilt = VXPrebuildIndex.hasVerifiedKey(at: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt"))
         }
         // A partial marker wins over a present index. The index can list keys the library held
         // before this run, so its presence alone is not evidence that the selected manifest is
@@ -1738,7 +1793,8 @@ public enum VXCache {
             report.prebuilt = false
         }
         if let driver {
-            let measured = measure(driver, limit: limit, fileManager: fileManager)
+            let measured = measure(driver, limit: limit, fileManager: fileManager,
+                                   isCancelled: isCancelled)
             report.driverBytes = measured.bytes
             report.driverModified = measured.modified
         }
@@ -1748,7 +1804,8 @@ public enum VXCache {
     /// The D3DMetal cache is a directory keyed by executable name. A single file is accepted too,
     /// so the report remains usable with an explicit cache file in a test or a future runtime.
     private static func measure(_ url: URL, limit: Int,
-                                fileManager: FileManager) -> (bytes: Int64, modified: Date?) {
+                                fileManager: FileManager,
+                                isCancelled: @Sendable () -> Bool = { false }) -> (bytes: Int64, modified: Date?) {
         guard fileManager.fileExists(atPath: url.path) else { return (0, nil) }
         var bytes: Int64 = 0
         var files = 0
@@ -1759,6 +1816,7 @@ public enum VXCache {
                                                    includingPropertiesForKeys: keys,
                                                    options: [.skipsHiddenFiles]) {
             for case let file as URL in enumerator {
+                if isCancelled() { break }
                 guard files < limit else { break }
                 guard let values = try? file.resourceValues(forKeys: Set(keys)),
                       values.isRegularFile == true else { continue }

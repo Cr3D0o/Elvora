@@ -2,7 +2,8 @@
 """Run extraction-only KRYPTA/xbox-extract pairs and write the preserved recheck JSON.
 
 The reference values live in expected/rpf9-gta6.sh. This script invokes the shell harness so
-the measurement and parity checks stay in one place.
+the measurement and parity checks stay in one place. Pair order alternates because the first
+extractor gets the warmer page cache.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -42,8 +44,11 @@ def read_expected() -> dict[str, int | str]:
 
 
 def run_pair(number: int) -> dict:
+    order = "krypta-first" if number % 2 == 0 else "xbox-first"
     with tempfile.TemporaryDirectory(prefix="krypta-recheck.") as temp:
         result_path = Path(temp) / f"pair-{number}.json"
+        environment = dict(os.environ)
+        environment["EXTRACT_ORDER"] = order
         process = subprocess.run(
             [
                 str(HARNESS),
@@ -53,6 +58,7 @@ def run_pair(number: int) -> dict:
                 str(result_path),
             ],
             cwd=ROOT,
+            env=environment,
             text=True,
             capture_output=True,
         )
@@ -75,6 +81,7 @@ def run_pair(number: int) -> dict:
     throughput = extraction["throughput"]
     return {
         "pair": number,
+        "extract_order": order,
         "toolkit_used": False,
         "xbox_extract": {
             "wall_seconds": xbox["wall_seconds"],
@@ -184,9 +191,10 @@ def main() -> int:
         },
         "commands": {
             "harness": "benchmarks/krypta/run-baseline.sh --extract --json --out <file>",
-            "batch": "python3 benchmarks/krypta/recheck.py --pairs 4 --out <file>",
+            "batch": f"python3 benchmarks/krypta/recheck.py --pairs {len(pairs)} --out <file>",
             "xbox_extract": "./target/release/xbox-extract <archive> --out <dir>",
             "krypta_extract": "./target/release/krypta extract <archive> --out <dir>",
+            "extract_order": "alternating xbox-first/krypta-first by pair number",
         },
         "fingerprint": expected,
         "mode_isolation": {
@@ -204,6 +212,8 @@ def main() -> int:
             "speedup claim.",
             f"Peak RSS was lower for KRYPTA in {krypta_lower_rss} of {len(pairs)} pairs; "
             "the median is not evidence of a controlled memory improvement.",
+            "The pairs alternate which extractor runs first so page-cache warmth is not "
+            "assigned to one tool by a fixed order.",
             "The full 21,918-row manifest is not committed because it contains game-derived "
             "names. The fingerprint in expected/rpf9-gta6.sh pins the observed manifest bytes.",
         ],

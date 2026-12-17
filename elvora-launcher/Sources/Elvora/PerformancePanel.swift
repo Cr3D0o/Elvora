@@ -2,11 +2,139 @@ import AppKit
 import ElvoraCore
 import Foundation
 
+/// Cooperative cancellation for one detached Performance-lab read. A replaced or invalidated
+/// snapshot cancels its token; the read stops between stores and between archive files instead
+/// of continuing to decode work whose result can no longer be published.
+final class PerformanceLabReadCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
+/// The display data for one Performance-lab build, read once off the main actor. The panel
+/// renders only from this value, so selecting or searching the category never decodes a store in
+/// a SwiftUI body. The cache measurement is separate because it can take longer than these
+/// bounded store reads.
+struct PerformanceLabSnapshot: Sendable {
+    struct Activity: Sendable {
+        var recording = false
+        var warming = false
+        var prebuilding = false
+
+        init(phase: VXPreparationState.Phase? = nil) {
+            recording = phase == .recording
+            warming = phase == .warming
+            prebuilding = phase == .prebuilding
+        }
+    }
+
+    var runs: [PerformanceRun]
+    var preparation: VXPreparationSnapshot?
+    var activity: Activity
+    var tuning: VXTuningState
+    var evidenceRuns: [VXABRun]
+    var titleID: String?
+    var cache: VXCacheState?
+    var cacheApplied: Bool?
+    var log: URL?
+
+    static let empty = PerformanceLabSnapshot(
+        runs: [], preparation: nil, activity: Activity(), tuning: .none,
+        evidenceRuns: [], titleID: nil, cache: nil, cacheApplied: nil, log: nil)
+
+    /// The one store read behind the Performance lab. It runs on a detached task: the run
+    /// history, exact manifest, warm/prebuild results, tuning history and evidence archive are
+    /// decoded together and returned as plain display data.
+    nonisolated static func read(
+        titleID: String?, hasXbox: Bool,
+        cache: VXCacheState?, live: VXPreparationState?, cacheApplied: Bool?, log: URL?,
+        performanceStore: PerformanceStore = PerformanceStore(),
+        tuningStore: VXTuningStore = VXTuningStore(),
+        evidenceArchive: VXEvidenceArchive = VXEvidenceArchive(),
+        manifestStore: VXManifestStore = VXManifestStore(),
+        warmStore: VXWarmStore = VXWarmStore(),
+        prebuildStore: VXPrebuildStore = VXPrebuildStore(),
+        isCancelled: @Sendable () -> Bool = { false }
+    ) -> PerformanceLabSnapshot {
+        guard !isCancelled() else { return .empty }
+        let preparation: VXPreparationSnapshot?
+        let activity: Activity
+        if hasXbox {
+            let validated = VXPreparationSnapshot.validatedLive(
+                live,
+                cacheIdentity: cache?.identity.digest,
+                cacheTitleID: cache?.identity.titleID
+            )
+            let needsFallback = validated?.result == nil || validated?.prebuild == nil
+            let fallback = needsFallback
+                ? VXPreparationSnapshot.read(cache: cache, manifestStore: manifestStore,
+                                             warmStore: warmStore, prebuildStore: prebuildStore)
+                : VXPreparationSnapshot()
+            preparation = VXPreparationSnapshot(
+                manifest: validated?.manifest ?? fallback.manifest,
+                warm: validated?.result ?? fallback.warm,
+                prebuild: validated?.prebuild ?? fallback.prebuild
+            )
+            // A phase from another identity's preparation must not label this title's rows as
+            // recording or warming. Only the validated live state can supply the label.
+            activity = Activity(phase: validated?.phase)
+        } else {
+            preparation = nil
+            activity = Activity()
+        }
+        guard !isCancelled() else { return .empty }
+        let runs = ((try? performanceStore.load()) ?? []).sorted { $0.startedAt > $1.startedAt }
+        guard !isCancelled() else { return .empty }
+        let tuning = tuningStore.load()
+        guard !isCancelled() else { return .empty }
+        let archived = evidenceArchive.all(limit: 500, isCancelled: isCancelled).map(\.run)
+        guard !isCancelled() else { return .empty }
+        let evidence = mergedRuns(archived: archived, tuning: tuning.runs, titleID: titleID)
+        return PerformanceLabSnapshot(
+            runs: runs, preparation: preparation, activity: activity,
+            tuning: tuning, evidenceRuns: evidence, titleID: titleID,
+            cache: cache, cacheApplied: cacheApplied, log: log
+        )
+    }
+
+    /// The archive can contain a CLI `--record` run that is not in the compact tuning history.
+    /// Merge both, preferring the archived document, and keep only the shown title's evidence.
+    nonisolated static func mergedRuns(archived: [VXABRun], tuning: [VXABRun],
+                                       titleID: String?) -> [VXABRun] {
+        var seen = Set<UUID>()
+        var merged: [VXABRun] = []
+        for run in archived where seen.insert(run.id).inserted { merged.append(run) }
+        for run in tuning where seen.insert(run.id).inserted { merged.append(run) }
+        let relevant = titleID.map { id in merged.filter { $0.titleID == id } } ?? merged
+        return relevant.sorted { $0.startedAt > $1.startedAt }
+    }
+}
+
 /// Settings → Performance lab. It is deliberately a status and protocol screen, not a dashboard of
 /// invented numbers: there is no claim until a comparable real GTA VI run is recorded.
 extension AppModel {
-    func performanceRows(store: PerformanceStore = PerformanceStore()) -> [PanelRow] {
-        let runs = ((try? store.load()) ?? []).sorted { $0.startedAt > $1.startedAt }
+    /// The panel draws immediately from the prepared value. While the first snapshot is loading,
+    /// it shows stable placeholders rather than reading any store on the main actor.
+    func performanceRows() -> [PanelRow] {
+        guard let snapshot = cachedPerformanceLabSnapshot() else {
+            return performanceLoadingRows()
+        }
+        return performanceRows(snapshot)
+    }
+
+    func performanceRows(_ snapshot: PerformanceLabSnapshot) -> [PanelRow] {
+        let runs = snapshot.runs
         let real = runs.filter { $0.source == .realGTAVI }
         let hostCaptures = runs.filter { $0.provenance?.method == "vx-process-tree-ps" }
         let measuredDetail: String
@@ -28,11 +156,13 @@ extension AppModel {
                      detail: "The native diagnostic path has no command-list or presenter frame yet. Renderer, JIT, culling, LOD and streaming changes stay gated until a frame path exists.",
                      symbol: "gearshape.2", kind: .info("diagnostic only"), wraps: true),
             PanelRow(id: "performance-vx", title: "VORTEX · Xbox",
-                     detail: "VORTEX drives the separate GPL VIctory process. It starts on the untouched checkout by default; VX_PERFORMANCE_MODE=optimised opts into the candidate profile, which on an 8 GB Mac adds 16 MB texture heaps, no empty heap spare, a 30 s idle release and the 420 MiB shader arena. Its effect is unmeasured until a real A/B run is compared.",
+                     detail: "VORTEX drives the separate GPL VIctory process. GTA VI on an 8 GB Mac starts on the 8 GB memory ladder; other Macs and titles start on the untouched checkout. The ladder adds 16 MB texture heaps, no empty heap spare, a 30 s idle release and the 420 MiB shader arena. VX_PERFORMANCE_MODE still wins, and its effect is unmeasured until a real A/B run is compared.",
                      symbol: "xbox.logo", kind: .info("external runtime"), wraps: true),
-            cacheRow(),
+            cacheRow(cache: snapshot.cache, cacheApplied: snapshot.cacheApplied,
+                     log: snapshot.log, preparation: snapshot.preparation),
         ]
-        rows.append(contentsOf: preparationRows())
+        rows.append(contentsOf: preparationRows(snapshot: snapshot.preparation,
+                                                activity: snapshot.activity))
         rows.append(contentsOf: [
             PanelRow(id: "performance-models", title: "Mathematical models",
                      detail: "Amdahl, cost/break-even, complexity, workload, dependency graph, frame pacing, memory budget, cache and visibility models are in place.",
@@ -41,11 +171,11 @@ extension AppModel {
                      detail: "\(PerformanceLab.techniques.count) techniques are catalogued and gated. Models are modelled; engine changes are blocked until real frame data exists; comparisons reject synthetic, mismatched, unproven or under-sampled runs.",
                      symbol: "checkmark.shield", kind: .info("\(real.count) claimable sources"), wraps: true),
         ])
-        let tuning = VXTuningStore().load()
+        let tuning = snapshot.tuning
         // Scope the tuning row to the title the panel is showing. A stopped run of another title
         // must not lend it its evidence.
-        let titleID = currentVXCache?.identity.titleID ?? selectedGame?.titleID
-        let evidenceRuns = mergedVXRuns(tuning.runs, titleID: titleID)
+        let titleID = snapshot.titleID
+        let evidenceRuns = snapshot.evidenceRuns
         let runCount = evidenceRuns.count
         rows.append(PanelRow(id: "performance-vx-tuning", title: "8 GB VORTEX tuning and A/B evidence",
                              detail: tuning.summary(titleID: titleID) + ". "
@@ -65,19 +195,22 @@ extension AppModel {
                                  symbol: "arrow.left.arrow.right.circle",
                                  kind: .info(comparison.verdict.rawValue), wraps: true))
         }
-        if latestVXEvidence(evidenceRuns, titleID: titleID) != nil {
+        if let latest = latestVXEvidence(evidenceRuns, titleID: titleID) {
             rows.append(PanelRow(id: "performance-vx-export", title: "Export VORTEX evidence",
                                  detail: "Writes the latest run as a complete structured JSON document: raw report windows, scene, cache and manifest association, pipeline/system/startup counters, exact runtime/build identity and limitations. It is the same format `performance export` writes.",
                                  symbol: "square.and.arrow.down",
-                                 kind: .action(destructive: false) { [weak self] in self?.exportVXEvidence() }, wraps: true))
+                                 kind: .action(destructive: false) { [weak self] in self?.exportVXEvidence(latest) }, wraps: true))
         }
         let sides: [(name: String, mode: VXPlay.PerformanceMode)] = [("Checkout default", .checkout),
                                                                      ("Optimised 8 GB ladder", .optimised)]
+        let selectedSide = tuning.mode.flatMap(VXPlay.PerformanceMode.init(rawValue:))
+            ?? VXPlay.defaultPerformanceMode(titleID: titleID,
+                                             memory: ProcessInfo.processInfo.physicalMemory)
         rows.append(PanelRow(id: "performance-vx-mode", title: "VORTEX performance side (next launch)",
-                             detail: "Alternate this with the other side for the A/B: five ten-minute runs each, launched alternately. Checkout leaves the runtime's own profile untouched; optimised applies the 8 GB memory ladder. VX_PERFORMANCE_MODE still wins when it is set.",
+                             detail: "Alternate this with the other side for the A/B: five ten-minute runs each, launched alternately. Checkout leaves the runtime's own profile untouched; optimised applies the 8 GB memory ladder. GTA VI on an 8 GB Mac starts on the ladder unless you select Checkout default. VX_PERFORMANCE_MODE still wins when it is set.",
                              symbol: "arrow.left.arrow.right",
                              kind: .choice(options: sides.map { $0.name },
-                                           selected: tuning.mode == "optimised" ? 1 : 0) { [weak self] index in
+                                           selected: selectedSide == .optimised ? 1 : 0) { [weak self] index in
                                  self?.setVXPerformanceMode(sides[index].mode)
                              }, wraps: true))
         let sceneOptions = ["Not recorded"] + VXScene.allCases.filter(\.isKnown).map(\.title)
@@ -114,7 +247,7 @@ extension AppModel {
                                  self?.setVXPipelineAhead(value)
                              }, wraps: true))
         rows.append(PanelRow(id: "performance-vx-lowdetail", title: "VORTEX low-detail draw experiment",
-                             detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. On an M5 Air that cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is an experiment to compare, not a promised gain.",
+                             detail: "Leaves out CascadeShadows, HairStrand and VisHair at the next launch. This switch controls other titles; GTA VI's normal optimised launch uses it even when this is off. Checkout and a selected single lever stay clean. On an M5 Air it cut draws from 4,815 to 2,652 a frame and did not lower frame time; it is not a promised gain.",
                              symbol: "scissors", kind: .toggle(tuning.lowDetail) { [weak self] value in
                                  self?.setVXLowDetail(value)
                              }, wraps: true))
@@ -136,7 +269,7 @@ extension AppModel {
                                  self?.setVXCeilingProbe(value)
                              }, wraps: true))
         rows.append(PanelRow(id: "performance-vx-reset", title: "Reset VORTEX tuning",
-                             detail: "Forgets the GPU budget ladder, the render-scale lock, the pressure thresholds and the A/B history. The next launch is the untouched checkout again.",
+                             detail: "Forgets the GPU budget ladder, the render-scale lock, the pressure thresholds and the A/B history. The next launch returns to this Mac's default side; GTA VI on 8 GB returns to the memory ladder.",
                              symbol: "arrow.counterclockwise",
                              kind: .action(destructive: true) { [weak self] in self?.resetVXTuning() }))
         if let comparison = latestComparison(in: real) {
@@ -152,23 +285,64 @@ extension AppModel {
         return rows
     }
 
+    /// Stable rows for the moment before the first snapshot arrives. They use only values already
+    /// on the main actor (the selected game's cache identity) and start no store read or cache
+    /// measurement, so drawing the panel cannot block.
+    private func performanceLoadingRows() -> [PanelRow] {
+        let cache = currentVXCache
+        let cacheDetail: String
+        if let cache {
+            cacheDetail = "\(cache.identity.short) · \(cache.layout.cacheURL.path)\nReading the run history, preparation records and VORTEX tuning in the background. This screen fills in when the snapshot is ready."
+        } else {
+            cacheDetail = "No VORTEX plan is recorded in this launcher session. The next Play keys its shader cache by title, build, runtime, profile and host under ~/Library/Caches/Elvora/Victory/<title>/<identity>/cache."
+        }
+        return [
+            PanelRow(id: "performance-section", title: "Measurement-first optimisation",
+                     detail: "Every technique is catalogued and gated by ARCANE or VORTEX and needs a real GTA VI A/B run before it can be called an improvement.",
+                     kind: .info(""), section: true),
+            PanelRow(id: "performance-real", title: "Measured GTA VI runs",
+                     detail: "Reading the local run history in the background. No FPS, frame-time, memory or CPU claim is made until the snapshot is ready and three same-scene runs exist per profile.",
+                     symbol: "hourglass", kind: .info("reading"), wraps: true),
+            PanelRow(id: "performance-arcane", title: "ARCANE · PlayStation",
+                     detail: "The native diagnostic path has no command-list or presenter frame yet. Renderer, JIT, culling, LOD and streaming changes stay gated until a frame path exists.",
+                     symbol: "gearshape.2", kind: .info("diagnostic only"), wraps: true),
+            PanelRow(id: "performance-vx", title: "VORTEX · Xbox",
+                     detail: "VORTEX drives the separate GPL VIctory process. Its effect is unmeasured until a real A/B run is compared.",
+                     symbol: "xbox.logo", kind: .info("external runtime"), wraps: true),
+            PanelRow(id: "performance-vx-cache", title: "VORTEX cache identity",
+                     detail: cacheDetail, symbol: "externaldrive",
+                     kind: .info(cache == nil ? "not planned" : "reading"), wraps: true),
+            PanelRow(id: "performance-models", title: "Mathematical models",
+                     detail: "Amdahl, cost/break-even, complexity, workload, dependency graph, frame pacing, memory budget, cache and visibility models are in place.",
+                     symbol: "function", kind: .info("\(PerformanceLab.techniques.count) techniques")),
+            PanelRow(id: "performance-gates", title: "Evidence gates",
+                     detail: "\(PerformanceLab.techniques.count) techniques are catalogued and gated. The local evidence snapshot is still loading.",
+                     symbol: "checkmark.shield", kind: .info("reading"), wraps: true),
+            PanelRow(id: "performance-vx-tuning", title: "8 GB VORTEX tuning and A/B evidence",
+                     detail: "Reading the persisted tuning and A/B evidence in the background. This line fills in when the snapshot is ready.",
+                     symbol: "hourglass", kind: .info("reading"), wraps: true),
+            PanelRow(id: "performance-protocol", title: "Real-run protocol",
+                     detail: "Same title build, stage and scene; five ten-minute runs per VORTEX profile, warm-up excluded, the two sides launched alternately so the Mac's heat cannot favour one. ARCANE and VORTEX samples are never mixed.",
+                     symbol: "list.number", kind: .info("5-run minimum"), wraps: true),
+        ]
+    }
+
     /// The cache identity and placement for the last planned run. The quarantine row is an
     /// explicit move, never a delete; it is omitted until a plan has recorded an identity.
-    private func cacheRow() -> PanelRow {
-        guard let cache = currentVXCache else {
+    /// The cache measurement runs off the main actor and is cached in `AppModel`, so building
+    /// this row never walks the identity's shader cache.
+    private func cacheRow(cache: VXCacheState?, cacheApplied: Bool?, log: URL?,
+                          preparation: VXPreparationSnapshot?) -> PanelRow {
+        guard let cache else {
             return PanelRow(id: "performance-vx-cache", title: "VORTEX cache identity",
                             detail: "No VORTEX plan is recorded in this launcher session. The next Play keys its shader cache by title, build, runtime, profile and host under ~/Library/Caches/Elvora/Victory/<title>/<identity>/cache.",
                             symbol: "externaldrive", kind: .info("not planned"), wraps: true)
         }
-        let log = xboxVX?.gameID == selectedGame?.id ? xboxVX?.log : nil
-        let warm = selectedGame.flatMap { currentVXWarmResult(gameID: $0.id) }
-        let report = VXCache.report(cache: cache.layout.cacheURL,
-                                    driver: cache.layout.driverCacheURL,
-                                    limit: VXCacheRetention.identityBudgetFiles,
-                                    libraryMapped: VXCache.libraryMapped(log: log),
-                                    runtimeFingerprint: warm?.runtimeFingerprint)
+        let report = cachedVXCacheReport(for: cache, log: log, preparation: preparation)
+        let cacheDetail = report?.detail
+            ?? "Measuring this identity's shader cache in the background (bounded at \(VXCacheRetention.identityBudgetFiles) files). Settings stays responsive; this line fills in when the measurement finishes."
         let pending: String
-        switch currentVXCacheApplied {
+        switch cacheApplied {
         case false:
             pending = "\nThis identity has no wide-store lists yet; this run uses the Wine prefix to seed them, and the cache starts on the next run."
         case nil:
@@ -177,7 +351,7 @@ extension AppModel {
             pending = ""
         }
         return PanelRow(id: "performance-vx-cache", title: "VORTEX cache identity",
-                        detail: "\(cache.identity.short) · \(cache.layout.cacheURL.path)\n\(report.detail)\(pending)\nQuarantine moves only this identity's cache into \(cache.layout.quarantineRoot.path); it never deletes it, touches the Wine prefix, saves or the shared D3DMetal cache.",
+                        detail: "\(cache.identity.short) · \(cache.layout.cacheURL.path)\n\(cacheDetail)\(pending)\nQuarantine moves only this identity's cache into \(cache.layout.quarantineRoot.path); it never deletes it, touches the Wine prefix, saves or the shared D3DMetal cache.",
                         symbol: "externaldrive",
                         kind: .action(destructive: false) { [weak self] in self?.quarantineVXCache() },
                         wraps: true)
@@ -185,16 +359,16 @@ extension AppModel {
 
     /// The Rank 2 recording and bounded warm rows. The manifest is a selection, not a host PSO
     /// library: the row says so, and the host-library byte count is shown unchanged or flagged.
-    private func preparationRows() -> [PanelRow] {
-        guard let game = selectedGame, game.xbox != nil else { return [] }
-        let preparation = xboxVXPreparation?.gameID == game.id ? xboxVXPreparation : nil
-        let manifest = preparation?.manifest ?? currentVXManifest(gameID: game.id)
-        let result = preparation?.result ?? currentVXWarmResult(gameID: game.id)
+    private func preparationRows(snapshot: VXPreparationSnapshot?,
+                                 activity: PerformanceLabSnapshot.Activity) -> [PanelRow] {
+        guard let game = selectedGame, game.xbox != nil, let snapshot else { return [] }
+        let manifest = snapshot.manifest
+        let result = snapshot.warm
         let state = result?.state(for: manifest) ?? (manifest == nil ? .cold : .recorded)
-        let recording = preparation?.phase == .recording
-        let warming = preparation?.phase == .warming
-        let prebuilding = preparation?.phase == .prebuilding
-        let prebuild = preparation?.prebuild ?? currentVXPrebuildResult(gameID: game.id)
+        let recording = activity.recording
+        let warming = activity.warming
+        let prebuilding = activity.prebuilding
+        let prebuild = snapshot.prebuild
         let manifestDetail: String
         if let manifest {
             let truncated = manifest.truncated ? " · first-pass cap reached, tail omitted" : ""
@@ -252,9 +426,16 @@ extension AppModel {
             let library = "\(prebuild.libraryBytesBefore ?? 0) → \(prebuild.libraryBytesAfter ?? 0) bytes"
             let backup = prebuild.backupVerified ? "backup verified at \(prebuild.backupPath ?? "unknown")" : "no verified backup"
             let failure = prebuild.failure.map { "; \($0)" } ?? ""
-            let partial = prebuild.partial ? " · PARTIAL" : ""
+            let status: String
+            if prebuild.effectiveStatus == .failed {
+                status = " · FAILED"
+            } else if prebuild.effectiveStatus == .partial {
+                status = " · PARTIAL"
+            } else {
+                status = ""
+            }
             let promoted = prebuild.pendingLibraryPromoted ? " · pending library promoted" : ""
-            prebuildDetail = "\(prebuild.matchedKeys)/\(prebuild.requestedKeys) matched (\(prebuild.unmatchedKeys) unmatched) · \(prebuild.successfulKeys ?? 0) successful · \(prebuild.newlyBuilt) newly built · \(prebuild.alreadyPrebuilt) already prebuilt · \(prebuild.refused) refused\(partial)\(promoted) · \(String(format: "%.1f", prebuild.durationSeconds)) s · host library \(library) · \(backup)\(failure)."
+            prebuildDetail = "\(prebuild.matchedKeys)/\(prebuild.requestedKeys) matched (\(prebuild.unmatchedKeys) unmatched) · \(prebuild.successfulKeys ?? 0) successful · \(prebuild.newlyBuilt) newly built · \(prebuild.alreadyPrebuilt) already prebuilt · \(prebuild.refused) refused\(status)\(promoted) · \(String(format: "%.1f", prebuild.durationSeconds)) s · host library \(library) · \(backup)\(failure)."
         } else {
             prebuildDetail = "No host-library prebuild recorded for this exact manifest. This is separate from the driver-cache warm and never runs on Play."
         }
@@ -276,6 +457,7 @@ extension AppModel {
     /// archived, so changing it later can reproduce a different summary from the same run.
     func setVXWarmupFrames(_ count: Int) {
         _ = try? VXTuningStore().update { $0.warmupFrames = max(0, count) }
+        invalidatePerformanceLabSnapshot()
         show("Next VORTEX report excludes \(max(0, count)) warm-up report window(s).", symbol: "hourglass")
     }
 
@@ -283,26 +465,10 @@ extension AppModel {
     /// title's current screen; an unrecorded scene cannot become an A/B claim.
     func setVXScene(_ scene: VXScene?) {
         _ = try? VXTuningStore().update { $0.scene = scene }
+        invalidatePerformanceLabSnapshot()
         show(scene.map { "Next VORTEX run will be labelled \($0.title)." }
                 ?? "Next VORTEX run has no recorded scene; scene-dependent comparisons stay invalid.",
              symbol: "rectangle.3.group")
-    }
-
-    /// The newest run for the title, preferring the full archived document.
-    /// The archive can contain a CLI `--record` run that is not in the compact tuning history.
-    /// Merge both stores, preferring the archived document, so the panel and the CLI do not
-    /// disagree about which run is latest.
-    private func mergedVXRuns(_ tuningRuns: [VXABRun], titleID: String?) -> [VXABRun] {
-        var seen = Set<UUID>()
-        var merged: [VXABRun] = []
-        for document in VXEvidenceArchive().all(limit: 500) where seen.insert(document.run.id).inserted {
-            merged.append(document.run)
-        }
-        for run in tuningRuns where seen.insert(run.id).inserted {
-            merged.append(run)
-        }
-        let relevant = titleID.map { id in merged.filter { $0.titleID == id } } ?? merged
-        return relevant.sorted { $0.startedAt > $1.startedAt }
     }
 
     private func latestVXEvidence(_ runs: [VXABRun], titleID: String?) -> VXABRun? {
@@ -338,33 +504,36 @@ extension AppModel {
         return parts.joined(separator: " · ") + "."
     }
 
-    /// Saves the newest evidence document. A run that predates the archive is exported from the
-    /// compact tuning history; it says raw samples are unavailable instead of inventing them.
-    func exportVXEvidence() {
-        let tuning = VXTuningStore().load()
-        let titleID = currentVXCache?.identity.titleID ?? selectedGame?.titleID
-        guard let latest = latestVXEvidence(mergedVXRuns(tuning.runs, titleID: titleID), titleID: titleID) else {
-            show("No VORTEX evidence run to export yet.", symbol: "exclamationmark.triangle.fill")
-            return
-        }
-        let archive = VXEvidenceArchive()
-        let document = archive.load(id: latest.id) ?? VXEvidenceDocument(run: latest)
+    /// Saves the newest evidence document. The run comes from the prepared snapshot, so creating
+    /// the row and opening the panel reads no store. A run that predates the archive is exported
+    /// from its compact form; it says raw samples are unavailable instead of inventing them.
+    func exportVXEvidence(_ latest: VXABRun) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "vortex-evidence-\(latest.id.uuidString).json"
         panel.prompt = "Export evidence"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try document.write(to: url)
-            show("VORTEX evidence exported to \(url.lastPathComponent).", symbol: "square.and.arrow.down")
-        } catch {
-            show("The VORTEX evidence could not be written: \(error.localizedDescription)",
-                 symbol: "exclamationmark.triangle.fill")
+        let archive = VXEvidenceArchive()
+        Task { [weak self] in
+            let document = await Task.detached(priority: .utility) {
+                archive.load(id: latest.id) ?? VXEvidenceDocument(run: latest)
+            }.value
+            do {
+                try await Task.detached(priority: .utility) {
+                    try document.write(to: url)
+                }.value
+                self?.show("VORTEX evidence exported to \(url.lastPathComponent).",
+                           symbol: "square.and.arrow.down")
+            } catch {
+                self?.show("The VORTEX evidence could not be written: \(error.localizedDescription)",
+                           symbol: "exclamationmark.triangle.fill")
+            }
         }
     }
 
     /// The A/B side is a persisted choice, read at the next launch; a live title is untouched.
     func setVXPerformanceMode(_ mode: VXPlay.PerformanceMode) {
         _ = try? VXTuningStore().update { $0.mode = mode.rawValue }
+        invalidatePerformanceLabSnapshot()
         show(mode == .optimised ? "Next VORTEX launch: optimised 8 GB ladder."
                                 : "Next VORTEX launch: checkout default.",
              symbol: "arrow.left.arrow.right")
@@ -377,6 +546,7 @@ extension AppModel {
             $0.selectedLever = lever
             if lever != nil { $0.mode = VXPlay.PerformanceMode.optimised.rawValue }
         }
+        invalidatePerformanceLabSnapshot()
         if let lever {
             show("Next VORTEX launch: single lever \(lever.title).", symbol: "slider.horizontal.3")
         } else {
@@ -388,28 +558,33 @@ extension AppModel {
     /// gate still has to pass at launch; the toggle alone does not bypass a missing warm.
     func setVXPipelineAhead(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.pipelineAheadEnabled = on }
+        invalidatePerformanceLabSnapshot()
         show(on ? "VORTEX pipeline ahead is on for the next prepared launch; the warm gate still applies."
                 : "VORTEX pipeline ahead is off.",
              symbol: "clock.arrow.circlepath")
     }
 
     /// The low-detail experiment is a persisted choice, applied at the next launch; changing it
-    /// now cannot alter a title that is already running.
+    /// now cannot alter a title that is already running. GTA VI's optimised side always uses it.
     func setVXLowDetail(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.lowDetail = on }
-        show(on ? "VORTEX low-detail draws are on for the next launch." : "VORTEX low-detail draws are off.",
+        invalidatePerformanceLabSnapshot()
+        show(on ? "VORTEX low-detail draws are on for the next launch; GTA VI's normal optimised launch uses them."
+                : "VORTEX low-detail draws are off for other titles; GTA VI's normal optimised launch still uses them.",
              symbol: "scissors")
     }
 
     /// The budget ladder steps up only after two clean runs; a stop must be explicit.
     func setVXBudgetLadder(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.ladderEnabled = on }
+        invalidatePerformanceLabSnapshot()
         show(on ? "VORTEX GPU budget ladder is on." : "VORTEX GPU budget ladder is off.", symbol: "stairs")
     }
 
     /// The governor is an experiment with an inconclusive own measurement, so it is opt-in.
     func setVXResolutionGovernor(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.resolutionGovernorEnabled = on }
+        invalidatePerformanceLabSnapshot()
         show(on ? "VORTEX render-scale governor is on." : "VORTEX render-scale governor is off.",
              symbol: "arrow.down.right.and.arrow.up.left")
     }
@@ -417,6 +592,7 @@ extension AppModel {
     /// One black-screen run measures the CPU ceiling; it turns itself off when the run settles.
     func setVXCeilingProbe(_ on: Bool) {
         _ = try? VXTuningStore().update { $0.ceilingProbe = on }
+        invalidatePerformanceLabSnapshot()
         show(on ? "Next VORTEX launch is a CPU ceiling probe (the window stays black)."
                 : "VORTEX CPU ceiling probe is off.",
              symbol: "rectangle.slash")
@@ -424,7 +600,8 @@ extension AppModel {
 
     func resetVXTuning() {
         VXTuningStore().reset()
-        show("VORTEX tuning reset; the next launch is the checkout default.", symbol: "arrow.counterclockwise")
+        invalidatePerformanceLabSnapshot()
+        show("VORTEX tuning reset; the next launch returns to this Mac's default side.", symbol: "arrow.counterclockwise")
     }
 
     /// The newest run's runtime counters, when it printed a pipeline-ahead summary. A switch that

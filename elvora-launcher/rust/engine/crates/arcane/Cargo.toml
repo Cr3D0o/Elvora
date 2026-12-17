@@ -22,3 +22,7 @@ arcane-xbox = { path = "../arcane-xbox" }
 arcane-victory = { path = "../arcane-victory" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+xbox-detect.workspace = true

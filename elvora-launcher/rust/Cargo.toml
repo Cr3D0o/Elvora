@@ -8,6 +8,7 @@ members = [
     "codecs",
     "unlocker",
     "engine/crates/*",
+    "titles/*",
     "xbox/crates/*",
     "krypta/crates/*",
 ]

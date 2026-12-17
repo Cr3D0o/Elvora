@@ -324,7 +324,21 @@ extension AppModel {
 
     /// Settings' categories, only the settings that match the search while there is one.
     private func settingsCategories() -> [PanelCategory] {
-        AppModel.searchSettings(allSettingsCategories(), for: settingsQuery)
+        // The Performance lab measures the VORTEX cache and reads its evidence stores. It is not
+        // needed to draw the Settings sidebar or another category, so do not build it until the
+        // user selects it or searches for one of its rows. This keeps the cache scan off the main
+        // actor when Settings opens.
+        let searching = !settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var categories = allSettingsCategories(includePerformanceRows: searching)
+        if !searching, categories.indices.contains(panelCategory),
+           categories[panelCategory].id == "performance" {
+            let category = categories[panelCategory]
+            categories[panelCategory] = PanelCategory(id: category.id, title: category.title,
+                                                      symbol: category.symbol,
+                                                      rows: performanceRows(),
+                                                      group: category.group)
+        }
+        return AppModel.searchSettings(categories, for: settingsQuery)
     }
 
     /// The settings whose words have every word of `query` (whatever the case and accents), in
@@ -354,7 +368,7 @@ extension AppModel {
         PanelRow(id: id, title: title, kind: .info(""), section: true)
     }
 
-    private func allSettingsCategories() -> [PanelCategory] {
+    private func allSettingsCategories(includePerformanceRows: Bool) -> [PanelCategory] {
         let preferences = self.preferences
         // The built-in themes, then the made and installed ones.
         let designs = self.designs
@@ -576,7 +590,7 @@ extension AppModel {
         let groupPlay = T.text(.settingsGroupPlay)
         let groupAppearance = T.text(.appearance)
         let groupSystem = T.text(.settingsGroupSystem)
-        var categories = [
+        let categories = [
             PanelCategory(id: "profiles", title: TPro.text(.profilesCategory), symbol: "person.crop.circle", rows: profileRows(), group: groupPlay),
             PanelCategory(id: "broadcast", title: TB.text(.title), symbol: "dot.radiowaves.left.and.right", rows: broadcastSettingsRows(), group: groupPlay),
             PanelCategory(id: "library", title: T.text(.storage), symbol: "square.grid.2x2", rows: library, group: groupPlay),
@@ -591,7 +605,8 @@ extension AppModel {
             PanelCategory(id: "power", title: TPow.text(.title), symbol: "battery.75percent", rows: powerRows(), group: groupSystem),
             PanelCategory(id: "shortcuts", title: TH.text(.shortcuts), symbol: "command", rows: shortcutRows(), group: groupSystem),
             PanelCategory(id: "engine", title: TE.text(.engineTitle), symbol: "gearshape.2", rows: engineRows(), group: groupSystem),
-            PanelCategory(id: "performance", title: "Performance lab", symbol: "chart.xyaxis.line", rows: performanceRows(), group: groupSystem),
+            PanelCategory(id: "performance", title: "Performance lab", symbol: "chart.xyaxis.line",
+                          rows: includePerformanceRows ? performanceRows() : [], group: groupSystem),
             PanelCategory(id: "astrix", title: "ASTRIX Vision", symbol: "sparkles", rows: astrixVisionRows(), group: groupSystem),
             PanelCategory(id: "advanced", title: T.text(.advanced), symbol: "wrench.and.screwdriver", rows: advanced, group: groupSystem),
             PanelCategory(id: "about", title: T.text(.about), symbol: "info.circle", rows: about),
@@ -600,6 +615,20 @@ extension AppModel {
     }
 
     private func gameRows(_ game: Game) -> [PanelRow] {
+        // The built-in Rust title has no PS5 dump, settings, install/update or trophies. Keep
+        // its panel to the game actions it actually has.
+        if game.executable == .native {
+            var rows = broadcastGameRows(game)
+            if case .running = state(of: game) {
+                rows.insert(PanelRow(id: "stopGame", title: TH.text(.stopGame), detail: TH.text(.stopGameDetail), symbol: "stop.circle",
+                                     kind: .action(destructive: true) { [weak self] in
+                    self?.closeOverlay()
+                    self?.stopRunningGame()
+                }), at: 0)
+            }
+            rows.append(PanelRow(id: "controls", title: T.text(.controls), symbol: "keyboard", kind: .action(destructive: false) { [weak self] in self?.open(.controls) }))
+            return rows
+        }
         let settings = settings(for: game)
         // The game playing can be broadcast from here (BroadcastPanel.swift).
         var rows: [PanelRow] = broadcastGameRows(game)
@@ -1073,6 +1102,9 @@ extension AppModel {
     func startSettingsSearch() {
         settingsSearchFocused = true
         settingsTyping = true
+        // A search rebuilds the Performance rows to find their words. Start their one store
+        // snapshot now, so the first query has data instead of triggering a disk read.
+        prewarmPerformanceLab()
     }
 
     /// L1 and R1 in Settings (and the other panels with categories): the category before or after.
@@ -1084,20 +1116,53 @@ extension AppModel {
         if rowEditor.editing != nil { rowEditor.stop() }
         settingsSearchFocused = false
         settingsTyping = false
+        pendingPerformanceFocus = false
         withAnimation(Motion.focus) { panelCategory = next }
         panelRow = 0
         if panelInRows {
-            let rows = categories[next].rows
-            if let first = rows.firstIndex(where: \.focusable) { focusRow(first, in: rows) } else { panelInRows = false }
+            // Read the rows after the category moves: the Performance lab is built lazily when
+            // it becomes current, and the earlier list deliberately held no rows for it.
+            let moved = panelCategories()
+            let rows = moved.indices.contains(next) ? moved[next].rows : []
+            if let first = rows.firstIndex(where: \.focusable) {
+                focusRow(first, in: rows)
+            } else if moved.indices.contains(next), moved[next].id == "performance" {
+                // The snapshot is still loading. Keep row focus so Back returns to the category
+                // list, and select the first real row when the snapshot publishes.
+                pendingPerformanceFocus = true
+            } else {
+                panelInRows = false
+            }
         }
         Sounds.shared.play(.move)
         return true
+    }
+
+    /// Called when the Performance snapshot publishes. If the user stepped into the category
+    /// while it was loading, select its first focusable row now; the loading rows deliberately
+    /// read no store and have no action to focus.
+    func restorePerformanceFocusIfNeeded() {
+        guard pendingPerformanceFocus else { return }
+        guard overlay == .settings, panelInRows else {
+            pendingPerformanceFocus = false
+            return
+        }
+        let categories = panelCategories()
+        guard categories.indices.contains(panelCategory), categories[panelCategory].id == "performance" else {
+            pendingPerformanceFocus = false
+            return
+        }
+        let rows = categories[panelCategory].rows
+        guard let first = rows.firstIndex(where: \.focusable) else { return }
+        pendingPerformanceFocus = false
+        focusRow(first, in: rows)
     }
 
     private func movePanelCategory(_ delta: Int, count: Int) {
         let next = min(count - 1, max(0, panelCategory + delta))
         guard next != panelCategory else { return }
         if rowEditor.editing != nil { rowEditor.stop() }
+        pendingPerformanceFocus = false
         panelCategory = next
         panelRow = 0
         Sounds.shared.play(.move)
@@ -1112,6 +1177,7 @@ extension AppModel {
 
     private func leaveRows(_ single: Bool) {
         if rowEditor.editing != nil { rowEditor.stop() }
+        pendingPerformanceFocus = false
         if single { closeOverlay(); return }
         panelInRows = false
         Sounds.shared.play(.back)

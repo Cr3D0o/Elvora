@@ -1,9 +1,10 @@
 # Preserved baseline results
 
 `2026-12-08-baseline.json`, `2026-12-07-rpf9-extraction.json`,
-`2026-12-07-rpf9-extraction-recheck.json` and `2026-12-08-writer-recheck.json` are records of
-measurements actually observed on the machine described in [`../README.md`](../README.md). They are not universal benchmarks and are
-not KRYPTA-vs-Toolkit speedup claims.
+`2026-12-07-rpf9-extraction-recheck.json`, `2026-12-08-writer-recheck.json` and
+`2026-12-10-bounded-pipeline.json` are records of measurements actually observed on the machine
+described in [`../README.md`](../README.md). They are not universal benchmarks and are not
+unqualified KRYPTA-vs-Toolkit speedup claims.
 
 ## Provenance
 
@@ -66,6 +67,14 @@ not KRYPTA-vs-Toolkit speedup claims.
   452,362,240 B for the existing extractor and 3.275 s / 550,125,568 B for KRYPTA. KRYPTA was
   faster in all four pairs, but its peak RSS was higher in three; the 2.22× median is a
   current-build observation, not an isolated writer-speedup claim.
+- The bounded-queue recheck in
+  [`2026-12-10-bounded-pipeline.json`](2026-12-10-bounded-pipeline.json) records four sequential
+  extraction-only pairs after the one-pass producer queue was bounded to 16 resources and the
+  writer queue to 4. The pairs alternate which extractor runs first. Every pair matched the
+  preserved fingerprint. Medians were 7.34 s / 445,890,560 B for the existing extractor and
+  3.65 s / 232,882,176 B for KRYPTA (2.01× faster, 1.91× lower median peak RSS); pair speedups
+  ranged from 1.72× to 2.11×. This is one archive, one machine and four runs, not a universal
+  claim.
 - [`2026-12-08-baseline.json`](2026-12-08-baseline.json) is preserved as the original snapshot;
   its note that KRYPTA extraction was not yet measured is superseded by the extraction record.
 
@@ -80,8 +89,12 @@ The 21-run scan medians are reproduced by [`../scan-medians.py`](../scan-medians
 ```sh
 benchmarks/krypta/run-baseline.sh --light
 benchmarks/krypta/run-baseline.sh --extract --json --out /tmp/krypta-extract.json
+python3 benchmarks/krypta/recheck.py --pairs 4 --out /tmp/krypta-recheck.json
 benchmarks/krypta/run-baseline.sh --full --json --out /tmp/krypta-result.json
 ```
+
+A single harness extraction run uses `xbox-first`; `recheck.py` alternates the order and is the
+procedure behind the preserved bounded-pipeline record.
 
 Set `DATASET_ROOT`, `TOOLKIT`, `XBOX_SCAN`, `XBOX_EXTRACT`, `ELVORA_BACKEND` or `KRYPTA` when
 the defaults do not match the machine. The script fails on missing inputs, never uses `sudo`,

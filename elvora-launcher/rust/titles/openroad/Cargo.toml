@@ -1,0 +1,17 @@
+[package]
+name = "elvora-openroad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Elvora: Open Road - an original native Rust title built by Elvora"
+build = "build.rs"
+
+[[bin]]
+name = "elvora-openroad"
+path = "src/main.rs"
+
+[dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2.7"

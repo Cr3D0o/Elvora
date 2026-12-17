@@ -54,6 +54,9 @@ final class GameFilesWork {
     var later: Set<String> = []
     /// The zips with a game in them, waiting to be offered.
     var waiting: [FilesAsk] = []
+    /// Whether the open question came from `waiting` rather than Add Game File/Add Update.
+    /// A scan may only clear its own question; a manual one can name an archive elsewhere.
+    var askedFromScan = false
     var looking = false
     var again: [URL]?
     var retry: Task<Void, Never>?
@@ -77,11 +80,37 @@ extension AppModel {
             return
         }
         if gameFiles.working == nil { GameArchives.removeLeftovers(roots) }
-        let found = GameArchives.find(roots)
+        // The directory walk can touch a large library. It is read-only, so keep it off the main
+        // actor; the plan reads still run in the utility task below. Cleanup stays on the main
+        // actor because it removes app-owned leftovers.
+        work.looking = true
+        Task { @MainActor [weak self] in
+            let found = await Task.detached(priority: .utility) {
+                GameArchives.find(roots)
+            }.value
+            self?.filesFound(found)
+        }
+    }
+
+    /// The archives found off-main: update the plan cache and queue on the main actor exactly as
+    /// the old synchronous path did, then read changed archives in the utility task.
+    private func filesFound(_ found: [GameArchive]) {
+        let work = gameFilesWork
+        guard work.looking else { return }
         let paths = Set(found.map(\.url.path))
+        // Only a question that came from the scan queue may be cleared by this scan. A manual
+        // Add Game File question can name an archive outside these roots and must stay open.
         work.plans = work.plans.filter { paths.contains($0.key) }
         work.waiting.removeAll { !paths.contains($0.archive?.url.path ?? "") }
-        work.looking = true
+        // The archive being asked about may have been removed or unpacked by another process while
+        // this scan ran. Close that now-empty question before offering a replacement, but never
+        // close a running unpack's progress. An update question has no archive and is left alone.
+        if gameFiles.working == nil, work.askedFromScan,
+           let asked = gameFiles.asked?.archive, !paths.contains(asked.url.path) {
+            gameFiles.asked = nil
+            work.askedFromScan = false
+            if overlay == .gameFiles { closeOverlay() }
+        }
         let known = work.plans
         Task.detached(priority: .utility) {
             var plans = known
@@ -113,6 +142,15 @@ extension AppModel {
         work.waiting = found.compactMap { archive in
             guard let plan = plans[archive.url.path]?.plan, plan.looksLikeGame || plan.problem != nil else { return nil }
             return filesAsk(archive, plan)
+        }
+        // The archive can still exist but no longer be offerable (for example, its folder appeared).
+        // Clear a scan-owned question against the rebuilt waiting queue before offering a new one.
+        if gameFiles.working == nil, work.askedFromScan,
+           let asked = gameFiles.asked?.archive,
+           !work.waiting.contains(where: { $0.archive?.url.path == asked.url.path }) {
+            gameFiles.asked = nil
+            work.askedFromScan = false
+            if overlay == .gameFiles { closeOverlay() }
         }
         offerNextFile()
         if let again = work.again {
@@ -148,6 +186,7 @@ extension AppModel {
 
     /// The first zip waiting, offered when the home screen shows nothing else.
     func offerNextFile() {
+        guard !gameFilesWork.looking else { return }
         guard gameFiles.working == nil, preferences.onboarded else { return }
         // A question another screen took the place of is dropped.
         if gameFiles.asked != nil, overlay == .gameFiles { return }
@@ -155,6 +194,7 @@ extension AppModel {
         guard overlay == nil, !playing else { return }
         guard let next = gameFilesWork.waiting.first(where: { !gameFilesWork.later.contains($0.archive?.url.path ?? "") }) else { return }
         gameFiles.asked = next
+        gameFilesWork.askedFromScan = true
         open(.gameFiles)
     }
 
@@ -206,6 +246,7 @@ extension AppModel {
     }
 
     private func addGameFileLooked(_ archive: GameArchive, _ plan: ArchivePlan?, into target: URL) {
+        gameFilesWork.askedFromScan = false
         guard let plan else { return show(TFiles.text(.ffpfscDamaged), symbol: "exclamationmark.triangle.fill") }
         guard plan.problem != nil || plan.looksLikeGame || !plan.refused.isEmpty else { return show(TFiles.text(.addGameFileNoGame), symbol: "exclamationmark.triangle.fill") }
         let ask: FilesAsk
@@ -238,6 +279,7 @@ extension AppModel {
         Task.detached(priority: .utility) {
             let size = GameLibrary.size(of: folder)
             await MainActor.run {
+                self.gameFilesWork.askedFromScan = false
                 self.gameFiles.asked = .update(update, game: game, size: size)
                 self.open(.gameFiles)
             }
@@ -313,6 +355,7 @@ extension AppModel {
     func filesLater() {
         if let archive = gameFiles.asked?.archive { gameFilesWork.later.insert(archive.url.path) }
         gameFiles.asked = nil
+        gameFilesWork.askedFromScan = false
         if overlay == .gameFiles { closeOverlay() }
         offerNextFile()
     }
@@ -379,7 +422,10 @@ extension AppModel {
     private func filesFinished(_ job: FilesAsk, moved: Bool, failure: Error?) {
         gameFiles.working = nil
         gameFilesWork.cancel = nil
-        if gameFiles.asked == job { gameFiles.asked = nil }
+        if gameFiles.asked == job {
+            gameFiles.asked = nil
+            gameFilesWork.askedFromScan = false
+        }
         if let archive = job.archive { gameFilesWork.waiting.removeAll { $0.archive == archive } }
         if overlay == .gameFiles { closeOverlay() }
         // The game (or its update) is read first: its own notice, then this word over it.
@@ -416,6 +462,7 @@ extension AppModel {
 
     /// The files panel drawn offscreen (`--render-preview`) without a zip on the disk.
     func previewFiles(_ state: GameFilesState) {
+        gameFilesWork.askedFromScan = false
         gameFiles = state
         overlay = .gameFiles
         panelInRows = true

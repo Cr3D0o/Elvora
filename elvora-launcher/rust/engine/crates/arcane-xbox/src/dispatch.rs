@@ -503,6 +503,17 @@ impl GdkImport {
 
         let mut outcome = Ok(());
         let mut result_code = 0_u32;
+        // The callback table is one CRT run, not a new process per initializer. Build the
+        // interpreter and its large host-route table once, then reset the per-callback guest
+        // bases before each entry. `execute_state` already resets registers, the instruction
+        // budget and the last-state snapshot for every call.
+        let mut interpreter = Interpreter::new().with_instruction_limit(INITIALIZER_LIMIT);
+        register_routes(
+            &mut interpreter,
+            &self.routes,
+            &self.gdk,
+            self.runtime.as_ref(),
+        );
         for index in 0..count {
             let pointer_address = begin + index * 8;
             let mut raw = [0_u8; 8];
@@ -545,15 +556,11 @@ impl GdkImport {
             let mut child = GuestState::at(callback);
             child.registers[GuestState::RSP] = return_slot;
             child.gs_base = state.gs_base;
-            let mut interpreter = Interpreter::new()
-                .with_instruction_limit(INITIALIZER_LIMIT)
-                .with_gs_base(state.gs_base);
-            register_routes(
-                &mut interpreter,
-                &self.routes,
-                &self.gdk,
-                self.runtime.as_ref(),
-            );
+            // A fresh interpreter used to start with a zero FS base and the caller's GS base for
+            // every entry. Reset both explicitly so a callback that writes either base cannot
+            // leak that change into the next initializer.
+            interpreter.set_gs_base(state.gs_base);
+            interpreter.set_fs_base(0);
             match interpreter.execute_state(memory, child) {
                 Ok(run) => {
                     let result = run.state.rax() as u32;
@@ -3963,6 +3970,69 @@ mod tests {
             .call_with_memory(0, &mut state, &mut loaded)
             .expect("_initterm_e");
         assert_eq!(state.rax(), 9);
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn initterm_runs_every_initializer_through_one_reused_interpreter() {
+        let _guard = crate::loader::tests::SPACE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (path, _) = crate::loader::tests::write_fixture();
+        let mut bytes = crate::loader::tests::fixture();
+        // Three callbacks in .text. Each increments a shared .data counter through a RIP-relative
+        // operand, so the counter proves how many entries actually executed. The 12-byte bodies
+        // fit in the 0x100-byte text section at 16-byte intervals.
+        let code = |target: u64, entry: u64| {
+            let next_rip = entry + 11;
+            let displacement = i32::try_from(target as i64 - next_rip as i64)
+                .expect("counter displacement fits i32");
+            let mut body = vec![0xb8, 0, 0, 0, 0, 0xff, 0x05];
+            body.extend_from_slice(&displacement.to_le_bytes());
+            body.push(0xc3);
+            body
+        };
+        // The fixture's preferred image base; the test loads it with the default options.
+        let base = crate::loader::tests::fixture_base();
+        let counter = base + 0x2900;
+        for (index, offset) in [0x200_usize, 0x210, 0x220].into_iter().enumerate() {
+            let entry = base + 0x1000 + (index as u64) * 0x10;
+            bytes[offset..offset + 12].copy_from_slice(&code(counter, entry));
+        }
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let mut loaded = crate::loader::load_path(&path, crate::loader::LoadOptions::default())
+            .expect("load fixture");
+        let image_base = loaded.image_base;
+        let table = image_base + 0x2800;
+        let entries = [
+            image_base + 0x1000,
+            image_base + 0x1010,
+            image_base + 0x1020,
+        ];
+        loaded
+            .write(table, &entries[0].to_le_bytes())
+            .expect("first callback pointer");
+        loaded
+            .write(table + 8, &entries[1].to_le_bytes())
+            .expect("second callback pointer");
+        loaded
+            .write(table + 16, &entries[2].to_le_bytes())
+            .expect("third callback pointer");
+        let mut handler = GdkImport {
+            module: "api-ms-win-crt-runtime-l1-1-0.dll".to_owned(),
+            function: "_initterm".to_owned(),
+            gdk: Arc::new(Mutex::new(gdk())),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        let mut state = GuestState::at(0x1000);
+        state.registers[GuestState::RSP] = loaded.heap.start + 0x800;
+        state.registers[GuestState::RCX] = table;
+        state.registers[GuestState::RDX] = table + 24;
+        handler
+            .call_with_memory(0, &mut state, &mut loaded)
+            .expect("_initterm");
+        assert_eq!(loaded.read_guest_u32(counter), Some(3));
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }
 

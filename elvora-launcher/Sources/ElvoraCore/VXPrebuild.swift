@@ -199,6 +199,14 @@ public enum VXPrebuildError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// The terminal state of one host-pipeline prebuild. `succeeded` is the only complete state;
+/// `partial` means the runtime completed with incomplete coverage, and `failed` means the run
+/// did not finish successfully. The status is persisted beside the counts so a reader does not
+/// have to infer completeness from `successfulKeys` alone.
+public enum VXPrebuildStatus: String, Codable, Sendable {
+    case succeeded, partial, failed
+}
+
 /// One runtime prebuild result. Every count is parsed from the runtime's own stdout; stats the
 /// runtime did not print stay nil rather than becoming invented zeros.
 public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
@@ -249,6 +257,9 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
     public var succeeded: Bool
     public var completed: Bool
     public var failure: String?
+    /// The runner's terminal state. Optional so version-1 records written before this field still
+    /// decode; `effectiveStatus` is the authoritative completeness view.
+    public var status: VXPrebuildStatus?
 
     public init(id: UUID = UUID(), version: Int = VXPrebuildResult.schemaVersion,
                 manifestFingerprint: String, mode: String, titleID: String, cacheIdentity: String,
@@ -267,7 +278,8 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
                 memorySamples: Int? = nil, memoryBudgetMB: Int = VXPrebuildPolicy.maximumResidentMB,
                 workerLimit: Int = VXPrebuildPolicy.maximumWorkers, logPath: String,
                 startedAt: Date = Date(), finishedAt: Date? = nil, succeeded: Bool = false,
-                completed: Bool = false, failure: String? = nil) {
+                completed: Bool = false, failure: String? = nil,
+                status: VXPrebuildStatus? = nil) {
         self.id = id
         self.version = version
         self.manifestFingerprint = manifestFingerprint
@@ -310,6 +322,7 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
         self.succeeded = succeeded
         self.completed = completed
         self.failure = failure
+        self.status = status
     }
 
     public var libraryGrowthBytes: Int64? {
@@ -323,11 +336,38 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
     }
 
     /// True when at least one selected pipeline was refused or is absent from the runtime's
-    /// successful-key index. The index is the exact list of keys the library holds.
+    /// successful-key index. The index is the exact list of keys the library holds. This is
+    /// coverage evidence only; use `effectiveStatus` or `isComplete` for readiness.
     public var partial: Bool {
         guard let successfulKeys else { return refused > 0 }
         return refused > 0 || successfulKeys < matchedKeys
     }
+
+    /// The authoritative terminal state. A failure always wins, even if a contradictory flag or
+    /// a legacy full-count index would otherwise make the record look complete. A stored success
+    /// is accepted only when the raw flags agree; records without a status are classified
+    /// conservatively.
+    public var effectiveStatus: VXPrebuildStatus {
+        // A failure always wins. A success is accepted only when every raw completeness flag
+        // agrees; this keeps a contradictory stored status from making the record look complete.
+        if failure != nil { return .failed }
+        if let status {
+            switch status {
+            case .failed:
+                return .failed
+            case .partial:
+                return completed ? .partial : .failed
+            case .succeeded:
+                return succeeded && completed && !partial ? .succeeded : .failed
+            }
+        }
+        if succeeded && completed && !partial { return .succeeded }
+        if completed && partial { return .partial }
+        return .failed
+    }
+
+    /// True only for a record whose terminal state is a genuine success.
+    public var isComplete: Bool { effectiveStatus == .succeeded }
 }
 
 /// The runtime's two prebuild summary forms:
@@ -351,16 +391,67 @@ public struct VXPrebuildOutput: Equatable, Sendable {
 }
 
 public enum VXPrebuildParser {
+    // These patterns are fixed. Compile them once instead of once per log line: a long runtime log
+    // used to pay for three NSRegularExpression compilations on every unrelated line.
+    private static let ledgerRegex = try? NSRegularExpression(pattern: #"^prebuild-ledger v(\d+)$"#)
+    private static let selectionRegex = try? NSRegularExpression(pattern: #"^selection\s+(\d+) requested keys, (\d+) matched keys, (\d+) unmatched keys$"#)
+    private static let pipelinesRegex = try? NSRegularExpression(pattern: #"^pipelines\s+(\d+) records, ([0-9.]+) s: (\d+) excluded, (\d+) duplicates, (\d+) without a key; (\d+) already prebuilt, (\d+) loaded, (\d+) newly built, (\d+) refused$"#)
+
     public static func parse(_ text: String) -> VXPrebuildOutput? {
         var output = VXPrebuildOutput()
-        for line in text.split(whereSeparator: \.isNewline).map(String.init) {
-            if let values = captures(#"^prebuild-ledger v(\d+)$"#, in: line) {
+        for line in text.split(whereSeparator: \.isNewline) {
+            consume(line, into: &output)
+        }
+        return output.completed ? output : nil
+    }
+
+    /// Streams a runtime log instead of materialising the whole file as a String and a temporary
+    /// array of line Strings. The summary is near the end, so this keeps peak memory bounded by
+    /// the read buffer plus the longest line.
+    public static func parse(file: URL) -> VXPrebuildOutput? {
+        var output = VXPrebuildOutput()
+        var invalidUTF8 = false
+        let result = VXPrebuildLineReader.forEachLine(at: file) { line in
+            guard isSummaryLine(line) else {
+                // Most runtime lines cannot contribute to the summary. Keep validating the file,
+                // but avoid allocating a String for ordinary ASCII lines.
+                if !line.allSatisfy({ $0 < 0x80 }),
+                   String(bytes: line, encoding: .utf8) == nil {
+                    invalidUTF8 = true
+                    return true
+                }
+                return false
+            }
+            guard let text = String(bytes: line, encoding: .utf8) else {
+                invalidUTF8 = true
+                return true
+            }
+            consume(text[...], into: &output)
+            return false
+        }
+        guard !invalidUTF8, result != .failed else { return nil }
+        return output.completed ? output : nil
+    }
+
+    private static func isSummaryLine(_ line: Data.SubSequence) -> Bool {
+        line.starts(with: "prebuild-ledger ".utf8)
+            || line.starts(with: "selection ".utf8)
+            || line.starts(with: "pipelines ".utf8)
+    }
+
+    private static func consume(_ line: Substring, into output: inout VXPrebuildOutput) {
+        if line.hasPrefix("prebuild-ledger ") {
+            if let values = captures(ledgerRegex, in: line) {
                 output.ledgerVersion = Int(values[0])
-            } else if let values = captures(#"^selection\s+(\d+) requested keys, (\d+) matched keys, (\d+) unmatched keys$"#, in: line) {
+            }
+        } else if line.hasPrefix("selection ") {
+            if let values = captures(selectionRegex, in: line) {
                 output.requested = Int(values[0])
                 output.matched = Int(values[1])
                 output.unmatched = Int(values[2])
-            } else if let values = captures(#"^pipelines\s+(\d+) records, ([0-9.]+) s: (\d+) excluded, (\d+) duplicates, (\d+) without a key; (\d+) already prebuilt, (\d+) loaded, (\d+) newly built, (\d+) refused$"#, in: line) {
+            }
+        } else if line.hasPrefix("pipelines ") {
+            if let values = captures(pipelinesRegex, in: line) {
                 output.records = Int(values[0])
                 output.durationSeconds = Double(values[1])
                 output.excluded = Int(values[2])
@@ -372,19 +463,62 @@ public enum VXPrebuildParser {
                 output.refused = Int(values[8])
             }
         }
-        return output.completed ? output : nil
     }
 
-    private static func captures(_ pattern: String, in line: String) -> [String]? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-        guard let match = regex.firstMatch(in: line, range: range), match.numberOfRanges > 1 else {
+    private static func captures(_ regex: NSRegularExpression?, in line: Substring) -> [String]? {
+        guard let regex else { return nil }
+        let string = String(line)
+        let range = NSRange(string.startIndex..<string.endIndex, in: string)
+        guard let match = regex.firstMatch(in: string, range: range), match.numberOfRanges > 1 else {
             return nil
         }
         return (1..<match.numberOfRanges).compactMap { index in
-            guard let range = Range(match.range(at: index), in: line) else { return nil }
-            return String(line[range])
+            guard let range = Range(match.range(at: index), in: string) else { return nil }
+            return String(string[range])
         }
+    }
+}
+
+/// Streams UTF-8 text files one line at a time. A CR before LF is stripped so CRLF logs behave
+/// the same as LF logs; the body receives the line without its terminator.
+private enum VXPrebuildLineReader {
+    enum Result: Equatable {
+        case completed, stopped, failed
+    }
+
+    static func forEachLine(at url: URL, strictUTF8: Bool = false,
+                            _ body: (Data.SubSequence) -> Bool) -> Result {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return .failed }
+        defer { try? handle.close() }
+        var buffer = Data()
+        while true {
+            let chunk: Data
+            do {
+                guard let read = try handle.read(upToCount: 1 << 20), !read.isEmpty else { break }
+                chunk = read
+            } catch {
+                return .failed
+            }
+            buffer.append(chunk)
+            var start = buffer.startIndex
+            while let newline = buffer[start...].firstIndex(of: 0x0A) {
+                var line = buffer[start..<newline]
+                start = buffer.index(after: newline)
+                if line.last == 0x0D { line.removeLast() }
+                if strictUTF8, String(bytes: line, encoding: .utf8) == nil { return .failed }
+                if body(line) { return .stopped }
+            }
+            if start > buffer.startIndex {
+                buffer.removeSubrange(buffer.startIndex..<start)
+            }
+        }
+        if !buffer.isEmpty {
+            var tail = buffer[...]
+            if tail.last == 0x0D { tail.removeLast() }
+            if strictUTF8, String(bytes: tail, encoding: .utf8) == nil { return .failed }
+            if body(tail) { return .stopped }
+        }
+        return .completed
     }
 }
 
@@ -447,14 +581,59 @@ public enum VXPrebuildIndex {
     public static let maximumBytes = 16 << 20
 
     public static func keys(at url: URL) -> [String] {
+        guard isIndex(at: url) else { return [] }
+        var keys: [String] = []
+        var first = true
+        guard VXPrebuildLineReader.forEachLine(at: url, strictUTF8: true, { line in
+            if line.isEmpty { return false }
+            if first { first = false; return false }
+            if let key = key(from: line) { keys.append(key) }
+            return false
+        }) != .failed else { return [] }
+        return keys
+    }
+
+    /// Reads only the keys selected by one manifest. The runtime index can describe the whole
+    /// host library; building its complete key array only to filter it wastes memory.
+    public static func keys(at url: URL, matching selected: Set<String>) -> [String] {
+        guard isIndex(at: url) else { return [] }
+        var keys: [String] = []
+        var first = true
+        guard VXPrebuildLineReader.forEachLine(at: url, strictUTF8: true, { line in
+            if line.isEmpty { return false }
+            if first { first = false; return false }
+            if let key = key(from: line), selected.contains(key) { keys.append(key) }
+            return false
+        }) != .failed else { return [] }
+        return keys
+    }
+
+    /// The gate and cache report need to know that the whole index is valid and at least one key
+    /// follows the tag. Validate every line, but do not allocate a key array.
+    public static func hasVerifiedKey(at url: URL) -> Bool {
+        guard isIndex(at: url) else { return false }
+        var first = true
+        var found = false
+        let result = VXPrebuildLineReader.forEachLine(at: url, strictUTF8: true) { line in
+            if line.isEmpty { return false }
+            if first { first = false; return false }
+            if key(from: line) != nil { found = true }
+            return false
+        }
+        return result == .completed && found
+    }
+
+    private static func isIndex(at url: URL) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true,
-              let size = values.fileSize, size <= maximumBytes else { return [] }
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        return text.split(whereSeparator: \.isNewline).dropFirst().compactMap { line in
-            let key = line.trimmingCharacters(in: .whitespaces)
-            return key.count == 32 && key.allSatisfy(\.isHexDigit) ? key.lowercased() : nil
-        }
+              let size = values.fileSize, size <= maximumBytes else { return false }
+        return true
+    }
+
+    private static func key(from line: Data.SubSequence) -> String? {
+        let key = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+        guard key.count == 32, key.allSatisfy(\.isHexDigit) else { return nil }
+        return key.lowercased()
     }
 }
 
@@ -731,6 +910,16 @@ public struct VXPrebuildStore: @unchecked Sendable {
     public func record(_ result: VXPrebuildResult) throws -> VXPrebuildRecords {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
+        // Every newly written evidence record carries an explicit terminal state. A caller that
+        // still constructs a legacy result without one gets the conservative derived value; the
+        // raw vx-prebuild.json never depends on a reader recomputing completeness from counts.
+        var result = result
+        // Persist exactly the state a reader would derive. This covers legacy callers that pass
+        // no status and contradictory callers that pass one; the evidence file must never carry
+        // a success label its own failure, completion or coverage fields contradict.
+        if result.status != result.effectiveStatus {
+            result.status = result.effectiveStatus
+        }
         var records = try loadThrowing()
         records.results[result.manifestFingerprint] = result
         if records.results.count > 32 {

@@ -141,7 +141,119 @@ instruction-budget probe, not a VORTEX performance run.
 | VORTEX checkout default | Menu/loading A/B on 2026-12-05: p50 33.30 ms, p95/max 34.50 ms after the two startup frames (53.7 and 47.1 ms); 30.0 fps ceiling set by the title's 33.333 ms interval |
 | VORTEX candidate profile | Same capped scene: p50 33.30 ms, p95/max 33.60 ms after its two startup frames (47.3 and 60.4 ms), FSR4 config mismatch removed; opt-in, not a gameplay result |
 | ASTRIX Vision | Host-side post-capture frame generation; menu/loading measurements only |
+| ARCANE PlayStation interpreter | Synthetic 20,000,002-instruction fetch benchmark; no title or frame result |
 | Real GTA VI gameplay A/B | **None** |
+
+### ARCANE Xbox diagnostic: executable fetch window (2026-12-08)
+
+This is a native `xbox-start` instruction-budget result on the read-only GTA VI
+package. It is not a PlayStation-path result, a gameplay run or a frame/FPS claim.
+The measured phase is `execute_ms` only; load, TLS and Metal setup are outside it.
+Machine: 8 GB Apple M3, macOS 27.2.1, rustc 1.100.1, release profile with LTO.
+
+Baseline is a release `arcane` built from commit `5ccf77c` in a detached worktree.
+The Xbox A/B below measured the three changes present at that point: one nested
+interpreter per CRT table instead of one per callback, a 64-byte executable
+fetch window validated by a write/layout epoch, and a binary-search committed
+range lookup. The later PlayStation fetch window is a separate path and is not
+part of this A/B. The command was the same for both binaries, alternating
+baseline and current:
+
+```sh
+cargo build --release -p arcane
+target/release/arcane xbox-start "/Volumes/T7 Shield/PS5/GTA6" --execute <budget>
+```
+
+| Budget | Baseline `execute_ms` | Current `execute_ms` | Median change |
+| --- | --- | --- | ---: |
+| 1,000 | 8,512 / 8,503 / 8,521 / 8,641 / 8,531 (median 8,531) | 7,164 / 7,151 / 7,192 / 7,188 / 7,166 (median 7,166) | **−16.0%** |
+| 20,000,000 | 9,641 / 9,734 / 9,632 (median 9,641) | 8,148 / 8,164 / 8,147 (median 8,148) | **−15.5%** |
+
+Both budgets completed the same 1,000 or 20,000,000 instructions and stopped on
+the same `K START` budget state. The 1,000-instruction trace still runs **1,117**
+CRT callbacks (1,114 `_initterm`, 3 `_initterm_e`), and guest heap peaks are
+unchanged at 196,608 and 327,680 bytes. These are single-machine measurements;
+the cache deliberately invalidates on every successful guest write, including
+data writes, so the result is conservative rather than a best-case hit rate.
+
+### ARCANE PlayStation interpreter fetch window (2026-12-08)
+
+This is a synthetic interpreter benchmark, not a title, frame or FPS result. It
+runs a generated ELF whose guest loop executes **20,000,002 instructions**
+(`mov ecx, n; dec ecx; jnz loop; hlt`) through the same `Interpreter` used by the
+native runtime. The measured path is single-threaded and does not include
+loading, HLE binding or the software GPU:
+
+```sh
+cargo test --release -p arcane-cpu --lib benchmark_image_fetch_window -- --ignored --nocapture
+```
+
+The pre-change path fetches through `ImageMemory` at the interpreter's 16-byte
+cursor width. The current path wraps it in a private 64-byte window that is
+invalidated by every successful write and falls back to an exact-width checked
+fetch at a committed-segment boundary. Each benchmark invocation warms both
+paths, then records five pairs with the order alternated. Across independent
+invocations the observed reduction ranged from **9.9% to 13.8%**. These
+representative medians from four consecutive invocations show the scale, not a
+stable speedup:
+
+| Path | Representative median | ns / instruction |
+| --- | ---: | ---: |
+| `ImageMemory` (uncached) | 510.6 ms | 25.53 |
+| Cached 64-byte window | 444.3 ms | 22.21 |
+
+The representative pair is **−13.0%**, but the conservative observed lower bound
+is **9.9%**; do not treat 13.0% as a stable result. This is an interpreter/fetch
+measurement only. There is still no real PlayStation title run, frame path or
+renderer, so this is not a gameplay or FPS claim.
+
+### ARCANE PlayStation interpreter common-op fast path (2026-12-08)
+
+After the fetch window, a symbol-resolved `sample` profile of the same ignored
+benchmark showed the remaining interpreter cost concentrated in `step`,
+the generic ALU/flag path and the per-instruction cursor. The build used
+`CARGO_PROFILE_RELEASE_STRIP=none` and `CARGO_PROFILE_RELEASE_DEBUG=1`; the
+release profile otherwise strips symbols, and an address-only sample is not a
+hotspot result. The 4-second, 1 ms sample attributed the 3,028 test-thread
+samples as follows (top-of-stack counts):
+
+| Symbol | Samples | Share |
+| --- | ---: | ---: |
+| `Interpreter::step` | 1,065 | 35.2% |
+| `alu` / flag update | 514 | 17.0% |
+| `Cursor::u8` | 465 | 15.4% |
+| `platform_memmove` | 194 | 6.4% |
+| `CachedImageMemory::fetch` | 145 | 4.8% |
+| `Interpreter::execute` | 131 | 4.3% |
+| `decode_modrm_with_immediate` | 124 | 4.1% |
+| `GuestArena::read` | 111 | 3.7% |
+| `read_operand` | 88 | 2.9% |
+| `ImageMemory::fetch` | 59 | 1.9% |
+| `condition` | 46 | 1.5% |
+| other (`write_operand`, drop glue, memcpy) | 86 | 2.8% |
+
+The measured next change is a general no-prefix fast path for register-form
+`INC`/`DEC` (`0xfe`/`0xff` with a register ModR/M) and short `Jcc` (`0x70..=0x7f`).
+It bypasses the general prefix/permission ladder only when no prefix or REX is
+present; memory and prefixed forms still use the existing decoder. A dedicated
+`inc_dec` helper preserves `CF`, updates `OF`/`PF`/`ZF`/`SF`, keeps the existing
+`AF` behaviour, and handles 8/32/64-bit widths including 32-bit zero-extension.
+`condition` now tests only the flag bits a condition needs. The benchmark and its
+five alternating pairs were not changed.
+
+| Run | Cached median | ns / instruction | Uncached median | ns / instruction |
+| --- | ---: | ---: | ---: | ---: |
+| Before (four invocations) | 459.1–464.3 ms | 22.95–23.21 | 512.3–522.0 ms | 25.62–26.10 |
+| After (representative range, including independent verification) | 267.1–270.7 ms | 13.36–13.54 | 290.0–293.8 ms | 14.50–14.69 |
+
+The absolute interpreter time is **roughly 41–45% lower** in both paths. The
+benchmark’s cached-versus-uncached advantage shrank from **10.4–11.5%** to
+**7.2–8.3%** because the common-op path accelerates both sides; this is not a
+fetch-window regression. The same workload still executes exactly
+**20,000,002 instructions**. This is synthetic interpreter evidence only, not a
+title, frame, FPS or gameplay result. The full `arcane-cpu` suite passed
+**125/125** with the ignored benchmark skipped, and the `arcane-xbox` suite
+passed **262/262**.
 
 Focused checks for 0.8.3: the VX-prefixed cache/play/performance suite passed 105/105, and the
 full `swift test` run passed with 0 failures (the opt-in VX integration and CI-only window tests

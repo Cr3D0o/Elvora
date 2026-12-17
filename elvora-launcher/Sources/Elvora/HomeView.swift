@@ -787,7 +787,7 @@ struct HeroInfo: View {
 
     private func primaryTitle(_ state: GameState, game: Game) -> String {
         switch state {
-        case .installed: return ConsoleEngine.forGame(game) == .arcane ? T.text(.playArcane) : T.text(.play)
+        case .installed: return game.executable == .native || ConsoleEngine.forGame(game) != .arcane ? T.text(.play) : T.text(.playArcane)
         case .xbox:
             if let victory = model.xboxVX, victory.gameID == game.id, victory.isLive {
                 switch victory.phase {
