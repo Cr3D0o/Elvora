@@ -14,31 +14,59 @@ public enum VXWarmPolicy {
     public static let maximumWarmResidentMB = 4_096
 
     public static func limit(for manifest: VXManifest) -> Int {
-        min(firstPassKeyLimit, manifest.keys.count)
+        guard let raw = try? RustBackend.jsonCommand("vx-warm-limit", payload: [
+            "keyCount": manifest.keys.count,
+        ]),
+        let object = raw as? [String: Any],
+        let limit = (object["limit"] as? NSNumber)?.intValue else { return 0 }
+        return limit
     }
 
     public static func workers(memoryPressure: Bool) -> Int {
-        memoryPressure ? workersAfterPressure : maximumWorkers
+        guard let raw = try? RustBackend.jsonCommand("vx-warm-workers", payload: [
+            "memoryPressure": memoryPressure,
+        ]),
+        let object = raw as? [String: Any],
+        let workers = (object["workers"] as? NSNumber)?.intValue else { return workersAfterPressure }
+        return workers
     }
 
     public static func workers(pressureLevel: Int) -> Int {
-        VXMemoryControl.warmWorkers(pressureLevel: pressureLevel)
+        guard let raw = try? RustBackend.jsonCommand("vx-warm-workers", payload: [
+            "pressureLevel": pressureLevel,
+        ]),
+        let object = raw as? [String: Any],
+        let workers = (object["workers"] as? NSNumber)?.intValue else { return workersAfterPressure }
+        return workers
     }
 
     /// A requested cap is additionally bounded to half of physical memory, so an 8 GB Mac cannot
     /// be handed an 8 GB warm budget even by an explicit option. The floor stays 512 MB.
     public static func memoryLimitMB(requested: Int, physicalMemoryBytes: UInt64) -> Int {
-        let physicalMB = Int(physicalMemoryBytes / 1_048_576)
-        let half = max(512, physicalMB / 2)
-        return min(max(512, requested), min(8_192, half))
+        guard let raw = try? RustBackend.jsonCommand("vx-warm-memory-limit", payload: [
+            "requested": requested,
+            "physicalMemoryBytes": NSNumber(value: physicalMemoryBytes),
+        ]),
+        let object = raw as? [String: Any],
+        let limit = (object["limit"] as? NSNumber)?.intValue else { return 512 }
+        return limit
     }
 
     /// A warm is a heavy job: it needs a real selection and it must not silently warm the
     /// whole catalogue when a recording run produced too little.
     public static func validate(_ manifest: VXManifest) throws {
-        guard !manifest.keys.isEmpty else { throw VXManifestError.empty }
-        guard manifest.keys.count >= minimumKeys else {
-            throw VXManifestError.tooFewKeys(manifest.keys.count)
+        let raw = try RustBackend.jsonCommand("vx-warm-validate-selection", payload: [
+            "keyCount": manifest.keys.count,
+        ])
+        guard let object = raw as? [String: Any] else {
+            throw RustBackend.Failure("the Rust VORTEX backend returned an invalid warm selection result")
+        }
+        if object["valid"] as? Bool == true { return }
+        switch object["error"] as? String {
+        case "empty": throw VXManifestError.empty
+        case "tooFewKeys": throw VXManifestError.tooFewKeys(manifest.keys.count)
+        default:
+            throw RustBackend.Failure("the Rust VORTEX backend rejected the warm selection")
         }
     }
 

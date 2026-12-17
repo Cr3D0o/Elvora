@@ -123,10 +123,20 @@ playable:
   `selection`/`pipelines` summary grammar, with counts bounded to Swift `Int`) lives in
   `elvora-vortex::prebuild_log` behind `vx-prebuild-parse`. The partial-prebuild marker is
   written, cleared and read in Rust behind `vx-prebuild-marker`; parser and marker failures
-  are reported as errors, not as missing data. Frame report parsing and nearest-rank summaries
+  are reported as errors, not as missing data. The persisted prebuild result store
+  (`vx-prebuild.json`: schema checks, terminal-state normalization, 32-record pruning, symlink
+  rejection, cross-process locking and atomic replacement) lives in
+  `elvora-vortex::prebuild_store` behind `vx-prebuild-store-load`, `vx-prebuild-store-record`
+  and `vx-prebuild-status`; Swift keeps the result models, display helpers and its in-process
+  write lock. The status classification rule lives only in Rust. Frame report parsing and nearest-rank summaries
   live in `elvora-vortex::frame_log` behind `vx-frame-log`; repeated summaries reuse the
   shared evidence helper (`vx-frame-summarize`), and the live overlay sends one batch of
-  candidate report lines instead of one parser call per line. Frame parsing and summary calls
+  candidate report lines instead of one parser call per line. Frame summaries also classify
+  slow report windows at 50 ms and 100 ms (count, percentage, longest consecutive run and
+  median preparing/GPU times on slow windows), following the long-frame diagnostic thresholds
+  in [VODKA](https://github.com/skuza-oss/vodka). The unit is the runtime's five-second report
+  window; these diagnostics never claim a per-frame hitch rate. Older evidence without the
+  fields still decodes and reports them as unavailable rather than zero. Frame parsing and summary calls
   throw when the backend fails, and the live overlay records that failure instead of showing
   an empty graph. Runtime log evidence (pipeline counters, the last `pipeline ahead summary`,
   RFC 3339 `frame presented` timestamps for startup, and the out-of-memory, thread-crash and
@@ -146,9 +156,28 @@ playable:
   walk covers the shader and pipeline totals, the warm ledger, the prebuilt index and partial
   marker, the shared driver cache and the optional runtime log tail in one process; cancellation
   stops the scan, and a reporter failure is shown as an explicit report error instead of an
-  empty cold cache.
-- **Preparation is bounded.** `VXWarmPolicy` caps warm preparation at two workers (one after
-  memory pressure) and a 4,096 MB resident budget. The selected prebuild path is capped to one
+  empty cold cache. Runtime manifest inspection and selection live in `elvora-vortex::runtime`
+  behind `vx-runtime-recorded`, `vx-runtime-inspect` and `vx-runtime-environment`; cache layout
+  and state live in `vx-cache-layout` and `vx-cache-state`. Readiness, setup discovery, environment
+  validation, one-lever tuning, title policy, cache-list migration, launch planning,
+  pipeline-ahead decisions and storage reporting live in `elvora-vortex::launch` behind
+  `vx-readiness`, `vx-setup-script`, `vx-environment-validate`, `vx-wide-list-count`,
+  `vx-wide-lists-migrate`, `vx-pipeline-history-migrate`, `vx-title-policy`,
+  `vx-tuning-automatic`, `vx-tuning-environment`, `vx-launch-plan`,
+  `vx-pipeline-ahead-decide` and `vx-storage-report`. Resolution-governor, GPU-budget-ladder and
+  tuning-state transitions live in `elvora-vortex::tuning` behind `vx-resolution-governor`,
+  `vx-gpu-budget-ladder`, `vx-tuning-record-run`, `vx-tuning-record-pressure`,
+  `vx-tuning-settle-resolution` and `vx-tuning-record-report`; warm limits and selection
+  validation live in the same module behind `vx-warm-limit`, `vx-warm-workers`,
+  `vx-warm-memory-limit` and `vx-warm-validate-selection`. Evidence comparison, A/B and single-lever
+  evaluation, bootstrap intervals, version assembly and archive IO live in `elvora-vortex`
+  behind `vx-evidence-versions`, `vx-evidence-compare`, `vx-evidence-latest-pair`,
+  `vx-ab-evaluate`, `vx-ab-bootstrap`, `vx-single-lever-evaluate`, `vx-evidence-write` and the
+  `vx-evidence-archive-*` commands. Swift keeps the DTOs, summaries, staging, process/lock/log
+  lifecycle and UI formatting.
+- **Preparation is bounded.** `VXWarmPolicy` delegates its cap and selection policy to
+  `elvora-vortex::tuning`; it caps warm preparation at two workers (one after memory pressure)
+  and a 4,096 MB resident budget. The selected prebuild path is capped to one
   verified shader archive and a 1 GiB scope; `--pack-root` exists in the runtime CLI.
 - **The heavy jobs share one lock.** `VXPrepareRunner` acquires the same `plan.lockFile` that Play
   uses, and the GUI refuses warm/prebuild while a title is live. This is the right ownership

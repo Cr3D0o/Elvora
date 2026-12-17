@@ -487,6 +487,9 @@ extension AppModel {
             } else {
                 parts.append("dropped draws not reported")
             }
+            if let slow = summary.slowWindowSummary {
+                parts.append(slow)
+            }
         }
         if let system = run.context?.system { parts.append(system.summary) }
         if let startup = run.context?.startup {

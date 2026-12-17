@@ -132,19 +132,44 @@ public enum VXEvidenceCollector {
                                 machine: String = ProcessInfo.processInfo.hostName) -> VXRunVersions {
         let identity = plan.cache?.identity
         // The runtime may be a verified prebuilt target overlaid on an older external
-        // checkout; provenance must name the executable that actually ran.
-        let runtime = VXRuntimeManager.recordedManifest(root: plan.root)
-        let trimmedGameBuild = gameBuild?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explicitGameBuild = (trimmedGameBuild?.isEmpty == false) ? trimmedGameBuild : nil
-        return VXRunVersions(elvoraVersion: appVersion, elvoraBuild: appBuild,
-                             osVersion: osVersion, machine: machine,
-                             runtimeLogBuild: statusBuild, gameBuild: explicitGameBuild ?? identity?.build,
-                             cacheIdentity: identity?.digest, runtimeHash: identity?.runtimeHash,
-                             runtimeCommit: runtime?.sourceHead,
-                             runtimeExecutableSHA256: runtime?.executableSHA256,
-                             runtimeBuiltAt: runtime?.builtAt, host: identity?.host,
-                             d3dMetalVersion: identity?.d3dMetalVersion,
-                             profileHash: identity?.profileHash)
+        // checkout; provenance must name the executable that actually ran. The Rust backend
+        // reads the build record and assembles the version fields in one place.
+        var payload: [String: Any] = [
+            "root": plan.root.path,
+            "osVersion": osVersion,
+            "machine": machine,
+        ]
+        if let identity {
+            payload["cacheIdentity"] = [
+                "titleID": identity.titleID,
+                "build": identity.build,
+                "gameBytes": identity.gameBytes,
+                "gameHash": identity.gameHash,
+                "runtimeHash": identity.runtimeHash,
+                "host": identity.host,
+                "d3dMetalVersion": identity.d3dMetalVersion,
+                "profileHash": identity.profileHash,
+                "executableName": identity.executableName,
+                "driverIdentity": identity.driverIdentity,
+                "digest": identity.digest,
+            ] as [String: Any]
+        }
+        if let statusBuild { payload["statusBuild"] = statusBuild }
+        if let appVersion { payload["appVersion"] = appVersion }
+        if let appBuild { payload["appBuild"] = appBuild }
+        if let gameBuild { payload["gameBuild"] = gameBuild }
+        do {
+            let result = try RustBackend.jsonCommand("vx-evidence-versions", payload: payload)
+            return try RustBackend.decodeJSON(VXRunVersions.self, from: result)
+        } catch {
+            return VXRunVersions(elvoraVersion: appVersion, elvoraBuild: appBuild,
+                                 osVersion: osVersion, machine: machine,
+                                 runtimeLogBuild: statusBuild,
+                                 gameBuild: gameBuild ?? identity?.build,
+                                 cacheIdentity: identity?.digest, runtimeHash: identity?.runtimeHash,
+                                 host: identity?.host, d3dMetalVersion: identity?.d3dMetalVersion,
+                                 profileHash: identity?.profileHash)
+        }
     }
 
     /// One constructor for the compact A/B row and its full context, shared by the GUI and the
@@ -599,6 +624,9 @@ public struct VXRunContext: Codable, Equatable, Sendable {
         if let frameSummary, frameSummary.unparsedFrameLines > 0 {
             items.append("\(frameSummary.unparsedFrameLines) frame line(s) looked like a report but could not be parsed; they are counted in the report, not treated as absent.")
         }
+        if let frameSummary, frameSummary.slowWindowCount != nil {
+            items.append("Slow-window diagnostics count 5-second report windows at the recorded slow and severe thresholds; they are not per-frame hitch counts.")
+        }
         if startup == nil {
             items.append("No timestamped first frame was present, so time-to-first-frame is unavailable.")
         }
@@ -665,9 +693,10 @@ public struct VXEvidenceDocument: Codable, Equatable, Sendable {
     }
 
     public func write(to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try data().write(to: url, options: .atomic)
+        _ = try RustBackend.jsonCommand("vx-evidence-write", payload: [
+            "path": url.path,
+            "document": try RustBackend.jsonObject(self),
+        ])
     }
 }
 
@@ -695,66 +724,78 @@ public struct VXEvidenceArchive: @unchecked Sendable {
         self.fileManager = fileManager
     }
 
-    private static let lock = NSLock()
-
     public func file(for id: UUID) -> URL {
         folder.appendingPathComponent("vx-run-\(id.uuidString).json")
     }
 
     @discardableResult
     public func record(_ run: VXABRun, at date: Date = Date()) throws -> URL {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
         let document = VXEvidenceDocument(run: run, exportedAt: date)
-        let url = file(for: run.id)
-        try document.write(to: url)
-        return url
+        let payload: [String: Any] = [
+            "folder": folder.path,
+            "document": try RustBackend.jsonObject(document),
+        ]
+        let result = try RustBackend.jsonCommand("vx-evidence-archive-record", payload: payload)
+        guard let object = result as? [String: Any], let path = object["path"] as? String else {
+            throw RustBackend.Failure("the Rust VORTEX backend returned an invalid evidence archive path")
+        }
+        return URL(fileURLWithPath: path)
     }
 
     public func load(id: UUID) -> VXEvidenceDocument? {
-        guard let data = try? Data(contentsOf: file(for: id)) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        return try? decoder.decode(VXEvidenceDocument.self, from: data)
+        guard let result = try? RustBackend.jsonCommand("vx-evidence-archive-load", payload: [
+            "folder": folder.path,
+            "id": id.uuidString,
+        ]) else { return nil }
+        if result is NSNull { return nil }
+        return try? RustBackend.decodeJSON(VXEvidenceDocument.self, from: result)
     }
 
     public func find(_ identifier: String) -> VXEvidenceDocument? {
-        let needle = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return nil }
-        if let exact = UUID(uuidString: needle), let document = load(id: exact) { return exactDocument(exact, document) }
-        return all().first { $0.run.id.uuidString.lowercased().hasPrefix(needle) }
-    }
-
-    private func exactDocument(_ id: UUID, _ document: VXEvidenceDocument) -> VXEvidenceDocument? {
-        document.run.id == id ? document : nil
+        guard let result = try? RustBackend.jsonCommand("vx-evidence-archive-find", payload: [
+            "folder": folder.path,
+            "identifier": identifier,
+        ]) as? [String: Any],
+        let candidates = result["documents"] as? [Any] else { return nil }
+        for candidate in candidates {
+            if let document = try? RustBackend.decodeJSON(VXEvidenceDocument.self, from: candidate) {
+                return document
+            }
+        }
+        return nil
     }
 
     /// Newest first, plus every file that could not be decoded. A corrupt document is skipped as
-    /// a run, never repaired or guessed at, but it is reported so a listing cannot hide it.
+    /// a run, never repaired or guessed at, but it is reported so a listing cannot hide it. The
+    /// Rust archive module owns the directory walk, JSON parsing and ordering; Swift's model
+    /// decoder is the final authority on what can be displayed as a run.
     public func listing(limit: Int = 250,
                         isCancelled: @Sendable () -> Bool = { false }) -> VXEvidenceArchiveListing {
-        guard let urls = try? fileManager.contentsOfDirectory(at: folder,
-                                                               includingPropertiesForKeys: [.contentModificationDateKey],
-                                                               options: [.skipsHiddenFiles]) else {
-            return VXEvidenceArchiveListing()
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
+        if isCancelled() { return VXEvidenceArchiveListing() }
+        guard let object = try? RustBackend.jsonCommand("vx-evidence-archive-listing", payload: [
+            "folder": folder.path,
+            "limit": limit,
+        ]) as? [String: Any] else { return VXEvidenceArchiveListing() }
         var documents: [VXEvidenceDocument] = []
-        var corrupt: [URL] = []
-        for url in urls where url.lastPathComponent.hasPrefix("vx-run-") && url.pathExtension == "json" {
-            if isCancelled() { break }
-            guard let data = try? Data(contentsOf: url),
-                  let document = try? decoder.decode(VXEvidenceDocument.self, from: data) else {
-                corrupt.append(url)
-                continue
+        var corrupt = (object["corruptFiles"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }
+        if let entries = object["entries"] as? [[String: Any]] {
+            for entry in entries {
+                guard let candidate = entry["document"],
+                      let document = try? RustBackend.decodeJSON(VXEvidenceDocument.self, from: candidate) else {
+                    if let path = entry["path"] as? String {
+                        corrupt.append(URL(fileURLWithPath: path))
+                    }
+                    continue
+                }
+                documents.append(document)
             }
-            documents.append(document)
+        } else {
+            documents = (object["documents"] as? [Any] ?? []).compactMap { entry in
+                try? RustBackend.decodeJSON(VXEvidenceDocument.self, from: entry)
+            }
         }
-        documents.sort { $0.exportedAt > $1.exportedAt }
         corrupt.sort { $0.lastPathComponent < $1.lastPathComponent }
-        return VXEvidenceArchiveListing(documents: Array(documents.prefix(max(0, limit))),
-                                        corruptFiles: corrupt)
+        return VXEvidenceArchiveListing(documents: documents, corruptFiles: corrupt)
     }
 
     /// Newest first. A corrupt document is skipped, never repaired or guessed at.
@@ -764,10 +805,17 @@ public struct VXEvidenceArchive: @unchecked Sendable {
     }
 
     public func latest(titleID: String? = nil, scene: VXScene? = nil) -> VXEvidenceDocument? {
-        all().first { document in
-            (titleID == nil || document.run.titleID == titleID)
-                && (scene == nil || document.run.scene == scene)
+        var payload: [String: Any] = ["folder": folder.path]
+        if let titleID { payload["titleID"] = titleID }
+        if let scene { payload["scene"] = scene.rawValue }
+        guard let result = try? RustBackend.jsonCommand("vx-evidence-archive-latest", payload: payload) as? [String: Any],
+              let candidates = result["documents"] as? [Any] else { return nil }
+        for candidate in candidates {
+            if let document = try? RustBackend.decodeJSON(VXEvidenceDocument.self, from: candidate) {
+                return document
+            }
         }
+        return nil
     }
 }
 
@@ -842,154 +890,49 @@ public struct VXRunComparison: Codable, Equatable, Sendable {
 
 public enum VXRunComparisonPolicy {
     /// Compares one run to another only when title, build, scene, cache state and draw workload are
-    /// comparable. The verdict is descriptive and never claimable on its own.
+    /// comparable. The comparison and verdict are computed by the Rust VORTEX module.
     public static func compare(before: VXABRun, after: VXABRun) -> VXRunComparison {
-        var reasons: [String] = []
-        var warnings: [String] = [
-            "Single pair: this is a descriptive comparison, not a statistical claim.",
-            "Frame times are \(VXFrameSummary.measurementBasis).",
-        ]
-        if before.id == after.id { reasons.append("the two sides are the same run") }
-        if before.titleID != after.titleID { reasons.append("title IDs differ") }
-        if before.build != after.build { reasons.append("runtime build markers differ") }
-        let beforeScene = before.scene
-        let afterScene = after.scene
-        if beforeScene == nil || afterScene == nil || beforeScene == .unknown || afterScene == .unknown {
-            reasons.append("scene was not recorded for both runs")
-        } else if beforeScene != afterScene {
-            reasons.append("scenes differ")
+        do {
+            let payload: [String: Any] = [
+                "before": try RustBackend.jsonObject(before),
+                "after": try RustBackend.jsonObject(after),
+            ]
+            let result = try RustBackend.jsonCommand("vx-evidence-compare", payload: payload)
+            return try RustBackend.decodeJSON(VXRunComparison.self, from: result)
+        } catch {
+            return VXRunComparison(beforeID: before.id, afterID: after.id,
+                                   titleID: before.titleID ?? after.titleID,
+                                   scene: nil, cacheState: nil, verdict: .inconclusive,
+                                   p50DeltaPercent: nil, p95DeltaPercent: nil,
+                                   p99DeltaPercent: nil, maxDeltaPercent: nil,
+                                   medianFPSDeltaPercent: nil,
+                                   onePercentLowFPSDeltaPercent: nil,
+                                   peakRSSDeltaPercent: nil, peakFootprintDeltaPercent: nil,
+                                   timeToFirstFrameDeltaPercent: nil,
+                                   droppedDrawsPerFrameDelta: nil,
+                                   beforeDurationSeconds: before.durationSeconds,
+                                   afterDurationSeconds: after.durationSeconds,
+                                   beforeRawFrameWindows: before.rawFrameWindows ?? before.frames,
+                                   afterRawFrameWindows: after.rawFrameWindows ?? after.frames,
+                                   beforeMeasuredFrameWindows: before.frames,
+                                   afterMeasuredFrameWindows: after.frames,
+                                   underSampled: false,
+                                   reasons: ["the Rust VORTEX backend could not compare runs"],
+                                   warnings: [])
         }
-        if before.cacheApplied != true || after.cacheApplied != true {
-            reasons.append("the per-identity cache was not active for both runs")
-        }
-        if before.cacheState == nil || after.cacheState == nil {
-            reasons.append("cache state was not recorded for both runs")
-        } else if before.cacheState != after.cacheState {
-            reasons.append("cache states differ")
-        }
-        if before.effectiveCacheIdentity == nil || after.effectiveCacheIdentity == nil {
-            reasons.append("cache identity was not recorded for both runs")
-        } else if before.effectiveCacheIdentity != after.effectiveCacheIdentity {
-            reasons.append("cache identities differ")
-        }
-        let beforeWarmup = before.context?.frameSummary?.skippedWarmupFrames
-        let afterWarmup = after.context?.frameSummary?.skippedWarmupFrames
-        if beforeWarmup == nil || afterWarmup == nil {
-            reasons.append("warm-up exclusion was not recorded for both runs")
-        } else if beforeWarmup != afterWarmup {
-            reasons.append("warm-up exclusions differ")
-        }
-        if before.draws <= 0 || after.draws <= 0 {
-            reasons.append("draw workload was not recorded for both runs")
-        } else {
-            let difference = abs(Double(after.draws - before.draws)) / Double(before.draws)
-            if difference > VXABPolicy.drawsTolerance {
-                reasons.append(String(format: "draw counts differ by %.0f%%", difference * 100))
-            }
-        }
-        if before.frames == 0 || after.frames == 0 {
-            reasons.append("a run has no measured report windows")
-        }
-        let beforeDuration = before.durationSeconds
-        let afterDuration = after.durationSeconds
-        if beforeDuration == nil || afterDuration == nil {
-            reasons.append("run duration was not recorded for both runs")
-        } else {
-            let longer = max(beforeDuration ?? 0, afterDuration ?? 0)
-            if abs((beforeDuration ?? 0) - (afterDuration ?? 0)) > max(30, longer * 0.10) {
-                reasons.append("run durations differ; the pair does not describe the same workload length")
-            }
-        }
-        let beforeRaw = VXABPolicy.rawReportWindows(before)
-        let afterRaw = VXABPolicy.rawReportWindows(after)
-        let longerRaw = max(beforeRaw, afterRaw)
-        if longerRaw > 0, abs(beforeRaw - afterRaw) > max(2, Int(Double(longerRaw) * 0.10)) {
-            reasons.append("raw report-window counts differ; the pair is not repeatable evidence")
-        }
-        let underSampled = (beforeDuration ?? 0) < VXABPolicy.minimumRunSeconds
-            || (afterDuration ?? 0) < VXABPolicy.minimumRunSeconds
-            || beforeRaw < VXABPolicy.minimumFramesPerRun
-            || afterRaw < VXABPolicy.minimumFramesPerRun
-        if underSampled {
-            reasons.append("under-sampled pair: at least one side is below the five-run protocol's 600 s / 120 raw windows")
-        }
-        for limitation in (before.context?.declaredLimitations ?? []).prefix(2) {
-            warnings.append("Before: \(limitation)")
-        }
-        for limitation in (after.context?.declaredLimitations ?? []).prefix(2) {
-            warnings.append("After: \(limitation)")
-        }
-        let beforeManifest = before.context?.manifest?.fingerprint
-        let afterManifest = after.context?.manifest?.fingerprint
-        if beforeManifest == nil || afterManifest == nil {
-            warnings.append("A pipeline-manifest fingerprint is missing; the pair cannot prove the manifest was unchanged.")
-        } else if beforeManifest != afterManifest {
-            warnings.append("The pipeline manifests differ; this pair compares two prepared selections.")
-        }
-        if before.configurationSummary != after.configurationSummary {
-            warnings.append("The configurations differ: \(before.configurationSummary) vs \(after.configurationSummary).")
-        }
-        if before.context?.system?.gpuUtilizationPercent == nil
-            || after.context?.system?.gpuUtilizationPercent == nil {
-            warnings.append("GPU utilisation is not available for both runs.")
-        }
-        let p50 = deltaPercent(before.p50MS, after.p50MS)
-        let p95 = deltaPercent(before.p95MS, after.p95MS)
-        let p99 = deltaPercent(before.p99MS, after.p99MS)
-        let max = deltaPercent(before.maxMS, after.maxMS)
-        let fps = deltaPercent(before.medianFPS, after.medianFPS)
-        let low = deltaPercent(before.onePercentLowFPS, after.onePercentLowFPS)
-        let rss = deltaPercent(before.peakResidentMB, after.peakResidentMB)
-        let footprint = deltaPercent(before.peakFootprintMB, after.peakFootprintMB)
-        let ttff = deltaPercent(before.timeToFirstFrameSeconds, after.timeToFirstFrameSeconds)
-        let dropped: Double? = {
-            guard let old = before.context?.frameSummary?.droppedPerFrameMedian,
-                  let new = after.context?.frameSummary?.droppedPerFrameMedian else { return nil }
-            return new - old
-        }()
-
-        let verdict: VXRunComparisonVerdict
-        if !reasons.isEmpty {
-            verdict = .inconclusive
-        } else if let p99, p99 >= 10, (p50 ?? 0) > -2 {
-            verdict = .regression
-        } else if let p50, p50 >= 5 {
-            verdict = .regression
-        } else if let p50, p50 <= -5, (p99 ?? 0) < 10 {
-            verdict = .improvement
-        } else {
-            verdict = .noMeasuredDifference
-        }
-        return VXRunComparison(beforeID: before.id, afterID: after.id,
-                               titleID: before.titleID ?? after.titleID,
-                               scene: beforeScene == afterScene ? beforeScene : nil,
-                               cacheState: before.cacheState == after.cacheState ? before.cacheState : nil,
-                               verdict: verdict, p50DeltaPercent: p50, p95DeltaPercent: p95,
-                               p99DeltaPercent: p99, maxDeltaPercent: max,
-                               medianFPSDeltaPercent: fps, onePercentLowFPSDeltaPercent: low,
-                               peakRSSDeltaPercent: rss, peakFootprintDeltaPercent: footprint,
-                               timeToFirstFrameDeltaPercent: ttff,
-                               droppedDrawsPerFrameDelta: dropped,
-                               beforeDurationSeconds: beforeDuration, afterDurationSeconds: afterDuration,
-                               beforeRawFrameWindows: beforeRaw, afterRawFrameWindows: afterRaw,
-                               beforeMeasuredFrameWindows: before.frames,
-                               afterMeasuredFrameWindows: after.frames,
-                               underSampled: underSampled,
-                               reasons: reasons, warnings: warnings)
     }
 
     /// The newest checkout and newest candidate in one title's history, if both exist.
     public static func latestPair(runs: [VXABRun], titleID: String? = nil) -> VXRunComparison? {
-        let scoped = titleID.map { id in runs.filter { $0.titleID == id } } ?? runs
-        guard let baseline = scoped.filter(\.isBaseline).max(by: { $0.startedAt < $1.startedAt }),
-              let candidate = scoped.filter(\.isCandidate).max(by: { $0.startedAt < $1.startedAt }) else {
+        do {
+            let encoded = try runs.map { try RustBackend.jsonObject($0) }
+            var payload: [String: Any] = ["runs": encoded]
+            if let titleID { payload["titleID"] = titleID }
+            let result = try RustBackend.jsonCommand("vx-evidence-latest-pair", payload: payload)
+            if result is NSNull { return nil }
+            return try RustBackend.decodeJSON(VXRunComparison.self, from: result)
+        } catch {
             return nil
         }
-        return compare(before: baseline, after: candidate)
-    }
-
-    private static func deltaPercent(_ before: Double?, _ after: Double?) -> Double? {
-        guard let before, let after, before > 0 else { return nil }
-        return (after - before) / before * 100
     }
 }

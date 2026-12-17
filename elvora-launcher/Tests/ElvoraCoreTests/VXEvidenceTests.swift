@@ -281,6 +281,30 @@ final class VXEvidenceTests: XCTestCase {
         XCTAssertTrue(document.limitations.contains { $0.contains("Raw frame report windows are unavailable") })
     }
 
+    func testAMalformedSwiftDocumentIsReportedCorruptAndDoesNotHideOlderEvidence() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vx-evidence-malformed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let archive = VXEvidenceArchive(folder: folder)
+        let older = run(mode: "checkout", p50: 100, at: 0)
+        let olderURL = try archive.record(older, at: Date(timeIntervalSince1970: 1_800_000_000))
+        let newer = run(mode: "optimised", p50: 90, at: 100)
+        let document = VXEvidenceDocument(run: newer,
+                                           exportedAt: Date(timeIntervalSince1970: 1_800_000_100))
+        var object = try XCTUnwrap(try RustBackend.jsonObject(document) as? [String: Any])
+        object["rawFrameSamples"] = ["bad"]
+        let corruptURL = folder.appendingPathComponent("vx-run-\(newer.id.uuidString).json")
+        try JSONSerialization.data(withJSONObject: object).write(to: corruptURL)
+
+        let listing = archive.listing()
+        XCTAssertEqual(listing.documents.map(\.run.id), [older.id])
+        XCTAssertEqual(listing.corruptFiles, [corruptURL])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: olderURL.path))
+        XCTAssertEqual(archive.latest()?.run.id, older.id)
+        XCTAssertNil(archive.find(String(newer.id.uuidString.prefix(8))))
+    }
+
     func testEvidenceArchiveRetainsRawSamplesAndSkipsCorruptDocuments() throws {
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("vx-evidence-\(UUID().uuidString)", isDirectory: true)

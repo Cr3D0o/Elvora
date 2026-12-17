@@ -10,7 +10,7 @@ import Foundation
 /// The extra switches the launcher applies for a small Mac. Every field is a documented VIctory
 /// variable; a nil field is left unset, so the checkout's own profile stays the base. Values the
 /// caller already put in the environment win, because `VXPlay` applies these with `setIfUnset`.
-public struct VXTuning: Equatable, Sendable {
+public struct VXTuning: Codable, Equatable, Sendable {
     /// `VICTORY_TEXTURE_HEAP_MB`: 16, 32 or 64. Smaller heaps empty whole sooner.
     public var textureHeapMB: Int?
     /// `VICTORY_TEXTURE_HEAP_SPARE`: 0, 1 or 2 empty heaps kept for the next textures.
@@ -70,21 +70,35 @@ public struct VXTuning: Equatable, Sendable {
     public static func automatic(memoryGB: Int, state: VXTuningState = .none,
                                  lowDetail: Bool = false, lever: VXMemoryLever? = nil) -> VXTuning {
         // A lever experiment is opt-in. It applies exactly one candidate over the same base CPU
-        // switches, so a measured difference can be attributed. The existing bundle remains the
-        // default until a lever wins a comparable run.
-        if let selected = lever ?? state.selectedLever {
-            return selected.tuning(state: state, lowDetail: lowDetail)
+        // switches, so a measured difference can be attributed. The Rust VORTEX policy owns
+        // the bundle, the lever overrides and the 8 GB ladder.
+        do {
+            let result = try RustBackend.jsonCommand("vx-tuning-automatic", payload: [
+                "memoryGB": memoryGB,
+                "state": statePayload(state),
+                "lowDetail": lowDetail,
+                "lever": lever?.rawValue ?? NSNull(),
+            ])
+            return try RustBackend.decodeJSON(VXTuning.self, from: result)
+        } catch {
+            return VXTuning()
         }
-        if memoryGB > 8 {
-            return VXTuning(pipelineAhead: state.pipelineAheadEnabled,
-                            renderScale: state.renderScale, lowDetail: lowDetail,
-                            ramLow: state.ramLow, ramFree: state.ramFree)
-        }
-        return VXTuning(textureHeapMB: 16, textureHeapSpare: 0, idleReleaseSeconds: 30,
-                        shaderArena420MiB: true, writtenCache: true,
-                        pipelineAhead: state.pipelineAheadEnabled,
-                        renderScale: state.renderScale, lowDetail: lowDetail,
-                        ramLow: state.ramLow, ramFree: state.ramFree)
+    }
+
+    private static func statePayload(_ state: VXTuningState) -> [String: Any] {
+        var payload: [String: Any] = [
+            "lowDetail": state.lowDetail,
+            "ceilingProbe": state.ceilingProbe,
+            "pipelineAheadEnabled": state.pipelineAheadEnabled,
+            "warmupFrames": state.warmupFrames,
+        ]
+        if let gpuBudgetMB = state.gpuBudgetMB { payload["gpuBudgetMB"] = gpuBudgetMB }
+        if let renderScale = state.renderScale { payload["renderScale"] = renderScale }
+        if let mode = state.mode { payload["mode"] = mode }
+        if let selectedLever = state.selectedLever { payload["selectedLever"] = selectedLever.rawValue }
+        if let ramLow = state.ramLow { payload["ramLow"] = ramLow }
+        if let ramFree = state.ramFree { payload["ramFree"] = ramFree }
+        return payload
     }
 
     /// The runtime's own low-detail draw set, measured on an M5 Air: 4,815 to 2,652 draws a frame
@@ -92,24 +106,16 @@ public struct VXTuning: Equatable, Sendable {
     public static let lowDetailDraws = "CascadeShadows,HairStrand,VisHair"
 
     /// Only the switches that are set, so a nil field cannot silently override the checkout.
+    /// The Rust VORTEX backend owns the switch mapping and number formatting.
     public var environment: [String: String] {
-        var values: [String: String] = [:]
-        if let textureHeapMB { values["VICTORY_TEXTURE_HEAP_MB"] = String(textureHeapMB) }
-        if let textureHeapSpare { values["VICTORY_TEXTURE_HEAP_SPARE"] = String(textureHeapSpare) }
-        if let idleReleaseSeconds { values["VICTORY_IDLE_RELEASE_S"] = String(idleReleaseSeconds) }
-        if shaderArena420MiB { values["VICTORY_SHADER_ARENA_420MIB"] = "1" }
-        if writtenCache { values["VICTORY_WRITTEN_CACHE"] = "1" }
-        if pipelineAhead { values["VICTORY_PIPELINE_AHEAD"] = "1" }
-        if lowDetail {
-            values["VICTORY_LEAVE_OUT"] = Self.lowDetailDraws
-            values["VICTORY_RENDER_SCALE"] = "0.5"
-            values["VICTORY_UPSCALER"] = "6"
-        } else if let renderScale {
-            values["VICTORY_RENDER_SCALE"] = Self.scaleText(renderScale)
+        do {
+            let tuning = try RustBackend.jsonObject(self)
+            let result = try RustBackend.jsonCommand("vx-tuning-environment", payload: ["tuning": tuning])
+            guard let object = result as? [String: Any] else { return [:] }
+            return object.compactMapValues { $0 as? String }
+        } catch {
+            return [:]
         }
-        if let ramLow { values["VICTORY_RAM_LOW"] = Self.shareText(ramLow) }
-        if let ramFree { values["VICTORY_RAM_FREE"] = Self.shareText(ramFree) }
-        return values
     }
 
     /// A short line for the performance panel, empty when every field is at its default.
@@ -220,55 +226,43 @@ public enum VXPipelineAheadPolicy {
                               mode: String,
                               cacheURL: URL? = nil,
                               libraryMapped: Bool? = nil) -> VXPipelineAheadDecision {
-        guard requested else { return .notRequested() }
-        guard cacheApplied else { return .disabled("the identity cache is not active") }
-        guard let manifest else { return .disabled("no recorded manifest exists for this identity") }
-        guard manifest.version == VXManifest.schemaVersion else {
-            return .disabled("the recorded manifest schema is not supported")
+        do {
+            var payload: [String: Any] = [
+                "requested": requested,
+                "cacheApplied": cacheApplied,
+                "mode": mode,
+                "cacheReport": [
+                    "prebuildPartial": cacheReport.prebuildPartial,
+                    "prebuilt": cacheReport.prebuilt,
+                    "libraryBytes": cacheReport.libraryBytes,
+                ] as [String: Any],
+            ]
+            payload["manifest"] = try manifest.map { try RustBackend.jsonObject($0) } ?? NSNull()
+            payload["warm"] = try warm.map { try RustBackend.jsonObject($0) } ?? NSNull()
+            if let cacheURL { payload["cacheURL"] = cacheURL.path }
+            if let libraryMapped { payload["libraryMapped"] = libraryMapped }
+            if let mapped = cacheReport.libraryMapped {
+                var report = payload["cacheReport"] as? [String: Any] ?? [:]
+                report["libraryMapped"] = mapped
+                payload["cacheReport"] = report
+            }
+            let result = try RustBackend.jsonCommand("vx-pipeline-ahead-decide", payload: payload)
+            guard let object = result as? [String: Any],
+                  let rawStatus = object["status"] as? String,
+                  let status = VXPipelineAheadDecision.Status(rawValue: rawStatus),
+                  let reason = object["reason"] as? String else {
+                return VXPipelineAheadDecision(status: .disabled,
+                                               reason: "the Rust VORTEX backend returned an invalid decision")
+            }
+            let limit = (object["queueLimit"] as? NSNumber)?.intValue ?? queueLimit
+            let pause = (object["pauseFile"] as? String).map { URL(fileURLWithPath: $0) }
+            let environment = (object["environment"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
+            return VXPipelineAheadDecision(status: status, reason: reason, queueLimit: limit,
+                                           pauseFile: pause, environment: environment)
+        } catch {
+            return VXPipelineAheadDecision(status: .disabled,
+                                           reason: "the Rust VORTEX backend could not decide pipeline-ahead")
         }
-        guard !manifest.truncated else { return .disabled("the recorded manifest is incomplete") }
-        guard manifest.mode == mode else {
-            return .disabled("the manifest is for \(manifest.mode), not \(mode)")
-        }
-        guard let warm else { return .disabled("no warm result exists for this manifest") }
-        guard warm.state(for: manifest) == .warm else {
-            return .disabled("the manifest is not completely warmed")
-        }
-        if cacheReport.prebuildPartial {
-            return .disabled("the host pipeline prebuild is partial")
-        }
-        guard cacheReport.prebuilt else { return .disabled("the host pipeline prebuild is missing") }
-        guard cacheReport.libraryBytes > 0 else { return .disabled("the host pipeline library is empty") }
-        let mapped = libraryMapped ?? cacheReport.libraryMapped
-        if mapped == false { return .disabled("the runtime refused the host pipeline library") }
-        if let after = warm.hostLibraryBytesAfter, after > cacheReport.libraryBytes {
-            return .disabled("the host pipeline library is older than the warm result")
-        }
-        guard let cacheURL else { return .disabled("the identity cache path is unavailable") }
-        // A present-but-empty prebuilt list is not evidence: the runtime would ignore it or, worse,
-        // ahead-compile every key that the prebuild was supposed to cover. Require at least one
-        // runtime-shaped 32-hex key after the tag line, and a host library that still passes the
-        // runtime's own seal, before the gate opens.
-        let pipelines = cacheURL.appendingPathComponent("pipelines", isDirectory: true)
-        let prebuiltIndex = pipelines.appendingPathComponent("prebuilt-pipelines.txt")
-        guard VXPrebuildIndex.hasVerifiedKey(at: prebuiltIndex) else {
-            return .disabled("the host pipeline prebuild has no verified keys")
-        }
-        let hostLibrary = pipelines.appendingPathComponent("host-pipelines.bin")
-        guard VXPrebuildLibrary.verify(hostLibrary) else {
-            return .disabled("the host pipeline library failed its seal check")
-        }
-        let pause = pauseFile(in: cacheURL)
-        let environment = [
-            "VICTORY_PIPELINE_AHEAD": "1",
-            "VICTORY_PIPELINE_AHEAD_MAX": String(queueLimit),
-            "VICTORY_PIPELINE_AHEAD_PAUSE_FILE": windowsPath(pause),
-        ]
-        return VXPipelineAheadDecision(status: .enabled,
-                                       reason: "warm manifest and host pipeline library verified",
-                                       queueLimit: queueLimit,
-                                       pauseFile: pause,
-                                       environment: environment)
     }
 
     /// The control file the runtime checks. It lives inside this identity's app-owned cache and
@@ -338,20 +332,7 @@ public enum VXMemoryLever: String, Codable, CaseIterable, Sendable, Identifiable
     /// Exactly one lever over the checkout base. The rejected texture-heap, shader-arena and
     /// visual experiments are intentionally not represented here: they are not selectable.
     public func tuning(state: VXTuningState, lowDetail: Bool = false) -> VXTuning {
-        switch self {
-        case .writtenCache:
-            return VXTuning(writtenCache: true, renderScale: state.renderScale,
-                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
-                            lever: self)
-        case .idleRelease:
-            return VXTuning(idleReleaseSeconds: 30, renderScale: state.renderScale,
-                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
-                            lever: self)
-        case .pipelineAhead:
-            return VXTuning(pipelineAhead: true, renderScale: state.renderScale,
-                            lowDetail: lowDetail, ramLow: state.ramLow, ramFree: state.ramFree,
-                            lever: self)
-        }
+        VXTuning.automatic(memoryGB: 16, state: state, lowDetail: lowDetail, lever: self)
     }
 }
 
@@ -375,7 +356,7 @@ public struct VXABRun: Codable, Equatable, Sendable, Identifiable {
     /// The number of runtime frame-report lines after warm-up, not a per-frame count.
     public var frames: Int
     /// Every parsed report line the run carried, including warm-up and unmeasurable lines. Optional
-    /// so old evidence decodes; `VXABPolicy.rawReportWindows` falls back to `frames` when absent.
+    /// so old evidence decodes; the Rust A/B policy falls back to `frames` when absent.
     public var rawFrameWindows: Int?
     public var p50MS: Double
     public var p95MS: Double
@@ -629,10 +610,6 @@ public enum VXABPolicy {
     /// the ten minutes of title time the protocol asks for. The default five-window warm-up is
     /// excluded from the summary, so this must be checked against raw windows, not measured ones.
     public static let minimumFramesPerRun = 120
-    /// Raw report windows for a run, falling back to the measured count for old evidence.
-    public static func rawReportWindows(_ run: VXABRun) -> Int {
-        run.rawFrameWindows ?? run.context?.frameSamples?.count ?? run.frames
-    }
     /// Ten minutes of wall clock: the protocol's run length. A run recorded before the duration
     /// field existed cannot prove it, so it does not count as evidence.
     public static let minimumRunSeconds: Double = 600
@@ -644,229 +621,67 @@ public enum VXABPolicy {
     public static let bootstrapIterations = 2_000
 
     public static func evaluate(runs allRuns: [VXABRun], titleID: String? = nil) -> VXABEvaluation {
-        // A title update starts a new comparison, and evidence from two VORTEX titles is never
-        // pooled. Runs from an older build or title are kept as history but cannot be paired.
-        // A run whose log carried no build marker does not get to choose the build.
-        let latestTitle = titleID ?? allRuns.filter { !($0.titleID ?? "").isEmpty }
-            .max { $0.startedAt < $1.startedAt }?.titleID
-        let titled = latestTitle.map { title in allRuns.filter { $0.titleID == title } } ?? allRuns
-        let knownBuild = titled.filter { !$0.build.isEmpty && $0.build != "unknown" }
-            .max { $0.startedAt < $1.startedAt }?.build
-        let runs = knownBuild.map { build in titled.filter { $0.build == build } } ?? titled
-        let baseline = runs.filter(\.isBaseline)
-        var candidate = runs.filter(\.isCandidate)
-        // Low-detail is a different candidate configuration: only the latest candidate mode is
-        // compared, so a toggle mid-series starts a new five-run set instead of pooling them.
-        if let latestCandidateMode = candidate.max(by: { $0.startedAt < $1.startedAt })?.mode {
-            candidate = candidate.filter { $0.mode == latestCandidateMode }
+        do {
+            var payload: [String: Any] = ["runs": try allRuns.map { try RustBackend.jsonObject($0) }]
+            if let titleID { payload["titleID"] = titleID }
+            let result = try RustBackend.jsonCommand("vx-ab-evaluate", payload: payload)
+            let read = try RustBackend.decodeJSON(ABEvaluationRead.self, from: result)
+            return VXABEvaluation(verdict: read.verdict, baselineRuns: read.baselineRuns,
+                                  candidateRuns: read.candidateRuns, requiredRuns: read.requiredRuns,
+                                  p50DeltaPercent: read.p50DeltaPercent,
+                                  p99DeltaPercent: read.p99DeltaPercent,
+                                  peakRSSDeltaPercent: read.peakRSSDeltaPercent,
+                                  startupDeltaPercent: read.startupDeltaPercent,
+                                  scene: read.scene, cacheState: read.cacheState,
+                                  intervalLowPercent: read.intervalLowPercent,
+                                  intervalHighPercent: read.intervalHighPercent,
+                                  reasons: read.reasons, warnings: read.warnings ?? [])
+        } catch {
+            return VXABEvaluation(verdict: .invalid,
+                                  baselineRuns: allRuns.filter(\.isBaseline).count,
+                                  candidateRuns: allRuns.filter(\.isCandidate).count,
+                                  requiredRuns: VXABPolicy.minimumRuns,
+                                  p50DeltaPercent: 0,
+                                  intervalLowPercent: 0, intervalHighPercent: 0,
+                                  reasons: ["the Rust VORTEX backend could not evaluate the A/B runs"],
+                                  warnings: [])
         }
-        // Pipeline-ahead is a separate experiment. Unlike low-detail it does not change the mode
-        // string, so a toggle mid-series would otherwise pool ahead-on and ahead-off candidates
-        // and attribute both to one setting. Group by the actual status the launcher recorded,
-        // not by the request: a requested-but-disabled gate did no ahead work and must not be
-        // compared as if it had. Older runs without a status group together as unknown.
-        let latestAhead = candidate.max(by: { $0.startedAt < $1.startedAt })?.pipelineAheadStatus
-        candidate = candidate.filter { $0.pipelineAheadStatus == latestAhead }
-        // A full-profile A/B must not pool a single-lever experiment or two different profiles.
-        // The candidate's latest profile/switch set selects the series; every baseline and
-        // candidate must then match it exactly.
-        if let latestProfile = candidate.max(by: { $0.startedAt < $1.startedAt })?.profile {
-            candidate = candidate.filter { $0.profile == latestProfile }
-        }
-        if let latestConfiguration = candidate.max(by: { $0.startedAt < $1.startedAt })?.configurationSummary {
-            candidate = candidate.filter { $0.configurationSummary == latestConfiguration }
-        }
-        let required = minimumRuns
-        guard baseline.count >= required, candidate.count >= required else {
-            return VXABEvaluation(verdict: .needMoreRuns, baselineRuns: baseline.count,
-                                  candidateRuns: candidate.count, requiredRuns: required,
-                                  p50DeltaPercent: 0, intervalLowPercent: 0, intervalHighPercent: 0,
-                                  reasons: [])
-        }
-        var reasons: [String] = []
-        var warnings: [String] = []
-        let all = baseline + candidate
-        // The checkout side is the untouched control. It can never have run with the prepared
-        // pipeline-ahead gate enabled; a run that did is not a valid baseline.
-        if baseline.contains(where: { $0.pipelineAheadStatus == "enabled" }) {
-            reasons.append("a checkout run had pipeline-ahead enabled")
-        }
-        if baseline.contains(where: { $0.lever != nil || !($0.leverSwitches ?? []).isEmpty }) {
-            reasons.append("a checkout run enabled a candidate lever or switch")
-        }
-        if baseline.contains(where: { $0.profile != "checkout-default" }) {
-            reasons.append("a checkout run used a non-default profile")
-        }
-        if candidate.contains(where: { $0.lever != nil }) {
-            reasons.append("a candidate is a single-lever run; the profile A/B keeps that experiment separate")
-        }
-        let candidateConfigurations = Set(candidate.map(\.configurationSummary))
-        if candidateConfigurations.count > 1 {
-            reasons.append("candidate configurations differ; the profile A/B cannot attribute a result to one profile")
-        }
-        // A cold run compiles and creates pipelines that a warm run reuses. Comparing one to the
-        // other measures the cache state, not the profile, so the two are never pooled.
-        let cacheStates = Set(all.compactMap(\.cacheState))
-        if all.contains(where: { $0.cacheApplied != true }) {
-            reasons.append("the per-identity cache was not active for every run")
-        }
-        if all.contains(where: { $0.cacheState == nil }) {
-            reasons.append("cache state was not recorded for every run")
-        } else if cacheStates.count > 1 {
-            reasons.append("cache states differ (\(cacheStates.map(\.rawValue).sorted().joined(separator: ", "))); compare like for like")
-        }
-        let cacheIdentities = Set(all.compactMap(\.effectiveCacheIdentity))
-        if all.contains(where: { $0.effectiveCacheIdentity == nil }) {
-            reasons.append("cache identity was not recorded for every run")
-        } else if cacheIdentities.count > 1 {
-            reasons.append("cache identities differ; the two sides used different runtime/cache identities")
-        }
-        let manifests = all.compactMap { $0.context?.manifest?.fingerprint }
-        if manifests.count != all.count {
-            reasons.append("a pipeline-manifest fingerprint was not recorded for every run")
-        } else {
-            let baselineManifests = Set(baseline.compactMap { $0.context?.manifest?.fingerprint })
-            let candidateManifests = Set(candidate.compactMap { $0.context?.manifest?.fingerprint })
-            if baselineManifests.count > 1 || candidateManifests.count > 1 {
-                reasons.append("pipeline-manifest fingerprints changed within a side")
-            }
-        }
-        let warmups = Set(all.compactMap { $0.context?.frameSummary?.skippedWarmupFrames })
-        if all.contains(where: { $0.context?.frameSummary == nil }) {
-            reasons.append("warm-up exclusion was not recorded for every run")
-        } else if warmups.count > 1 {
-            reasons.append("warm-up exclusions differ; the percentages cannot be compared")
-        }
-        // Draw counts remain a workload proxy, but a recorded scene is the direct evidence. An
-        // unrecorded scene is not silently treated as gameplay.
-        let scenes = Set(all.compactMap(\.scene).filter(\.isKnown))
-        if all.contains(where: { $0.scene == nil || $0.scene?.isKnown != true }) {
-            reasons.append("scene was not recorded for every run (gameplay, menu, loading or other)")
-        } else if scenes.count > 1 {
-            reasons.append("scenes differ (\(scenes.map(\.rawValue).sorted().joined(separator: ", "))); the runs are not comparable")
-        }
-        if all.contains(where: { rawReportWindows($0) < minimumFramesPerRun }) {
-            reasons.append("a run has fewer than \(minimumFramesPerRun) raw report windows (warm-up included)")
-        }
-        if all.contains(where: { ($0.durationSeconds ?? 0) < minimumRunSeconds }) {
-            reasons.append("a run is shorter than \(Int(minimumRunSeconds / 60)) minutes of wall clock")
-        }
-        if all.contains(where: { !$0.p50MS.isFinite || $0.p50MS <= 0 || $0.p95MS <= 0 }) {
-            reasons.append("a run has no positive frame time")
-        }
-        // The protocol alternates the sides (A B A B, or A B B A). Five runs of one side in a
-        // row let a fanless Mac's heat stand in for the change, so the newest ten runs must not
-        // hold such a block.
-        let ordered = (baseline + candidate)
-            .sorted { $0.startedAt < $1.startedAt }
-            .suffix(2 * minimumRuns)
-        var longestRun = 0
-        var streak = 0
-        var previous: Bool?
-        for run in ordered {
-            let side = run.isBaseline
-            streak = side == previous ? streak + 1 : 1
-            previous = side
-            longestRun = max(longestRun, streak)
-        }
-        if longestRun > 2 {
-            reasons.append("the two sides were not alternated; a block of runs lets the Mac's heat bias the result")
-        }
-        let baselineDraws = median(baseline.map { Double($0.draws) })
-        let candidateDraws = median(candidate.map { Double($0.draws) })
-        let tolerance = all.contains(where: \.isLowDetail) ? lowDetailDrawsTolerance : drawsTolerance
-        if baselineDraws <= 0 || candidateDraws <= 0 {
-            reasons.append("draw workload was not recorded for both sides; the scenes cannot be proven equivalent")
-        } else {
-            let difference = abs(candidateDraws - baselineDraws) / baselineDraws
-            if difference > tolerance {
-                reasons.append(String(format: "draw counts differ by %.0f%%; the scenes are not comparable",
-                                      difference * 100))
-            }
-        }
-        guard reasons.isEmpty else {
-            return VXABEvaluation(verdict: .invalid, baselineRuns: baseline.count,
-                                  candidateRuns: candidate.count, requiredRuns: required,
-                                  p50DeltaPercent: 0, intervalLowPercent: 0, intervalHighPercent: 0,
-                                  reasons: reasons, warnings: warnings)
-        }
+    }
 
-        let baselineP50 = baseline.map(\.p50MS)
-        let candidateP50 = candidate.map(\.p50MS)
-        let baseMedian = median(baselineP50)
-        let candidateMedian = median(candidateP50)
-        let delta = baseMedian > 0 ? (candidateMedian - baseMedian) / baseMedian * 100 : 0
-        let baselineP99 = baseline.compactMap(\.p99MS)
-        let candidateP99 = candidate.compactMap(\.p99MS)
-        let p99Delta: Double? = {
-            guard !baselineP99.isEmpty, !candidateP99.isEmpty else { return nil }
-            let base = median(baselineP99)
-            let candidate = median(candidateP99)
-            guard base > 0 else { return nil }
-            return (candidate - base) / base * 100
-        }()
-        let baselineRSS = baseline.compactMap(\.peakResidentMB)
-        let candidateRSS = candidate.compactMap(\.peakResidentMB)
-        let rssDelta: Double? = {
-            guard let base = baselineRSS.max(), base > 0, let candidate = candidateRSS.max() else { return nil }
-            return (candidate - base) / base * 100
-        }()
-        let baselineStartup = baseline.compactMap(\.timeToFirstFrameSeconds)
-        let candidateStartup = candidate.compactMap(\.timeToFirstFrameSeconds)
-        let startupDelta: Double? = {
-            guard !baselineStartup.isEmpty, !candidateStartup.isEmpty else { return nil }
-            let base = median(baselineStartup)
-            guard base > 0 else { return nil }
-            return (median(candidateStartup) - base) / base * 100
-        }()
-        if p99Delta == nil {
-            warnings.append("p99 is unavailable for both sides; the verdict uses p50 only")
-        }
-        if all.contains(where: { $0.context?.system?.gpuUtilizationPercent == nil }) {
-            warnings.append("GPU utilisation was not measured; GPU time per report window is separate evidence")
-        }
-        let interval = bootstrapInterval(baselineP50, candidateP50)
+    private struct ABEvaluationRead: Decodable {
         let verdict: VXABVerdict
-        if interval.low <= 0, interval.high >= 0 {
-            verdict = .noMeasuredDifference
-        } else if abs(delta) < minimumDeltaPercent {
-            verdict = .noMeasuredDifference
-        } else if delta < 0 {
-            verdict = .candidateFaster
-        } else {
-            verdict = .candidateSlower
-        }
-        return VXABEvaluation(verdict: verdict, baselineRuns: baseline.count,
-                              candidateRuns: candidate.count, requiredRuns: required,
-                              p50DeltaPercent: delta, p99DeltaPercent: p99Delta,
-                              peakRSSDeltaPercent: rssDelta, startupDeltaPercent: startupDelta,
-                              scene: scenes.first, cacheState: cacheStates.first,
-                              intervalLowPercent: interval.low,
-                              intervalHighPercent: interval.high, reasons: [], warnings: warnings)
+        let baselineRuns: Int
+        let candidateRuns: Int
+        let requiredRuns: Int
+        let p50DeltaPercent: Double
+        let p99DeltaPercent: Double?
+        let peakRSSDeltaPercent: Double?
+        let startupDeltaPercent: Double?
+        let scene: VXScene?
+        let cacheState: VXCacheCondition?
+        let intervalLowPercent: Double
+        let intervalHighPercent: Double
+        let reasons: [String]
+        let warnings: [String]?
     }
 
-    /// Resamples each side's run medians, 2,000 times with a fixed seed, so the same evidence
-    /// always gives the same interval; nothing here reaches for a random system source.
+    /// Resamples each side's run medians, 2,000 times with a fixed seed, in Rust so the same
+    /// evidence always gives the same interval; nothing here reaches for a random system source.
     static func bootstrapInterval(_ baseline: [Double], _ candidate: [Double]) -> (low: Double, high: Double) {
-        guard !baseline.isEmpty, !candidate.isEmpty else { return (0, 0) }
-        var generator = SplitMix64(seed: 0x5EED_1234_ABCD_9876)
-        var differences: [Double] = []
-        differences.reserveCapacity(bootstrapIterations)
-        for _ in 0..<bootstrapIterations {
-            let base = resample(baseline, using: &generator)
-            let candidateSample = resample(candidate, using: &generator)
-            let baseMedian = median(base)
-            differences.append(baseMedian > 0 ? (median(candidateSample) - baseMedian) / baseMedian * 100 : 0)
+        do {
+            let result = try RustBackend.jsonCommand("vx-ab-bootstrap", payload: [
+                "baseline": baseline,
+                "candidate": candidate,
+            ])
+            guard let object = result as? [String: Any],
+                  let low = (object["low"] as? NSNumber)?.doubleValue,
+                  let high = (object["high"] as? NSNumber)?.doubleValue else {
+                return (0, 0)
+            }
+            return (low, high)
+        } catch {
+            return (0, 0)
         }
-        differences.sort()
-        let low = percentile(differences, 0.025)
-        let high = percentile(differences, 0.975)
-        return (low, high)
-    }
-
-    private static func resample(_ values: [Double], using generator: inout SplitMix64) -> [Double] {
-        guard !values.isEmpty else { return [] }
-        return (0..<values.count).map { _ in values[generator.index(values.count)] }
     }
 
     /// The lower median, the same frame the frame summary reports.
@@ -874,32 +689,6 @@ public enum VXABPolicy {
         guard !values.isEmpty else { return 0 }
         let sorted = values.sorted()
         return sorted[(sorted.count - 1) / 2]
-    }
-
-    static func percentile(_ sorted: [Double], _ fraction: Double) -> Double {
-        guard !sorted.isEmpty else { return 0 }
-        let rank = Int((fraction * Double(sorted.count)).rounded(.up)) - 1
-        return sorted[min(max(rank, 0), sorted.count - 1)]
-    }
-}
-
-/// A seeded generator, so a comparison's interval is reproducible in a test and on a rerun.
-struct SplitMix64 {
-    private var state: UInt64
-
-    init(seed: UInt64) { state = seed }
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var value = state
-        value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
-        return value ^ (value >> 31)
-    }
-
-    mutating func index(_ upper: Int) -> Int {
-        guard upper > 0 else { return 0 }
-        return Int(next() % UInt64(upper))
     }
 }
 
@@ -929,28 +718,28 @@ public enum VXResolutionGovernor {
 
     public static func decide(samples: [VXFrameSample], currentScale: Double?,
                               state: VXTuningState) -> VXResolutionDecision {
-        if state.resolutionLocked {
-            return .locked("a lowered render scale did not improve the measured frame time on this Mac")
+        let payload: [String: Any] = [
+            "samples": samples.map { ["frameTimeMS": $0.frameTimeMS, "gpuMS": $0.gpuMS] },
+            "currentScale": currentScale ?? NSNull(),
+            "resolutionLocked": state.resolutionLocked,
+        ]
+        guard let raw = try? RustBackend.jsonCommand("vx-resolution-governor", payload: payload),
+              let object = raw as? [String: Any],
+              let kind = object["kind"] as? String,
+              let reason = object["reason"] as? String else {
+            return .hold("the Rust VORTEX backend could not decide the render scale")
         }
-        let measured = samples.filter { $0.frameTimeMS > 0 }
-        guard measured.count >= minimumWindowFrames else {
-            return .hold("fewer than \(minimumWindowFrames) measured frames")
+        switch kind {
+        case "lower":
+            guard let scale = (object["scale"] as? NSNumber)?.doubleValue else {
+                return .hold("the Rust VORTEX backend returned an invalid render scale")
+            }
+            return .lower(scale, reason)
+        case "locked":
+            return .locked(reason)
+        default:
+            return .hold(reason)
         }
-        let medianFrame = VXABPolicy.median(measured.map(\.frameTimeMS))
-        guard medianFrame > targetFrameMS else {
-            return .hold(String(format: "the median is %.1f ms, at or above 30 fps", medianFrame))
-        }
-        let gpuShare = medianFrame > 0 ? VXABPolicy.median(measured.map(\.gpuMS)) / medianFrame : 0
-        guard gpuShare >= gpuShareThreshold else {
-            return .hold(String(format: "only %.0f%% of the frame is GPU work, so fewer pixels cannot help",
-                                gpuShare * 100))
-        }
-        let current = currentScale ?? defaultScale
-        guard current > floorScale else {
-            return .hold("the render scale is already at its \(VXTuning.scaleText(floorScale)) floor")
-        }
-        return .lower(floorScale, String(format: "the frame is GPU-bound (%.0f%% GPU) and its median is %.1f ms",
-                                         gpuShare * 100, medianFrame))
     }
 }
 
@@ -1018,18 +807,23 @@ public enum VXGPUBudgetLadder {
     public static let floor = 2_560
 
     public static func advance(_ current: Int) -> Int {
-        guard let index = rungs.firstIndex(of: current), index + 1 < rungs.count else { return current }
-        return rungs[index + 1]
+        guard let raw = try? RustBackend.jsonCommand("vx-gpu-budget-ladder", payload: [
+            "operation": "advance", "current": current,
+        ]),
+        let object = raw as? [String: Any],
+        let budget = (object["budget"] as? NSNumber)?.intValue else { return current }
+        return budget
     }
 
     /// One rung down, snapping an off-rung value (for example 3,584) to the next rung so the
     /// ladder never persists a budget it cannot climb back from.
     public static func regress(_ current: Int?) -> Int? {
-        guard let current else { return nil }
-        if let index = rungs.firstIndex(of: current) {
-            return index > 0 ? rungs[index - 1] : current
-        }
-        return rungs.last(where: { $0 < current }) ?? floor
+        guard let raw = try? RustBackend.jsonCommand("vx-gpu-budget-ladder", payload: [
+            "operation": "regress", "current": current ?? NSNull(),
+        ]),
+        let object = raw as? [String: Any] else { return current }
+        if object["budget"] is NSNull { return nil }
+        return (object["budget"] as? NSNumber)?.intValue ?? current
     }
 }
 
@@ -1052,131 +846,37 @@ public enum VXSingleLeverAB {
     public static let minimumRSSImprovementPercent = 5.0
 
     public static func evaluate(baseline: [VXABRun], candidate: [VXABRun]) -> VXSingleLeverEvaluation {
-        var reasons: [String] = []
-        let all = baseline + candidate
-        let cacheStates = Set(all.compactMap(\.cacheState))
-        if all.contains(where: { $0.cacheApplied != true }) {
-            reasons.append("the per-identity cache was not active for every run")
+        do {
+            let result = try RustBackend.jsonCommand("vx-single-lever-evaluate", payload: [
+                "baseline": try baseline.map { try RustBackend.jsonObject($0) },
+                "candidate": try candidate.map { try RustBackend.jsonObject($0) },
+            ])
+            let read = try RustBackend.decodeJSON(SingleLeverRead.self, from: result)
+            return VXSingleLeverEvaluation(verdict: read.verdict, baselineRuns: read.baselineRuns,
+                                           candidateRuns: read.candidateRuns,
+                                           p50DeltaPercent: read.p50DeltaPercent,
+                                           peakRSSDeltaPercent: read.peakRSSDeltaPercent,
+                                           pressureDelta: read.pressureDelta,
+                                           reasons: read.reasons)
+        } catch {
+            return VXSingleLeverEvaluation(verdict: .invalid,
+                                           baselineRuns: baseline.count,
+                                           candidateRuns: candidate.count,
+                                           p50DeltaPercent: 0,
+                                           peakRSSDeltaPercent: nil,
+                                           pressureDelta: nil,
+                                           reasons: ["the Rust VORTEX backend could not evaluate the single-lever runs"])
         }
-        if all.contains(where: { $0.cacheState == nil }) {
-            reasons.append("cache state was not recorded for every run")
-        } else if cacheStates.count > 1 {
-            reasons.append("cache states differ; a cold run cannot be compared with a warm one")
-        }
-        let cacheIdentities = Set(all.compactMap(\.effectiveCacheIdentity))
-        if all.contains(where: { $0.effectiveCacheIdentity == nil }) {
-            reasons.append("cache identity was not recorded for every run")
-        } else if cacheIdentities.count > 1 {
-            reasons.append("cache identities differ")
-        }
-        let manifests = all.compactMap { $0.context?.manifest?.fingerprint }
-        if manifests.count != all.count {
-            reasons.append("a pipeline-manifest fingerprint was not recorded for every run")
-        } else {
-            let baselineManifests = Set(baseline.compactMap { $0.context?.manifest?.fingerprint })
-            let candidateManifests = Set(candidate.compactMap { $0.context?.manifest?.fingerprint })
-            if baselineManifests.count > 1 || candidateManifests.count > 1 {
-                reasons.append("pipeline-manifest fingerprints changed within a side")
-            }
-        }
-        let warmups = Set(all.compactMap { $0.context?.frameSummary?.skippedWarmupFrames })
-        if all.contains(where: { $0.context?.frameSummary == nil }) {
-            reasons.append("warm-up exclusion was not recorded for every run")
-        } else if warmups.count > 1 {
-            reasons.append("warm-up exclusions differ")
-        }
-        let scenes = Set(all.compactMap(\.scene).filter(\.isKnown))
-        if all.contains(where: { $0.scene == nil || $0.scene?.isKnown != true }) {
-            reasons.append("scene was not recorded for every run")
-        } else if scenes.count > 1 {
-            reasons.append("scenes differ; the runs are not comparable")
-        }
-        let baselineLevers = Set(baseline.compactMap(\.lever).filter { !$0.isEmpty })
-        let candidateLevers = Set(candidate.compactMap(\.lever).filter { !$0.isEmpty })
-        if baseline.isEmpty || candidate.isEmpty { reasons.append("both sides need a run") }
-        if !baselineLevers.isEmpty { reasons.append("baseline runs name a lever") }
-        if baseline.contains(where: { !($0.leverSwitches ?? []).isEmpty }) {
-            reasons.append("baseline runs set a candidate switch")
-        }
-        if baseline.contains(where: { $0.profile != "checkout-default" }) {
-            reasons.append("baseline runs used a non-default profile")
-        }
-        if Set(candidate.map(\.profile)).count > 1 {
-            reasons.append("candidate profiles differ; the lever cannot be attributed")
-        }
-        if candidateLevers.count != 1 { reasons.append("candidate must name exactly one lever") }
-        let candidateSwitchSets = candidate.map { Set($0.leverSwitches ?? []) }
-        if candidateSwitchSets.contains(where: \.isEmpty) {
-            reasons.append("candidate has no switch evidence")
-        } else if Set(candidateSwitchSets).count != 1 || (candidateSwitchSets.first?.count ?? 0) != 1 {
-            reasons.append("every candidate run must set the same single environment switch")
-        }
-        if let first = baseline.first {
-            if first.draws <= 0 {
-                reasons.append("baseline draw workload was not recorded")
-            }
-            let mismatched = (baseline + candidate).contains { run in
-                run.build != first.build || run.titleID != first.titleID
-                    || (run.cacheIdentity != nil && first.cacheIdentity != nil && run.cacheIdentity != first.cacheIdentity)
-                    || abs(run.draws - first.draws) > max(1, first.draws / 10)
-                    || abs(run.frames - first.frames) > max(1, first.frames / 10)
-            }
-            if mismatched { reasons.append("build, title, cache, draws or frame reports differ") }
-            if all.contains(where: { $0.durationSeconds == nil }) {
-                reasons.append("a run has no recorded wall-clock duration")
-            } else if let short = (baseline + candidate).first(where: { ($0.durationSeconds ?? 0) < 60 }) {
-                reasons.append("run \(short.id.uuidString) is shorter than 60 seconds")
-            }
-            if all.contains(where: { VXABPolicy.rawReportWindows($0) < VXABPolicy.minimumFramesPerRun }) {
-                reasons.append("a run has fewer than \(VXABPolicy.minimumFramesPerRun) raw report windows")
-            }
-        }
-        let baselineP50 = median(baseline.map(\.p50MS))
-        let candidateP50 = median(candidate.map(\.p50MS))
-        let p50Delta = baselineP50 > 0 ? (baselineP50 - candidateP50) / baselineP50 * 100 : 0
-        let baselineRSS = baseline.compactMap(\.peakResidentMB).max()
-        let candidateRSS = candidate.compactMap(\.peakResidentMB).max()
-        let rssDelta: Double? = {
-            guard let baselineRSS, baselineRSS > 0, let candidateRSS else { return nil }
-            return (baselineRSS - candidateRSS) / baselineRSS * 100
-        }()
-        let baselinePressure = baseline.compactMap(\.pressureEvents).max()
-        let candidatePressure = candidate.compactMap(\.pressureEvents).max()
-        let pressureDelta: Int? = {
-            guard let baselinePressure, let candidatePressure else { return nil }
-            return baselinePressure - candidatePressure
-        }()
-        if p50Delta < -maximumFrameRegressionPercent {
-            reasons.append("p50 frame time regressed by \(String(format: "%.1f", -p50Delta))%")
-        }
-        if let pressureDelta, pressureDelta < 0 {
-            reasons.append("memory pressure increased by \(abs(pressureDelta)) event(s)")
-        }
-        let rssImproved = (rssDelta ?? 0) >= minimumRSSImprovementPercent
-        let pressureImproved = (pressureDelta ?? 0) > 0
-        if !rssImproved && !pressureImproved {
-            reasons.append("no measured memory or pressure improvement")
-        }
-        let verdict: VXABVerdict
-        if !reasons.isEmpty {
-            verdict = .invalid
-        } else if baseline.count < minimumRuns || candidate.count < minimumRuns {
-            verdict = .needMoreRuns
-        } else if p50Delta <= maximumFrameRegressionPercent && (rssImproved || pressureImproved) {
-            verdict = .candidateFaster
-        } else {
-            verdict = .noMeasuredDifference
-        }
-        return VXSingleLeverEvaluation(verdict: verdict, baselineRuns: baseline.count,
-                                       candidateRuns: candidate.count, p50DeltaPercent: p50Delta,
-                                       peakRSSDeltaPercent: rssDelta, pressureDelta: pressureDelta,
-                                       reasons: reasons)
     }
 
-    private static func median(_ values: [Double]) -> Double {
-        let sorted = values.sorted()
-        guard !sorted.isEmpty else { return 0 }
-        return sorted[sorted.count / 2]
+    private struct SingleLeverRead: Decodable {
+        let verdict: VXABVerdict
+        let baselineRuns: Int
+        let candidateRuns: Int
+        let p50DeltaPercent: Double
+        let peakRSSDeltaPercent: Double?
+        let pressureDelta: Int?
+        let reasons: [String]
     }
 }
 
@@ -1300,21 +1000,48 @@ public struct VXTuningState: Codable, Equatable, Sendable {
         lastRunAt = run.startedAt
     }
 
+    private var policyStateObject: [String: Any] {
+        var object: [String: Any] = [
+            "resolutionLocked": resolutionLocked,
+            "cleanRuns": cleanRuns,
+            "pressureEvents": pressureEvents,
+            "ceilingProbe": ceilingProbe,
+            "resolutionGovernorEnabled": resolutionGovernorEnabled,
+            "ladderEnabled": ladderEnabled,
+        ]
+        if let gpuBudgetMB { object["gpuBudgetMB"] = gpuBudgetMB }
+        if let renderScale { object["renderScale"] = renderScale }
+        if let renderScaleReferenceP50 { object["renderScaleReferenceP50"] = renderScaleReferenceP50 }
+        if let ramLow { object["ramLow"] = ramLow }
+        if let ramFree { object["ramFree"] = ramFree }
+        return object
+    }
+
+    private mutating func applyPolicyState(_ object: Any?) {
+        guard let state = object as? [String: Any] else { return }
+        gpuBudgetMB = (state["gpuBudgetMB"] as? NSNumber)?.intValue
+        renderScale = (state["renderScale"] as? NSNumber)?.doubleValue
+        renderScaleReferenceP50 = (state["renderScaleReferenceP50"] as? NSNumber)?.doubleValue
+        if let value = state["resolutionLocked"] as? Bool { resolutionLocked = value }
+        if let value = (state["cleanRuns"] as? NSNumber)?.intValue { cleanRuns = value }
+        if let value = (state["pressureEvents"] as? NSNumber)?.intValue { pressureEvents = value }
+        ramLow = (state["ramLow"] as? NSNumber)?.doubleValue
+        ramFree = (state["ramFree"] as? NSNumber)?.doubleValue
+        if let value = state["ceilingProbe"] as? Bool { ceilingProbe = value }
+        if let value = state["resolutionGovernorEnabled"] as? Bool { resolutionGovernorEnabled = value }
+        if let value = state["ladderEnabled"] as? Bool { ladderEnabled = value }
+    }
+
     /// A clean run counts towards the budget ladder; an out-of-memory stop steps the budget back.
     public mutating func recordRun(signals: VXRunSignals, ladderEnabled: Bool) {
-        if signals.isClean {
-            cleanRuns += 1
-            guard ladderEnabled, cleanRuns >= 2 else { return }
-            gpuBudgetMB = VXGPUBudgetLadder.advance(gpuBudgetMB ?? 2_560)
-            cleanRuns = 0
-        } else {
-            cleanRuns = 0
-            // Only a ladder the user enabled may rewrite the stored budget; an explicit
-            // environment budget or another Mac's measured set is not ours to lower.
-            if ladderEnabled, signals.outOfMemory || signals.stoppedQueue {
-                gpuBudgetMB = VXGPUBudgetLadder.regress(gpuBudgetMB ?? 2_560)
-            }
-        }
+        guard let raw = try? RustBackend.jsonCommand("vx-tuning-record-run", payload: [
+            "state": policyStateObject,
+            "clean": signals.isClean,
+            "outOfMemory": signals.outOfMemory,
+            "stoppedQueue": signals.stoppedQueue,
+            "ladderEnabled": ladderEnabled,
+        ]) else { return }
+        applyPolicyState(raw)
     }
 
     /// One finished run, applied in one serialized place: the A/B evidence, the opt-in governor,
@@ -1323,34 +1050,24 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     public mutating func recordReport(_ run: VXABRun?, samples: [VXFrameSample], signals: VXRunSignals,
                                       optimised: Bool, ceilingProbe wasCeilingProbe: Bool,
                                       plannedBudget: Int, ladderRequested: Bool) {
-        // Only a completed run is evidence. An out-of-memory stop or a crash printed frame lines
-        // too, but the scene did not finish, so it cannot be one of the protocol's five runs.
-        // The ceiling probe is explicit (a failed probe may have no summary at all).
-        if let run, signals.isClean, !wasCeilingProbe {
-            record(run)
-            if optimised, resolutionGovernorEnabled, run.frames >= 120 {
-                settleResolution(p50MS: run.p50MS)
-                if renderScale == nil, !resolutionLocked {
-                    let measured = Array(samples.dropFirst(60))
-                    let decision = VXResolutionGovernor.decide(samples: measured, currentScale: nil, state: self)
-                    if case .lower(let scale, _) = decision {
-                        renderScale = scale
-                        renderScaleReferenceP50 = run.p50MS
-                    }
-                }
-            }
-        }
-        if wasCeilingProbe { ceilingProbe = false }
-        // A black-screen diagnostic is not a performance run: it neither advances nor regresses
-        // the budget ladder, and its clean exit says nothing about a normal launch.
-        if optimised, !wasCeilingProbe {
-            // Seed from what this launch actually used, so enabling the ladder on a larger Mac
-            // can never step its budget down to the 8 GB rung.
-            if (ladderEnabled || ladderRequested), gpuBudgetMB == nil, plannedBudget > 0 {
-                gpuBudgetMB = plannedBudget
-            }
-            recordRun(signals: signals, ladderEnabled: ladderEnabled || ladderRequested)
-        }
+        let payload: [String: Any] = [
+            "state": policyStateObject,
+            "hasRun": run != nil,
+            "runFrames": run?.frames ?? 0,
+            "runP50MS": run?.p50MS ?? 0,
+            "samples": samples.map { ["frameTimeMS": $0.frameTimeMS, "gpuMS": $0.gpuMS] },
+            "optimised": optimised,
+            "wasCeilingProbe": wasCeilingProbe,
+            "plannedBudget": plannedBudget,
+            "ladderRequested": ladderRequested,
+            "signalsClean": signals.isClean,
+            "outOfMemory": signals.outOfMemory,
+            "stoppedQueue": signals.stoppedQueue,
+        ]
+        guard let raw = try? RustBackend.jsonCommand("vx-tuning-record-report", payload: payload),
+              let object = raw as? [String: Any] else { return }
+        applyPolicyState(object["state"])
+        if (object["recordedRun"] as? Bool) == true, let run { record(run) }
     }
 
     /// macOS memory pressure: raise the thresholds the runtime gives host textures up at, and at
@@ -1358,27 +1075,20 @@ public struct VXTuningState: Codable, Equatable, Sendable {
     /// 2,048 MB is documented to fail below. These are the documented 0.20/0.26 thresholds that
     /// lowered a 24 GB Mac's wired peak; they leave more headroom on 8 GB.
     public mutating func recordPressure() {
-        pressureEvents += 1
-        ramLow = 0.20
-        ramFree = 0.26
-        if pressureEvents == 2, let budget = gpuBudgetMB, budget > VXGPUBudgetLadder.floor {
-            gpuBudgetMB = max(VXGPUBudgetLadder.floor, VXGPUBudgetLadder.regress(budget) ?? VXGPUBudgetLadder.floor)
-        }
+        guard let raw = try? RustBackend.jsonCommand("vx-tuning-record-pressure", payload: [
+            "state": policyStateObject,
+        ]) else { return }
+        applyPolicyState(raw)
     }
 
     /// After a run at a lowered scale: keep it only when the median improved by at least 5 %,
     /// otherwise return to the title's own scale and lock the lever for this Mac.
     public mutating func settleResolution(p50MS: Double) {
-        guard let reference = renderScaleReferenceP50, reference > 0, p50MS > 0 else { return }
-        let gain = (reference - p50MS) / reference
-        if gain < VXResolutionGovernor.minimumGain {
-            renderScale = nil
-            renderScaleReferenceP50 = nil
-            resolutionLocked = true
-        } else {
-            // The experiment answered once; a later hot run must not undo a measured gain.
-            renderScaleReferenceP50 = nil
-        }
+        guard let raw = try? RustBackend.jsonCommand("vx-tuning-settle-resolution", payload: [
+            "state": policyStateObject,
+            "p50MS": p50MS,
+        ]) else { return }
+        applyPolicyState(raw)
     }
 
     /// The persisted levers and the run counts for one title (nil counts every title).
@@ -1498,37 +1208,33 @@ public struct VXStorageReport: Equatable, Sendable {
 
 public enum VXStorage {
     public static func report(dump: URL, cache: URL, fileManager: FileManager = .default) -> VXStorageReport {
-        let dumpValues = values(of: existingAncestor(dump, fileManager: fileManager), fileManager: fileManager)
-        let cacheValues = values(of: existingAncestor(cache, fileManager: fileManager), fileManager: fileManager)
-        let sameVolume = dumpValues.volume == nil || cacheValues.volume == nil
-            ? true : dumpValues.volume == cacheValues.volume
-        return VXStorageReport(sameVolume: sameVolume,
-                               dumpLocal: dumpValues.local ?? true,
-                               cacheLocal: cacheValues.local ?? true,
-                               freeGB: Int((dumpValues.free ?? 0) / (1 << 30)),
-                               freeKnown: dumpValues.free != nil,
-                               dumpVolume: dumpValues.name,
-                               cacheVolume: cacheValues.name)
+        _ = fileManager
+        do {
+            let result = try RustBackend.jsonCommand("vx-storage-report", payload: [
+                "dump": dump.path,
+                "cache": cache.path,
+            ])
+            guard let object = result as? [String: Any],
+                  let sameVolume = object["sameVolume"] as? Bool,
+                  let dumpLocal = object["dumpLocal"] as? Bool,
+                  let cacheLocal = object["cacheLocal"] as? Bool,
+                  let freeGB = (object["freeGB"] as? NSNumber)?.intValue,
+                  let freeKnown = object["freeKnown"] as? Bool else {
+                return unavailableStorageReport()
+            }
+            let dumpVolume = object["dumpVolume"] as? String
+            let cacheVolume = object["cacheVolume"] as? String
+            return VXStorageReport(sameVolume: sameVolume, dumpLocal: dumpLocal,
+                                   cacheLocal: cacheLocal, freeGB: freeGB, freeKnown: freeKnown,
+                                   dumpVolume: dumpVolume, cacheVolume: cacheVolume)
+        } catch {
+            return unavailableStorageReport()
+        }
     }
 
-    private static func values(of url: URL, fileManager: FileManager) -> (name: String?, volume: String?, local: Bool?, free: Int64?) {
-        guard let values = try? url.resourceValues(forKeys: [.volumeNameKey, .volumeURLKey,
-                                                             .volumeIsLocalKey,
-                                                             .volumeAvailableCapacityForImportantUsageKey]) else {
-            return (nil, nil, nil, nil)
-        }
-        return (values.volumeName, values.volume?.standardizedFileURL.path,
-                values.volumeIsLocal, values.volumeAvailableCapacityForImportantUsage)
-    }
-
-    private static func existingAncestor(_ url: URL, fileManager: FileManager) -> URL {
-        var candidate = url.standardizedFileURL
-        while !fileManager.fileExists(atPath: candidate.path) {
-            let parent = candidate.deletingLastPathComponent()
-            if parent.path == candidate.path { break }
-            candidate = parent
-        }
-        return candidate
+    private static func unavailableStorageReport() -> VXStorageReport {
+        VXStorageReport(sameVolume: false, dumpLocal: false, cacheLocal: false,
+                        freeGB: 0, freeKnown: false, dumpVolume: nil, cacheVolume: nil)
     }
 }
 

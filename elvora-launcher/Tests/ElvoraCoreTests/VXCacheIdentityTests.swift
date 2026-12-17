@@ -282,4 +282,100 @@ final class VXCacheIdentityTests: XCTestCase {
         XCTAssertTrue(cache.layout.driverCacheURL.path.hasSuffix("/d3dm/victory.exe"))
         XCTAssertFalse(cache.layout.driverCacheURL.path.hasPrefix(cache.layout.identityRoot.path))
     }
+
+    func testFallbackLayoutKeepsSafePathsInsideHomeAndOutsideTheIdentity() throws {
+        let cache = try context(titleID: "../../escape")
+        let identity = cache.identity
+        let fallback = VXCacheLayout.resolvedLayout(home: root,
+                                                    titleID: "../../escape",
+                                                    identity: identity,
+                                                    driverCacheURL: nil) { nil }
+        let normalizedRoot = root.standardizedFileURL
+        let titleRoot = normalizedRoot.appendingPathComponent("Library/Caches/Elvora/Victory/escape",
+                                                              isDirectory: true)
+        let identityRoot = titleRoot.appendingPathComponent(identity.digest, isDirectory: true)
+        let cacheURL = identityRoot.appendingPathComponent("cache", isDirectory: true)
+
+        XCTAssertEqual(fallback.home, normalizedRoot)
+        XCTAssertEqual(fallback.safeTitleID, "escape")
+        XCTAssertEqual(fallback.titleRoot, titleRoot)
+        XCTAssertEqual(fallback.identityRoot, identityRoot)
+        XCTAssertEqual(fallback.cacheURL, cacheURL)
+        XCTAssertEqual(fallback.quarantineRoot,
+                       titleRoot.appendingPathComponent("quarantine", isDirectory: true))
+        XCTAssertEqual(fallback.windowsCachePath,
+                       "Z:" + cacheURL.path.replacingOccurrences(of: "/", with: "\\"))
+        XCTAssertFalse(fallback.cacheURL.path.contains(".."))
+        XCTAssertTrue(fallback.cacheURL.path.hasPrefix(normalizedRoot.path + "/"))
+        XCTAssertTrue(fallback.driverCacheURL.path.hasSuffix("/d3dm/victory.exe"))
+        XCTAssertFalse(fallback.driverCacheURL.path.hasPrefix(fallback.identityRoot.path))
+    }
+
+    func testFallbackLayoutIsUsedWhenTheRustResultIsMalformed() throws {
+        let cache = try context(titleID: "PPSA01234")
+        let fallback = VXCacheLayout.resolvedLayout(home: root,
+                                                    titleID: "PPSA01234",
+                                                    identity: cache.identity,
+                                                    driverCacheURL: nil) {
+            ["cacheURL": NSNull()]
+        }
+        XCTAssertEqual(fallback.cacheURL.path,
+                       root.standardizedFileURL
+                           .appendingPathComponent("Library/Caches/Elvora/Victory/PPSA01234/\(cache.identity.digest)/cache")
+                           .path)
+        XCTAssertEqual(fallback.titleID, "PPSA01234")
+        XCTAssertTrue(fallback.windowsCachePath.hasPrefix("Z:"))
+        XCTAssertFalse(fallback.driverCacheURL.path.hasPrefix(fallback.identityRoot.path))
+    }
+
+    func testFallbackLayoutMatchesRustForAnExecutableNameWithASpace() throws {
+        let state = try VXCacheState.make(titleID: "PPSA01234", build: "01.002.000",
+                                          source: game, runtime: runtime, host: "d3d12",
+                                          d3dMetalVersion: "4.0b3", profile: profile,
+                                          executableName: "My Game.exe", home: root)
+        let fallback = VXCacheLayout.fallbackLayout(home: root,
+                                                    titleID: "PPSA01234",
+                                                    identity: state.identity)
+        XCTAssertEqual(state.identity.executableName, "My Game.exe")
+        XCTAssertTrue(fallback.driverCacheURL.path.hasSuffix("/d3dm/My Game.exe"))
+        XCTAssertEqual(fallback.home.path, state.layout.home.path)
+        XCTAssertEqual(fallback.safeTitleID, state.layout.safeTitleID)
+        XCTAssertEqual(fallback.titleRoot.path, state.layout.titleRoot.path)
+        XCTAssertEqual(fallback.identityRoot.path, state.layout.identityRoot.path)
+        XCTAssertEqual(fallback.cacheURL.path, state.layout.cacheURL.path)
+        XCTAssertEqual(fallback.quarantineRoot.path, state.layout.quarantineRoot.path)
+        XCTAssertEqual(fallback.windowsCachePath, state.layout.windowsCachePath)
+        XCTAssertEqual(fallback.driverCacheURL.path, state.layout.driverCacheURL.path)
+    }
+
+    func testFallbackLayoutHonorsAnExplicitDriverCacheAndSanitizesComponents() throws {
+        let cache = try context(titleID: "../../escape")
+        let identity = VXCacheIdentity(titleID: cache.identity.titleID,
+                                       build: cache.identity.build,
+                                       gameBytes: cache.identity.gameBytes,
+                                       gameHash: cache.identity.gameHash,
+                                       runtimeHash: cache.identity.runtimeHash,
+                                       host: cache.identity.host,
+                                       d3dMetalVersion: cache.identity.d3dMetalVersion,
+                                       profileHash: cache.identity.profileHash,
+                                       executableName: "../../escape.exe",
+                                       driverIdentity: cache.identity.driverIdentity,
+                                       digest: cache.identity.digest)
+        let explicitDriver = root.appendingPathComponent("explicit-driver", isDirectory: true)
+        let fallback = VXCacheLayout.fallbackLayout(home: root,
+                                                    titleID: "../../escape",
+                                                    identity: identity,
+                                                    driverCacheURL: explicitDriver)
+        XCTAssertEqual(fallback.driverCacheURL.path, explicitDriver.standardizedFileURL.path)
+        XCTAssertEqual(fallback.cacheURL.path,
+                       root.standardizedFileURL
+                           .appendingPathComponent("Library/Caches/Elvora/Victory/escape/\(identity.digest)/cache")
+                           .path)
+
+        let defaultDriver = VXCacheLayout.fallbackLayout(home: root,
+                                                         titleID: "../../escape",
+                                                         identity: identity)
+        XCTAssertTrue(defaultDriver.driverCacheURL.path.hasSuffix("/d3dm/escape.exe"))
+        XCTAssertFalse(defaultDriver.driverCacheURL.path.contains(".."))
+    }
 }

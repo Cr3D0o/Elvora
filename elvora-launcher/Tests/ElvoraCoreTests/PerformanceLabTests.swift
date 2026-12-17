@@ -411,11 +411,62 @@ final class PerformanceLabTests: XCTestCase {
         }
         let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.report,
-                       "4 report window(s) (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · p99 40.00 ms · max 40.00 ms · 1% low 25.0 fps · report CV 44.7% · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame · dropped draws not reported")
-        XCTAssertEqual(summary.fields.count, 32)
+                       "4 report window(s) (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · p99 40.00 ms · max 40.00 ms · 1% low 25.0 fps · report CV 44.7% · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame · dropped draws not reported · slow report windows ≥50 ms: 0 (0.0%) · ≥100 ms: 0")
         XCTAssertEqual(summary.fields["p95_frame_time_ms"] as? Double, 40)
         XCTAssertEqual(summary.fields["median_draws_per_frame"] as? Int, 9)
+        XCTAssertEqual(summary.fields["slow_window_threshold_ms"] as? Double, 50)
+        XCTAssertEqual(summary.fields["slow_window_count"] as? Int, 0)
+        XCTAssertEqual(summary.fields["severe_slow_window_threshold_ms"] as? Double, 100)
+        XCTAssertEqual(summary.fields["severe_slow_window_count"] as? Int, 0)
         XCTAssertNil(summary.fields["log"])
         XCTAssertNil(summary.fields["recorded"])
+    }
+
+    func testSlowReportWindowsReportThresholdsRunsAndContributions() throws {
+        let samples = [
+            VXFrameSample(frameTimeMS: 40, preparingMS: 4, gpuMS: 20, drawsPerFrame: 11),
+            VXFrameSample(frameTimeMS: 50, preparingMS: 5, gpuMS: 25, drawsPerFrame: 11),
+            VXFrameSample(frameTimeMS: 120, preparingMS: 12, gpuMS: 60, drawsPerFrame: 11),
+            VXFrameSample(frameTimeMS: 35, preparingMS: 3, gpuMS: 15, drawsPerFrame: 11),
+            VXFrameSample(frameTimeMS: 100, preparingMS: 10, gpuMS: 50, drawsPerFrame: 11),
+            VXFrameSample(frameTimeMS: 130, preparingMS: 13, gpuMS: 65, drawsPerFrame: 11),
+        ]
+        let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
+        XCTAssertEqual(summary.slowWindowThresholdMS, 50)
+        XCTAssertEqual(summary.slowWindowCount, 4)
+        XCTAssertEqual(summary.slowWindowPercent ?? 0, 66.666, accuracy: 0.01)
+        XCTAssertEqual(summary.longestSlowRunWindows, 2)
+        XCTAssertEqual(summary.severeSlowWindowThresholdMS, 100)
+        XCTAssertEqual(summary.severeSlowWindowCount, 3)
+        XCTAssertEqual(summary.medianPreparingOnSlowWindowsMS, 10)
+        XCTAssertEqual(summary.medianGPUOnSlowWindowsMS, 50)
+        XCTAssertEqual(summary.slowWindowSummary,
+                       "slow report windows ≥50 ms: 4 (66.7%) · ≥100 ms: 3 · longest slow run 2 windows · slow-window prep 10.0 ms / GPU 50.0 ms")
+        XCTAssertTrue(summary.report.hasSuffix(summary.slowWindowSummary ?? ""))
+        XCTAssertEqual(summary.fields["slow_window_percent"] as? Double ?? 0,
+                       66.666, accuracy: 0.01)
+        XCTAssertEqual(summary.fields["longest_slow_run_windows"] as? Int, 2)
+        XCTAssertEqual(summary.fields["median_preparing_on_slow_windows_ms"] as? Double, 10)
+        XCTAssertEqual(summary.fields["median_gpu_on_slow_windows_ms"] as? Double, 50)
+    }
+
+    func testOlderEvidenceWithoutSlowWindowDiagnosticsStillDecodes() throws {
+        let samples = [VXFrameSample(frameTimeMS: 33.3, preparingMS: 1, gpuMS: 4, drawsPerFrame: 11)]
+        let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
+        var object = try XCTUnwrap(try RustBackend.jsonObject(summary) as? [String: Any])
+        for key in ["slowWindowThresholdMS", "slowWindowCount", "slowWindowPercent",
+                    "longestSlowRunWindows", "severeSlowWindowThresholdMS",
+                    "severeSlowWindowCount", "medianPreparingOnSlowWindowsMS",
+                    "medianGPUOnSlowWindowsMS"] {
+            object.removeValue(forKey: key)
+        }
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let old = try JSONDecoder().decode(VXFrameSummary.self, from: data)
+        XCTAssertEqual(old.medianFrameTimeMS, summary.medianFrameTimeMS)
+        XCTAssertNil(old.slowWindowCount)
+        XCTAssertNil(old.slowWindowSummary)
+        XCTAssertNil(old.fields["slow_window_count"] as? Int)
+        XCTAssertTrue(old.fields["slow_window_count"] is NSNull)
+        XCTAssertFalse(old.report.contains("slow report windows"))
     }
 }

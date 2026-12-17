@@ -253,34 +253,18 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
     }
 
     /// True when at least one selected pipeline was refused or is absent from the runtime's
-    /// successful-key index. The index is the exact list of keys the library holds. This is
-    /// coverage evidence only; use `effectiveStatus` or `isComplete` for readiness.
+    /// successful-key index, classified in Rust. This is coverage evidence only; use
+    /// `effectiveStatus` or `isComplete` for readiness. If the backend cannot run, the result
+    /// stays conservatively partial.
     public var partial: Bool {
-        guard let successfulKeys else { return refused > 0 }
-        return refused > 0 || successfulKeys < matchedKeys
+        (try? RustBackend.prebuildStatus(self))?.partial ?? true
     }
 
-    /// The authoritative terminal state. A failure always wins, even if a contradictory flag or
-    /// a legacy full-count index would otherwise make the record look complete. A stored success
-    /// is accepted only when the raw flags agree; records without a status are classified
-    /// conservatively.
+    /// The authoritative terminal state, classified in Rust. A failure always wins, even if a
+    /// contradictory flag or a legacy full-count index would otherwise make the record look
+    /// complete. If the backend cannot run, the result is shown as failed.
     public var effectiveStatus: VXPrebuildStatus {
-        // A failure always wins. A success is accepted only when every raw completeness flag
-        // agrees; this keeps a contradictory stored status from making the record look complete.
-        if failure != nil { return .failed }
-        if let status {
-            switch status {
-            case .failed:
-                return .failed
-            case .partial:
-                return completed ? .partial : .failed
-            case .succeeded:
-                return succeeded && completed && !partial ? .succeeded : .failed
-            }
-        }
-        if succeeded && completed && !partial { return .succeeded }
-        if completed && partial { return .partial }
-        return .failed
+        (try? RustBackend.prebuildStatus(self))?.effectiveStatus ?? .failed
     }
 
     /// True only for a record whose terminal state is a genuine success.
@@ -514,9 +498,9 @@ public enum VXPrebuildStoreError: LocalizedError, Equatable, Sendable {
 
 public struct VXPrebuildStore: @unchecked Sendable {
     public let folder: URL
+    /// Kept for source compatibility with callers that inject a FileManager. Store file access
+    /// now happens in the Rust backend; Swift keeps only the in-process mutation lock.
     public let fileManager: FileManager
-
-    private static let maximumBytes = 16 << 20
 
     public init(folder: URL = PerformanceStore.defaultFolder, fileManager: FileManager = .default) {
         self.folder = folder
@@ -530,26 +514,7 @@ public struct VXPrebuildStore: @unchecked Sendable {
     /// A corrupt or future record is an error, not an empty history. Display callers may use the
     /// non-throwing `result`; a new prebuild never overwrites an invalid store silently.
     public func loadThrowing() throws -> VXPrebuildRecords {
-        guard fileManager.fileExists(atPath: file.path) else { return VXPrebuildRecords() }
-        guard let values = try? file.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize, size <= Self.maximumBytes else {
-            throw VXPrebuildStoreError.corrupt(file.path)
-        }
-        guard let data = try? Data(contentsOf: file) else {
-            throw VXPrebuildStoreError.unreadable(file.path)
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        let records: VXPrebuildRecords
-        do {
-            records = try decoder.decode(VXPrebuildRecords.self, from: data)
-        } catch {
-            throw VXPrebuildStoreError.corrupt(file.path)
-        }
-        guard records.version <= VXPrebuildRecords.schemaVersion else {
-            throw VXPrebuildStoreError.unsupportedVersion(records.version)
-        }
-        return records
+        try RustBackend.prebuildStoreLoad(folder: folder)
     }
 
     /// A non-throwing view for the evidence panel. It never turns invalid JSON into a new write.
@@ -565,29 +530,6 @@ public struct VXPrebuildStore: @unchecked Sendable {
     public func record(_ result: VXPrebuildResult) throws -> VXPrebuildRecords {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
-        // Every newly written evidence record carries an explicit terminal state. A caller that
-        // still constructs a legacy result without one gets the conservative derived value; the
-        // raw vx-prebuild.json never depends on a reader recomputing completeness from counts.
-        var result = result
-        // Persist exactly the state a reader would derive. This covers legacy callers that pass
-        // no status and contradictory callers that pass one; the evidence file must never carry
-        // a success label its own failure, completion or coverage fields contradict.
-        if result.status != result.effectiveStatus {
-            result.status = result.effectiveStatus
-        }
-        var records = try loadThrowing()
-        records.results[result.manifestFingerprint] = result
-        if records.results.count > 32 {
-            let ordered = records.results.values.sorted { $0.startedAt > $1.startedAt }
-            records.results = Dictionary(uniqueKeysWithValues: ordered.prefix(32).map {
-                ($0.manifestFingerprint, $0)
-            })
-        }
-        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .secondsSince1970
-        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-        try encoder.encode(records).write(to: file, options: .atomic)
-        return records
+        return try RustBackend.prebuildStoreRecord(folder: folder, result: result)
     }
 }

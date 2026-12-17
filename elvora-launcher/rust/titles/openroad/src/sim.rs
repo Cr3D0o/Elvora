@@ -5,6 +5,7 @@
 //! logic as the playable window.
 
 use std::f32::consts::{PI, TAU};
+use std::ops::{Add, Sub};
 
 pub const WORLD_TILES: i32 = 58;
 pub const GRID: i32 = 8; // road-centre indices 0..=7
@@ -36,14 +37,6 @@ impl Vec2 {
         Self { x, y }
     }
 
-    pub fn add(self, other: Self) -> Self {
-        Self::new(self.x + other.x, self.y + other.y)
-    }
-
-    pub fn sub(self, other: Self) -> Self {
-        Self::new(self.x - other.x, self.y - other.y)
-    }
-
     pub fn scale(self, factor: f32) -> Self {
         Self::new(self.x * factor, self.y * factor)
     }
@@ -62,6 +55,22 @@ impl Vec2 {
 
     pub fn distance(self, other: Self) -> f32 {
         self.sub(other).length()
+    }
+}
+
+impl Add for Vec2 {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::new(self.x + other.x, self.y + other.y)
+    }
+}
+
+impl Sub for Vec2 {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y)
     }
 }
 
@@ -710,12 +719,7 @@ impl Game {
             };
             forward_speed += braking * throttle * FIXED_DT;
         }
-        if forward_speed > MAX_FORWARD_SPEED {
-            forward_speed = MAX_FORWARD_SPEED;
-        }
-        if forward_speed < -MAX_REVERSE_SPEED {
-            forward_speed = -MAX_REVERSE_SPEED;
-        }
+        forward_speed = forward_speed.clamp(-MAX_REVERSE_SPEED, MAX_FORWARD_SPEED);
 
         let rolling = if throttle.abs() < 0.05 { 2.8 } else { 0.65 };
         forward_speed *= (-rolling * FIXED_DT).exp();

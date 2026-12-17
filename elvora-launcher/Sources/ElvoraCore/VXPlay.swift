@@ -27,10 +27,29 @@ public enum VXPlay {
     /// left alone: an unconditional Enter would also confirm a main menu they did not ask about.
     public static let emptyAccountPickerTitleID = "XBXF944C"
 
+    private static func titlePolicy(titleID: String?, memory: UInt64) -> [String: Any] {
+        do {
+            let result = try RustBackend.jsonCommand("vx-title-policy", payload: [
+                "titleID": titleID ?? NSNull(),
+                "memory": NSNumber(value: memory),
+            ])
+            guard let object = result as? [String: Any] else {
+                return ["selectsOnlyPlayer": false,
+                        "defaultPerformanceMode": PerformanceMode.checkout.rawValue,
+                        "memoryWarning": NSNull()]
+            }
+            return object
+        } catch {
+            return ["selectsOnlyPlayer": false,
+                    "defaultPerformanceMode": PerformanceMode.checkout.rawValue,
+                    "memoryWarning": NSNull()]
+        }
+    }
+
     /// Whether this launch should choose the only local player after the title asks for its
     /// user. Only the known empty-picker title opts in.
     public static func selectsOnlyPlayer(titleID: String?) -> Bool {
-        titleID?.uppercased() == emptyAccountPickerTitleID
+        titlePolicy(titleID: titleID, memory: 0)["selectsOnlyPlayer"] as? Bool ?? false
     }
 
     public struct Plan: Equatable, Sendable {
@@ -101,20 +120,16 @@ public enum VXPlay {
     /// Only GTA VI on 8 GB changes from the untouched checkout; other titles and larger Macs
     /// keep the measured baseline. This is a memory-safety choice, not a frame-rate claim.
     public static func defaultPerformanceMode(titleID: String?, memory: UInt64) -> PerformanceMode {
-        if selectsOnlyPlayer(titleID: titleID), memory <= UInt64(8) * 1024 * 1024 * 1024 {
-            return .optimised
-        }
-        return .checkout
+        guard let raw = titlePolicy(titleID: titleID, memory: memory)["defaultPerformanceMode"] as? String,
+              let mode = PerformanceMode(rawValue: raw) else { return .checkout }
+        return mode
     }
 
     /// A non-blocking warning for the one measured case that cannot fit: GTA VI on an 8 GB Mac
     /// reached a 13.8 GB footprint and a Metal out-of-memory stop. Readiness still lets the user
     /// try; the row says what to expect instead of discovering it after a black screen.
     public static func memoryWarning(titleID: String?, memory: UInt64) -> String? {
-        guard selectsOnlyPlayer(titleID: titleID),
-              memory <= UInt64(8) * 1024 * 1024 * 1024 else { return nil }
-        let gb = max(1, Int(memory / (1 << 30)))
-        return "This Mac has \(gb) GB of memory. GTA VI's runtime is documented for 16 GB or more, so it may stop after a black screen."
+        titlePolicy(titleID: titleID, memory: memory)["memoryWarning"] as? String
     }
 
     /// The launch profile the launcher applies on top of the checkout. Everything here is a
@@ -420,145 +435,53 @@ public enum VXPlay {
                                  fileManager: FileManager = .default,
                                  driverCacheURL: URL? = nil,
                                  externalCheckout: URL? = nil) -> Readiness {
-        let manager = fileManager
-        let home = home ?? manager.homeDirectoryForCurrentUser
-        let originalFolder = original.deletingLastPathComponent()
-        let executable = manager.fileExists(atPath: originalFolder.appendingPathComponent("appdata0.rpf").path)
-            ? original
-            : (stagedExecutable(for: original, home: home, fileManager: manager) ?? original)
-        var roots: [URL] = []
-        if let path = environment["VICTORY_ROOT"] ?? environment["ELVORA_VICTORY_ROOT"], !path.isEmpty {
-            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
-        }
-        if let path = environment["ELVORA_VICTORY_SCRIPT"], !path.isEmpty {
-            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
-        }
-        roots.append(externalCheckout ?? userCheckout)
-        let script = script ?? roots.map { $0.appendingPathComponent("tools/macos/victory.sh") }
-            .first { manager.isExecutableFile(atPath: $0.path) }
-        let root = script?.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            ?? roots.first
-        let wine: URL? = {
-            if let explicit = environment["WINE"], !explicit.isEmpty {
-                let url = URL(fileURLWithPath: (explicit as NSString).expandingTildeInPath)
-                return manager.isExecutableFile(atPath: url.path) ? url : nil
+        let home = home ?? fileManager.homeDirectoryForCurrentUser
+        let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
+        let payload: [String: Any] = [
+            "executable": original.path,
+            "source": source?.path ?? NSNull(),
+            "titleID": titleID ?? NSNull(),
+            "build": build ?? NSNull(),
+            "environment": environment,
+            "script": script?.path ?? NSNull(),
+            "physicalMemory": NSNumber(value: memory),
+            "home": home.path,
+            "driverCacheURL": driverCacheURL?.path ?? NSNull(),
+            "externalCheckout": (externalCheckout ?? userCheckout).path,
+        ]
+        guard let raw = try? RustBackend.jsonCommand("vx-readiness", payload: payload),
+              let object = raw as? [String: Any],
+              let rawItems = object["items"] as? [[String: Any]] else {
+            let failed = Readiness.Requirement.allCases.map {
+                Readiness.Item(requirement: $0, ready: false,
+                               detail: "VORTEX readiness could not be checked.")
             }
-            guard let root else { return nil }
-            let cache = home.appendingPathComponent("Library/Caches/victory-macos/target/wine-cx/bin/wine")
-            return [root.appendingPathComponent("target/wine-cx/bin/wine"), cache]
-                .first { manager.isExecutableFile(atPath: $0.path) }
-        }()
-        let wineRoot = wine?.deletingLastPathComponent().deletingLastPathComponent()
-        let metal = wineRoot?.appendingPathComponent("lib/external/D3DMetal.framework")
-        let metalVersion = metal.flatMap { d3dMetalVersion($0, fileManager: manager) }
-        let host: String = {
-            guard let wine else { return "d3d12" }
-            return resolvedHost(wine: wine, environment: environment, fileManager: manager) ?? "unknown"
-        }()
-        let runtime = root.map {
-            VXRuntimeManager.inspect(root: $0,
-                                     expectedHost: host,
-                                     expectedDiagnostics: environment["VICTORY_DIAGNOSTICS"] == "1",
-                                     fileManager: manager)
-        } ?? .missing
-        let victory = root?.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
-        let profileName: String = {
-            if let set = environment["VICTORY_SET"], !set.isEmpty { return set }
-            let gb = (physicalMemory ?? ProcessInfo.processInfo.physicalMemory) / (1 << 30)
-            switch gb { case 32...: return "m1max"; case 24..<32: return "24gb"; default: return "16gb" }
-        }()
-        let profile = root?.appendingPathComponent("tools/macos/sets/\(profileName).txt")
-        let gameFolder = executable.deletingLastPathComponent()
-        let prefix = URL(fileURLWithPath: environment["WINEPREFIX"] ??
-                         root?.appendingPathComponent("target/wineprefix-play").path ?? "")
-        let hasPrefix = manager.fileExists(atPath: prefix.path)
-
-        var items: [Readiness.Item] = []
-        items.append(.init(requirement: .script, ready: script != nil,
-                           detail: script?.path ?? "No tools/macos/victory.sh was found. Set VICTORY_ROOT or run setup."))
-        items.append(.init(requirement: .wine, ready: wine != nil,
-                           detail: wine?.path ?? "No Wine under target/wine-cx. Run ./setup.sh."))
-        items.append(.init(requirement: .wineserver,
-                           ready: wine.map { manager.isExecutableFile(atPath: $0.deletingLastPathComponent().appendingPathComponent("wineserver").path) } ?? false,
-                           detail: wine.map { $0.deletingLastPathComponent().appendingPathComponent("wineserver").path }
-                               ?? "wineserver is missing beside Wine."))
-        items.append(.init(requirement: .d3dMetal,
-                           ready: metalVersion.map(supportsD3DMetal) ?? false,
-                           detail: metalVersion.map { "GPTK \($0) at \(metal?.path ?? "")" }
-                               ?? "D3DMetal is missing or unreadable. Install Apple's Game Porting Toolkit 4.0 beta 3 or newer."))
-        let victoryDetail: String? = victory.map { path in
-            script != nil ? runtime.detail : path.path
+            return Readiness(items: failed)
         }
-        items.append(.init(requirement: .victory, ready: victory.map { manager.isExecutableFile(atPath: $0.path) } ?? false,
-                           detail: victoryDetail ?? "victory.exe is missing. Run ./setup.sh."))
-        items.append(.init(requirement: .profile,
-                           ready: profile.map { manager.fileExists(atPath: $0.path) && ((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0 } ?? false,
-                           detail: profile?.path ?? "No VIctory profile was found."))
-        items.append(.init(requirement: .title, ready: manager.isReadableFile(atPath: executable.path),
-                           detail: executable.path))
-        let flatArchive = gameFolder.appendingPathComponent("appdata0.rpf")
-        let nestedArchive = gameFolder.appendingPathComponent("Game/appdata0.rpf")
-        items.append(.init(requirement: .packages, ready: manager.fileExists(atPath: flatArchive.path),
-                           detail: manager.fileExists(atPath: flatArchive.path) ? flatArchive.path
-                               : manager.fileExists(atPath: nestedArchive.path)
-                                   ? "appdata0.rpf is nested at \(nestedArchive.path); VIctory needs it beside the executable."
-                                   : "appdata0.rpf is missing beside \(gameFolder.path)."))
-        items.append(.init(requirement: .prefix,
-                           ready: !hasPrefix || manager.fileExists(atPath: prefix.appendingPathComponent("drive_c").path),
-                           detail: hasPrefix ? prefix.path : "\(prefix.path) will be created on the first Wine run."))
-        // A network volume turns every package read into a wait; a local SSD is what the runtime's
-        // streaming assumes. Low free space is named without blocking a run the user chose.
-        // Report the dump the user picked, not the local stage: a nested network dump must keep
-        // its warning even though the packages are symlinked from a local folder.
-        // The cache identity hashes only the title executable, runtime and profile. Readiness
-        // still works when one is missing; the storage row then falls back to the old prefix scan.
-        let cacheContext: VXCacheState? = {
-            guard let victory, let profile, let metalVersion else { return nil }
-            return try? VXCacheState.make(titleID: titleID,
-                                            build: build,
-                                            source: source ?? original,
-                                            runtime: victory,
-                                            runtimeHash: runtime.verifiedExecutableSHA256,
-                                            host: host,
-                                            d3dMetalVersion: metalVersion,
-                                            profile: profile,
-                                            home: home,
-                                            driverCacheURL: driverCacheURL)
-        }()
-        let cacheURL = cacheContext?.layout.cacheURL ?? prefix
-        let storage = VXStorage.report(dump: (source ?? original).deletingLastPathComponent(),
-                                       cache: cacheURL, fileManager: manager)
-        // A cold shader cache explains a slow first launch; the scan is bounded so opening the
-        // panel does not walk tens of thousands of files.
-        let cacheReport = cacheContext.map {
-            VXCache.report(cache: $0.layout.cacheURL, driver: $0.layout.driverCacheURL,
-                           limit: 5_000)
-        } ?? (hasPrefix ? VXCache.report(prefix: prefix, limit: 5_000) : nil)
-        var storageParts = [storage.summary, cacheReport?.summary].compactMap { $0 }
-        if !storage.isReady { storageParts.append("the runtime's VICTORY_DSTORAGE_WORKERS is documented for a share") }
-        let storageDetail = storageParts.joined(separator: " · ")
-        items.append(.init(requirement: .storage, ready: storage.isReady, detail: storageDetail))
-        let warning = memoryWarning(
-            titleID: titleID,
-            memory: physicalMemory ?? ProcessInfo.processInfo.physicalMemory)
-        return Readiness(items: items, cache: cacheContext, warning: warning)
+        let items: [Readiness.Item] = rawItems.compactMap { rawItem in
+            guard let rawRequirement = rawItem["requirement"] as? String,
+                  let requirement = Readiness.Requirement(rawValue: rawRequirement),
+                  let ready = rawItem["ready"] as? Bool else { return nil }
+            return Readiness.Item(requirement: requirement, ready: ready,
+                                  detail: rawItem["detail"] as? String ?? "")
+        }
+        let cache: VXCacheState? = VXCacheState.decode(object["cache"])
+        let warning = object["warning"] as? String
+        return Readiness(items: items, cache: cache, warning: warning)
     }
 
     /// The checkout's setup.sh, when it is there, for the launcher's explicit setup button.
     public static func setupScript(environment: [String: String] = ProcessInfo.processInfo.environment,
                                    fileManager: FileManager = .default) -> URL? {
-        var roots: [URL] = []
-        if let path = environment["VICTORY_ROOT"] ?? environment["ELVORA_VICTORY_ROOT"], !path.isEmpty {
-            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
-        }
-        if let path = environment["ELVORA_VICTORY_SCRIPT"], !path.isEmpty {
-            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
-        }
-        roots.append(userCheckout)
-        return roots.map { $0.appendingPathComponent("setup.sh") }
-            .first { fileManager.isExecutableFile(atPath: $0.path) }
+        let home = fileManager.homeDirectoryForCurrentUser
+        guard let raw = try? RustBackend.jsonCommand("vx-setup-script", payload: [
+            "environment": environment,
+            "externalCheckout": userCheckout.path,
+            "home": home.path,
+        ]),
+        let object = raw as? [String: Any],
+        let path = object["path"] as? String else { return nil }
+        return URL(fileURLWithPath: path)
     }
 
     /// Builds the plan without launching anything. `script`, `log`, `lock` and `quit` exist for
@@ -590,248 +513,154 @@ public enum VXPlay {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
         let externalCheckout = externalCheckout ?? userCheckout
-        let root = try resolveRoot(environment: environment, explicitScript: script,
-                                   externalCheckout: externalCheckout, fileManager: manager)
-        let script = script ?? root.appendingPathComponent("tools/macos/victory.sh")
-        guard manager.isExecutableFile(atPath: script.path) else {
-            throw Failure("The VIctory runtime is not set up",
-                          "\(script.path) is missing or not executable. Run ./setup.sh in \(root.path).")
-        }
-        let wine = try resolveWine(root: root, environment: environment, home: home, fileManager: manager)
-        try checkD3DMetal(wine: wine, root: root, fileManager: manager)
-        let host = resolvedHost(wine: wine, environment: environment, fileManager: manager) ?? "d3d12"
-        let runtime = VXRuntimeManager.inspect(root: root,
-                                               expectedHost: host,
-                                               expectedDiagnostics: environment["VICTORY_DIAGNOSTICS"] == "1",
-                                               fileManager: manager)
-
-        guard manager.isReadableFile(atPath: executable.path) else {
-            throw Failure("The Xbox title cannot be read",
-                          "The executable at \(executable.path) is missing or not readable.")
-        }
-        let gameFolder = executable.deletingLastPathComponent()
-        guard isOutside(executable, root) else {
-            throw Failure("The game folder is inside the runtime checkout",
-                          "Move the dump outside \(root.path); the runtime refuses paths below its own repository.")
-        }
-        let victory = root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
-        guard manager.isExecutableFile(atPath: victory.path) else {
-            throw Failure("The VIctory runtime is not built",
-                          "victory.exe is missing at \(victory.path). Run ./setup.sh in \(root.path).")
-        }
-        let startup = gameFolder.appendingPathComponent("appdata0.rpf")
-        guard manager.fileExists(atPath: startup.path) else {
-            let nested = gameFolder.appendingPathComponent("Game/appdata0.rpf")
-            let hint = manager.fileExists(atPath: nested.path)
-                ? "appdata0.rpf is nested at \(nested.path). VIctory needs every package's files directly beside the executable; use a flat staging folder or move them up."
-                : "appdata0.rpf is missing beside \(executable.path)."
-            throw Failure("The game packages are not flat", hint)
-        }
-
-        var environment = environment
-        environment["WINE"] = wine.path
-        environment["PATH"] = augmentedPath(environment["PATH"], home: home.path)
-        if environment["WINEPREFIX"]?.isEmpty != false {
-            environment["WINEPREFIX"] = root.appendingPathComponent("target/wineprefix-play").path
-        }
-        environment["VICTORY_GAME_DIR"] = gameFolder.path
-        environment["VICTORY_RUNTIME_MANIFEST"] = VXRuntimeManager.manifestURL(root: root).path
-        let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
-        let profile = try resolveProfile(profile ?? environment["VICTORY_SET"], root: root, memory: memory,
-                                         fileManager: manager)
-        environment["VICTORY_SET"] = profile
-        let console = console ?? (memory < UInt64(32) * 1024 * 1024 * 1024 ? "series-s" : "series-x")
-        let mode: PerformanceMode
-        if lever != nil {
-            // A single-lever run is a candidate-side experiment; the caller cannot accidentally
-            // launch the checkout side and believe the lever was applied.
-            mode = .optimised
-        } else if let raw = environment["VX_PERFORMANCE_MODE"], !raw.isEmpty {
-            guard let parsed = PerformanceMode(rawValue: raw) else {
-                throw Failure("No such VORTEX performance mode",
-                              "VX_PERFORMANCE_MODE is optimised or checkout, not \(raw).")
-            }
-            mode = parsed
-        } else if let stored = tuning.mode, let parsed = PerformanceMode(rawValue: stored) {
-            // The panel's persisted side, so the user can alternate checkout and optimised for
-            // the five-run A/B without editing the environment. The environment still wins.
-            mode = parsed
-        } else {
-            // GTA VI on 8 GB cannot hold the checkout's texture profile through the world load;
-            // use the documented memory ladder there. Every other launch and every explicit
-            // checkout choice keeps the untouched baseline for a comparable A/B.
-            mode = defaultPerformanceMode(titleID: titleID, memory: memory)
-        }
-        // GTA VI's normal optimised launch always uses the measured low-detail set. Checkout
-        // stays the untouched A/B baseline, and a selected single lever is not mixed with it.
-        let lowDetail = lowDetailEnabled(mode: mode, titleID: titleID, state: tuning,
-                                         environment: environment, lever: lever)
-        var performance = try applyPerformance(profile: profile, console: console, memory: memory,
-                                               wine: wine, environment: &environment, mode: mode,
-                                               state: tuning, lowDetail: lowDetail,
-                                               fileManager: manager, lever: lever)
-        // The selected runtime was verified against the same host before it was chosen. Only a
-        // verified record may hand victory.sh the skip-build and target-directory switches.
-        environment.removeValue(forKey: VXPlay.runtimeSkipBuildKey)
-        environment.removeValue(forKey: "VICTORY_RUNTIME_TARGET_DIR")
-        for (key, value) in VXRuntimeManager.environment(for: runtime) {
-            environment[key] = value
-        }
-        let sourceURL = source ?? executable
-        let cache: VXCacheState
-        if let cacheContext {
-            cache = cacheContext
-        } else {
-            let wineRoot = wine.deletingLastPathComponent().deletingLastPathComponent()
-            let metal = wineRoot.appendingPathComponent("lib/external/D3DMetal.framework")
-            let metalVersion = d3dMetalVersion(metal, fileManager: manager) ?? "unknown"
-            let profileFile = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
-            cache = try VXCacheState.make(titleID: titleID,
-                                            build: build,
-                                            source: sourceURL,
-                                            runtime: victory,
-                                            runtimeHash: runtime.verifiedExecutableSHA256,
-                                            host: performance.host,
-                                            d3dMetalVersion: metalVersion,
-                                            profile: profileFile,
-                                            home: home)
-        }
-        // A launch that asks for a key file gets one before the title starts. The runtime reads
-        // its Windows path, so the environment carries the Z: form while this process writes the
-        // Mac file. A caller's own VICTORY_KEYS_FILE wins: its keys are not ours to append to.
-        var keyFile = accountKeys
-        if keyFile != nil, let existing = environment["VICTORY_KEYS_FILE"], !existing.isEmpty {
-            keyFile = nil
-        }
-        if let keyFile {
-            environment["VICTORY_KEYS_FILE"] = windowsPath(keyFile)
-        }
-        // The runtime's cache is app-owned and outside the Wine prefix. The data directory is
-        // intentionally untouched: saves and profiles stay where the runtime put them.
-        //
-        // Fault tracking reads `<cache>/wide` lists, but `victory.sh` deliberately skips making
-        // them when `VICTORY_CACHE_DIR` is set. A pre-identity prefix normally has them; copy them
-        // in. If none exist yet, leave the cache directory unset for this run so the runtime's own
-        // script can seed the prefix, and try again on the next planning pass.
-        var cacheApplied = true
-        let profileFile = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
-        if let prefixPath = environment["WINEPREFIX"] {
-            let prefix = URL(fileURLWithPath: prefixPath)
-            if VXLaunchEnvironment.faultTrackingEnabled(profile: profileFile, environment: environment,
-                                                         fileManager: manager),
-               VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL, fileManager: manager) == 0 {
-                VXLaunchEnvironment.migrateWideLists(prefix: prefix,
-                                                     to: cache.layout.cacheURL,
-                                                     fileManager: manager)
-                cacheApplied = VXLaunchEnvironment.wideListCount(in: cache.layout.cacheURL,
-                                                                 fileManager: manager) > 0
-            }
-            // The prefix's earlier real runs also hold the title's early-pipeline selection.
-            // Copy it once (merging, never replacing the prefix) so a new identity cache does
-            // not start with an empty selection.
-            VXLaunchEnvironment.migratePipelineHistory(prefix: prefix,
-                                                       to: cache.layout.cacheURL,
-                                                       fileManager: manager)
-        }
-        if cacheApplied {
-            VXLaunchEnvironment.apply(cache, to: &environment)
-        } else {
-            // Do not leave an inherited path that would trigger the same skipped bootstrap.
-            environment.removeValue(forKey: "VICTORY_CACHE_DIR")
-        }
-        try VXLaunchEnvironment.validate(cache, environment: environment)
-
-        // Pipeline-ahead is only a prepared launch feature. Every path runs the decision; a
-        // caller may bypass the decision with `requirePreparedPipelineAhead: false`, but the
-        // cleanup below still strips the switch unless the decision is `.enabled`.
-        var pipelineAhead = VXPipelineAheadDecision.notRequested()
-        let aheadRequested = environment["VICTORY_PIPELINE_AHEAD"] == "1"
-        if aheadRequested && mode == .optimised && requirePreparedPipelineAhead {
-            let modeString = mode.rawValue + (performance.tuning.lowDetail ? "-lowdetail" : "")
-            let manifest = try? manifestStore.load(titleID: cache.identity.titleID,
-                                                   identity: cache.identity.digest,
-                                                   mode: modeString)
-            let warm = manifest.flatMap { current in
-                (try? warmStore.load())?.result(for: current)
-            }
-            let report = VXCache.report(cache: cache.layout.cacheURL,
-                                        driver: cache.layout.driverCacheURL,
-                                        runtimeFingerprint: warm?.runtimeFingerprint,
-                                        log: log)
-            let mapped = report.libraryMapped
-            pipelineAhead = VXPipelineAheadPolicy.decide(requested: true,
-                                                         cacheApplied: cacheApplied,
-                                                         manifest: manifest,
-                                                         warm: warm,
-                                                         cacheReport: report,
-                                                         mode: modeString,
-                                                         cacheURL: cacheApplied ? cache.layout.cacheURL : nil,
-                                                         libraryMapped: mapped)
-        } else if aheadRequested && mode == .checkout {
-            pipelineAhead = .notApplicable("the checkout side leaves the runtime profile untouched")
-        } else if environment["VICTORY_PIPELINE_AHEAD"] == "0" {
-            pipelineAhead = .disabled("explicitly disabled by VICTORY_PIPELINE_AHEAD=0")
-        } else if aheadRequested {
-            pipelineAhead = .notApplicable("this plan did not require a prepared cache")
-        }
-        // Only an enabled decision may carry the switch to the runtime. Checkout plans, direct
-        // `plan` callers and a failed gate must not leave an ungated `VICTORY_PIPELINE_AHEAD=1`
-        // behind: the runtime would then compile ahead without the prepared-cache check, the
-        // bounded queue or the pause-file control. An explicit `=0` is kept as the user's
-        // disable signal; every other non-enabled path strips the ahead switches.
-        if pipelineAhead.enabled {
-            for (key, value) in pipelineAhead.environment { environment[key] = value }
-            performance = performance.withPipelineAhead(true)
-        } else {
-            if environment["VICTORY_PIPELINE_AHEAD"] == "0" {
-                environment["VICTORY_PIPELINE_AHEAD"] = "0"
-            } else {
-                environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD")
-            }
-            environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_MAX")
-            environment.removeValue(forKey: "VICTORY_PIPELINE_AHEAD_PAUSE_FILE")
-            performance = performance.withPipelineAhead(false)
-        }
-        let quit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
-        environment["VICTORY_QUIT_FILE"] = quit.path
-        // The runtime writes its pipeline book only when this is exactly "1". An inherited value
-        // from the caller must not turn every ordinary launch into a recording run.
-        if recordPipelines {
-            environment["VICTORY_PIPELINE_BOOK"] = "1"
-        } else {
-            environment.removeValue(forKey: "VICTORY_PIPELINE_BOOK")
-        }
-
-        let log = log ?? home
+        let plannedLog = log ?? home
             .appendingPathComponent("Library/Logs/Elvora/Victory/run-\(UUID().uuidString).log")
-        let lock = lock ?? home
+        let plannedQuit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
+        let plannedLock = lock ?? home
             .appendingPathComponent("Library/Application Support/Elvora/victory-run.lock")
+        let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
+        let tuningObject: [String: Any] = [
+            "gpuBudgetMB": tuning.gpuBudgetMB.map { NSNumber(value: $0) } ?? NSNull(),
+            "renderScale": tuning.renderScale.map { NSNumber(value: $0) } ?? NSNull(),
+            "mode": tuning.mode ?? NSNull(),
+            "lowDetail": tuning.lowDetail,
+            "ceilingProbe": tuning.ceilingProbe,
+            "pipelineAheadEnabled": tuning.pipelineAheadEnabled,
+            "selectedLever": tuning.selectedLever?.rawValue ?? NSNull(),
+            "ramLow": tuning.ramLow.map { NSNumber(value: $0) } ?? NSNull(),
+            "ramFree": tuning.ramFree.map { NSNumber(value: $0) } ?? NSNull(),
+            "warmupFrames": NSNumber(value: tuning.warmupFrames),
+        ]
+        let cacheObject: Any = cacheContext.map { VXCacheState.encodedObject($0) } ?? NSNull()
+        let payload: [String: Any] = [
+            "executable": executable.path,
+            "environment": environment,
+            "script": script?.path ?? NSNull(),
+            "log": plannedLog.path,
+            "lock": plannedLock.path,
+            "quit": plannedQuit.path,
+            "profile": profile ?? NSNull(),
+            "console": console ?? NSNull(),
+            "physicalMemory": NSNumber(value: memory),
+            "home": home.path,
+            "tuning": tuningObject,
+            "titleID": titleID ?? NSNull(),
+            "source": source?.path ?? NSNull(),
+            "build": build ?? NSNull(),
+            "cacheContext": cacheObject,
+            "recordPipelines": recordPipelines,
+            "accountKeys": accountKeys?.path ?? NSNull(),
+            "lever": lever?.rawValue ?? NSNull(),
+            "requirePreparedPipelineAhead": requirePreparedPipelineAhead,
+            "manifestStoreRoot": manifestStore.root.path,
+            "warmStoreFolder": warmStore.folder.path,
+            "externalCheckout": externalCheckout.path,
+            "driverCacheURL": NSNull(),
+        ]
+        let result: [String: Any]
+        do {
+            let raw = try RustBackend.jsonCommand("vx-launch-plan", payload: payload)
+            guard let object = raw as? [String: Any] else {
+                throw Failure("VORTEX launch planning failed",
+                              "The Rust VORTEX backend returned an invalid launch plan.")
+            }
+            result = object
+        } catch let failure as RustBackend.JSONCommandFailure {
+            if failure.object["error"] as? String == "failure" {
+                throw Failure(failure.object["title"] as? String ?? "VORTEX launch planning failed",
+                              failure.object["message"] as? String ?? "The Rust VORTEX backend could not plan this launch.")
+            }
+            if failure.object["error"] as? String == "cacheIdentity" {
+                let path = failure.object["path"] as? String ?? ""
+                switch failure.object["kind"] as? String {
+                case "missingTitle": throw VXCacheIdentityError.missingTitle
+                case "unreadable": throw VXCacheIdentityError.unreadable(path)
+                case "notAFile": throw VXCacheIdentityError.notAFile(path)
+                default: break
+                }
+            }
+            throw Failure("VORTEX launch planning failed",
+                          "The Rust VORTEX backend could not plan this launch.")
+        }
+        func url(_ key: String) -> URL? {
+            (result[key] as? String).map { URL(fileURLWithPath: $0) }
+        }
+        guard let root = url("root"), let plannedScript = url("script"), let wine = url("wine"),
+              let game = url("game"), let arguments = result["arguments"] as? [String],
+              let rawEnvironment = result["environment"] as? [String: Any],
+              let workingDirectory = url("workingDirectory"),
+              let plannedLogURL = url("log"), let quitFile = url("quitFile"),
+              let lockFile = url("lockFile"),
+              let plannedProfile = result["profile"] as? String,
+              let plannedConsole = result["console"] as? String,
+              let performanceObject = result["performance"] as? [String: Any],
+              let performance = Self.performance(from: performanceObject),
+              let plannedTitleID = result["titleID"] as? String,
+              let plannedSource = url("source"),
+              let cache = VXCacheState.decode(result["cache"]),
+              let cacheApplied = result["cacheApplied"] as? Bool,
+              let plannedRecordPipelines = result["recordPipelines"] as? Bool,
+              let runtimePrebuilt = result["runtimePrebuilt"] as? Bool,
+              let runtimeDetail = result["runtimeDetail"] as? String,
+              let pipelineObject = result["pipelineAhead"] as? [String: Any],
+              let pipelineAhead = Self.pipelineAhead(from: pipelineObject) else {
+            throw Failure("VORTEX launch planning failed",
+                          "The Rust VORTEX backend returned an incomplete launch plan.")
+        }
+        let plannedEnvironment = rawEnvironment.compactMapValues { $0 as? String }
+        let plannedKeys = (result["accountKeys"] as? String).map { URL(fileURLWithPath: $0) }
+        return Plan(root: root, script: plannedScript, wine: wine, game: game,
+                    arguments: arguments, environment: plannedEnvironment,
+                    workingDirectory: workingDirectory, log: plannedLogURL, quitFile: quitFile,
+                    lockFile: lockFile, profile: plannedProfile, console: plannedConsole,
+                    performance: performance, runToken: UUID().uuidString,
+                    titleID: titleID ?? plannedTitleID, scene: scene,
+                    warmupFrames: tuning.warmupFrames, source: plannedSource, cache: cache,
+                    cacheApplied: cacheApplied, recordPipelines: plannedRecordPipelines,
+                    accountKeys: plannedKeys, runtimePrebuilt: runtimePrebuilt,
+                    runtimeDetail: runtimeDetail, pipelineAhead: pipelineAhead)
+    }
 
-        return Plan(root: root,
-                    script: script,
-                    wine: wine,
-                    game: executable,
-                    arguments: ["run", windowsPath(executable), "--console", console, "--execute"],
-                    environment: environment,
-                    workingDirectory: root,
-                    log: log,
-                    quitFile: quit,
-                    lockFile: lock,
-                    profile: profile,
-                    console: console,
-                    performance: performance,
-                    runToken: UUID().uuidString,
-                    titleID: titleID ?? cache.identity.titleID,
-                    scene: scene,
-                    warmupFrames: tuning.warmupFrames,
-                    source: sourceURL,
-                    cache: cache,
-                    cacheApplied: cacheApplied,
-                    recordPipelines: recordPipelines,
-                    accountKeys: keyFile,
-                    runtimePrebuilt: runtime.isReady,
-                    runtimeDetail: runtime.detail,
-                    pipelineAhead: pipelineAhead)
+    private static func performance(from object: [String: Any]) -> Performance? {
+        guard let memoryGB = (object["memoryGB"] as? NSNumber)?.intValue,
+              let profile = object["profile"] as? String,
+              let console = object["console"] as? String,
+              let host = object["host"] as? String,
+              let gpuBudgetMB = (object["gpuBudgetMB"] as? NSNumber)?.intValue,
+              let memorySaver = object["memorySaver"] as? Bool,
+              let modeRaw = object["mode"] as? String,
+              let mode = PerformanceMode(rawValue: modeRaw),
+              let ceilingProbe = object["ceilingProbe"] as? Bool,
+              let tuningObject = object["tuning"] as? [String: Any] else { return nil }
+        return Performance(memoryGB: memoryGB, profile: profile, console: console, host: host,
+                           gpuBudgetMB: gpuBudgetMB, memorySaver: memorySaver, mode: mode,
+                           ceilingProbe: ceilingProbe, tuning: tuning(from: tuningObject))
+    }
+
+    private static func tuning(from object: [String: Any]) -> VXTuning {
+        let lever = (object["lever"] as? String).flatMap(VXMemoryLever.init(rawValue:))
+        return VXTuning(textureHeapMB: (object["textureHeapMB"] as? NSNumber)?.intValue,
+                        textureHeapSpare: (object["textureHeapSpare"] as? NSNumber)?.intValue,
+                        idleReleaseSeconds: (object["idleReleaseSeconds"] as? NSNumber)?.intValue,
+                        shaderArena420MiB: object["shaderArena420MiB"] as? Bool ?? false,
+                        writtenCache: object["writtenCache"] as? Bool ?? false,
+                        pipelineAhead: object["pipelineAhead"] as? Bool ?? false,
+                        renderScale: (object["renderScale"] as? NSNumber)?.doubleValue,
+                        lowDetail: object["lowDetail"] as? Bool ?? false,
+                        ramLow: (object["ramLow"] as? NSNumber)?.doubleValue,
+                        ramFree: (object["ramFree"] as? NSNumber)?.doubleValue,
+                        lever: lever)
+    }
+
+    private static func pipelineAhead(from object: [String: Any]) -> VXPipelineAheadDecision? {
+        guard let statusRaw = object["status"] as? String,
+              let status = VXPipelineAheadDecision.Status(rawValue: statusRaw),
+              let reason = object["reason"] as? String else { return nil }
+        let queueLimit = (object["queueLimit"] as? NSNumber)?.intValue ?? VXPipelineAheadPolicy.queueLimit
+        let pauseFile = (object["pauseFile"] as? String).map { URL(fileURLWithPath: $0) }
+        let environment = (object["environment"] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
+        return VXPipelineAheadDecision(status: status, reason: reason, queueLimit: queueLimit,
+                                       pauseFile: pauseFile, environment: environment)
     }
 
     /// The only way to prepare a Play: the dump is staged, then readiness and the plan are built
@@ -1040,261 +869,6 @@ public enum VXPlay {
             }
         }
         return found.max { $0.1 < $1.1 }?.0
-    }
-
-    // MARK: Paths and prerequisites
-
-    private static func resolveRoot(environment: [String: String],
-                                    explicitScript: URL?,
-                                    externalCheckout: URL,
-                                    fileManager: FileManager) throws -> URL {
-        if let explicitScript {
-            let root = explicitScript.deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-            guard fileManager.fileExists(atPath: root.path) else {
-                throw Failure("The VIctory runtime is not set up", "The checkout at \(root.path) does not exist.")
-            }
-            return root
-        }
-        var roots: [URL] = []
-        if let path = environment["VICTORY_ROOT"] ?? environment["ELVORA_VICTORY_ROOT"], !path.isEmpty {
-            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
-        }
-        if let path = environment["ELVORA_VICTORY_SCRIPT"], !path.isEmpty {
-            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
-        }
-        roots.append(externalCheckout)
-        for root in roots where fileManager.isExecutableFile(atPath: root.appendingPathComponent("tools/macos/victory.sh").path) {
-            return root
-        }
-        if let first = roots.first {
-            throw Failure("The VIctory runtime is not set up",
-                          "No tools/macos/victory.sh was found under \(first.path). Run ./setup.sh there, or set VICTORY_ROOT.")
-        }
-        throw Failure("The VIctory runtime is not set up", "No VIctory checkout was found. Set VICTORY_ROOT.")
-    }
-
-    private static func resolveWine(root: URL,
-                                    environment: [String: String],
-                                    home: URL,
-                                    fileManager: FileManager) throws -> URL {
-        if let explicit = environment["WINE"], !explicit.isEmpty {
-            let url = URL(fileURLWithPath: (explicit as NSString).expandingTildeInPath)
-            guard fileManager.isExecutableFile(atPath: url.path) else {
-                throw Failure("The Wine executable was not found",
-                              "WINE names \(url.path), but it is not executable. Clear WINE to use VIctory's own Wine.")
-            }
-            return url
-        }
-        let cache = home.appendingPathComponent("Library/Caches/victory-macos/target/wine-cx/bin/wine")
-        let candidates = [root.appendingPathComponent("target/wine-cx/bin/wine"), cache]
-        guard let wine = candidates.first(where: { fileManager.isExecutableFile(atPath: $0.path) }) else {
-            throw Failure("The runtime's Wine is not built",
-                          "Run ./setup.sh in \(root.path).")
-        }
-        return wine
-    }
-
-    private static func checkD3DMetal(wine: URL, root: URL, fileManager: FileManager) throws {
-        let wineRoot = wine.deletingLastPathComponent().deletingLastPathComponent()
-        let metal = wineRoot.appendingPathComponent("lib/external/D3DMetal.framework")
-        guard fileManager.fileExists(atPath: metal.path) else {
-            throw Failure("D3DMetal is missing",
-                          "Install Apple's Game Porting Toolkit 4.0 beta 3 or newer and re-run ./setup.sh in \(root.path). "
-                          + "Expected \(metal.path).")
-        }
-        guard let version = d3dMetalVersion(metal, fileManager: fileManager), supportsD3DMetal(version) else {
-            throw Failure("D3DMetal is incomplete",
-                          "\(metal.path) must contain D3DMetal 4.0 beta 3 or newer with its Info.plist and binary. "
-                          + "Re-run ./setup.sh in \(root.path) after installing Apple's current Game Porting Toolkit.")
-        }
-    }
-
-    private static func d3dMetalVersion(_ framework: URL, fileManager: FileManager) -> String? {
-        let candidates = [framework.appendingPathComponent("Versions/A/Resources/Info.plist"),
-                          framework.appendingPathComponent("Contents/Info.plist"),
-                          framework.appendingPathComponent("Resources/Info.plist")]
-        for plist in candidates {
-            guard let data = try? Data(contentsOf: plist),
-                  let object = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                  let version = object["CFBundleShortVersionString"] as? String else { continue }
-            let binary = framework.appendingPathComponent("Versions/A/D3DMetal")
-            let top = framework.appendingPathComponent("D3DMetal")
-            guard fileManager.isExecutableFile(atPath: binary.path) || fileManager.isExecutableFile(atPath: top.path) else {
-                return nil
-            }
-            return version
-        }
-        return nil
-    }
-
-    private static func supportsD3DMetal(_ version: String) -> Bool {
-        let lower = version.lowercased()
-        let numbers = lower.split(separator: "b").first?.split(separator: ".").compactMap { Int($0) } ?? []
-        guard let major = numbers.first else { return false }
-        if major != 4 { return major > 4 }
-        let minor = numbers.dropFirst().first ?? 0
-        if minor > 0 { return true }
-        guard let bIndex = lower.firstIndex(of: "b") else { return true }
-        return (Int(lower[lower.index(after: bIndex)...].prefix { $0.isNumber }) ?? 0) >= 3
-    }
-
-    /// The effective low-detail policy for one launch. GTA VI's normal optimised launch always
-    /// uses the measured set; checkout stays the untouched A/B baseline, and a selected single
-    /// lever is not mixed with it. Other titles opt in through the toggle or `VX_LOW_DETAIL=1`.
-    private static func lowDetailEnabled(mode: PerformanceMode, titleID: String?,
-                                         state: VXTuningState, environment: [String: String],
-                                         lever: VXMemoryLever?) -> Bool {
-        guard mode == .optimised else { return false }
-        let forced = selectsOnlyPlayer(titleID: titleID)
-            && lever == nil && state.selectedLever == nil
-        return forced || state.lowDetail || environment["VX_LOW_DETAIL"] == "1"
-    }
-
-    /// Applies the launcher's performance profile as environment variables. The checkout's own
-    /// set remains the base; values already in the caller's environment win. The GPU budget is a
-    /// conservative cap for the host GPU heaps, not a measured prediction for the title.
-    private static func applyPerformance(profile: String, console: String, memory: UInt64,
-                                         wine: URL, environment: inout [String: String],
-                                         mode: PerformanceMode, state: VXTuningState,
-                                         lowDetail: Bool,
-                                         fileManager: FileManager,
-                                         lever: VXMemoryLever? = nil) throws -> Performance {
-        let memoryGB = max(1, Int(memory / (1 << 30)))
-        let host: String
-        if let resolved = resolvedHost(wine: wine, environment: environment, fileManager: fileManager) {
-            host = resolved
-        } else {
-            let requested = environment["VICTORY_HOST"]?.trimmingCharacters(in: .whitespaces) ?? ""
-            throw Failure("No such VORTEX GPU host",
-                          "VICTORY_HOST is metal or d3d12, not \(requested).")
-        }
-
-        func setIfUnset(_ key: String, _ value: String) {
-            if environment[key]?.trimmingCharacters(in: .whitespaces).isEmpty != false {
-                environment[key] = value
-            }
-        }
-
-        let automaticBudget: Int = {
-            let fraction: Double
-            switch memoryGB {
-            case ...16: fraction = 0.30
-            case 17...32: fraction = 0.35
-            default: fraction = 0.40
-            }
-            let raw = Int(Double(memoryGB) * 1024 * fraction)
-            // Round up to a whole 512 MiB so the cap does not sit just below a useful heap size,
-            // and never start below the floor 2,048 MB is documented to fail.
-            return min(49_152, max(VXGPUBudgetLadder.floor, ((raw + 511) / 512) * 512))
-        }()
-        if mode == .checkout {
-            // The baseline side of a VORTEX A/B: leave every checkout value untouched.
-            return Performance(memoryGB: memoryGB, profile: "checkout-default", console: console, host: host,
-                               gpuBudgetMB: 0, memorySaver: false, mode: mode, ceilingProbe: false,
-                               tuning: .baseline)
-        }
-        let requestedBudget = environment["VICTORY_GPU_BUDGET_MB"].flatMap { Int($0) }
-        // The caller's own budget wins, then the ladder the watchdog persisted, then the memory
-        // fraction. The ladder only ever moves one documented rung at a time.
-        // 2,048 MB is documented to stop this title, so neither a stored budget from an older
-        // build nor an environment override may launch below the ladder's floor.
-        let gpuBudget = requestedBudget.map { max(VXGPUBudgetLadder.floor, min(49_152, $0)) }
-            ?? state.gpuBudgetMB.map { max(VXGPUBudgetLadder.floor, min(49_152, $0)) }
-            ?? automaticBudget
-        environment["VICTORY_GPU_BUDGET_MB"] = String(gpuBudget)
-        setIfUnset("VICTORY_HOST", host)
-
-        // CPU-side switches measured by the runtime's testers (m5pro/24gb sets): Wine sync on
-        // Mach semaphores, title queues on a submit thread, and cheaper heap sync/list walks.
-        setIfUnset("WINEMSYNC", "1")
-        setIfUnset("VICTORY_ASYNC_SUBMIT", "1")
-        setIfUnset("VICTORY_QUICK_SYNC", "1")
-        setIfUnset("VICTORY_DISJOINT_SPANS", "1")
-        setIfUnset("VICTORY_CENSUS_FAST", "1")
-
-        // On the Macs where the runtime has run out of memory, give host textures back sooner
-        // and step over the world-load pool trap. The upscaler is the documented workaround for
-        // 16 GB Macs that otherwise stop on the FSR4 size check.
-        let memorySaver = memoryGB <= 24
-        if memorySaver {
-            setIfUnset("VICTORY_STEP_OVER", "pool")
-            if memoryGB <= 16 { setIfUnset("VICTORY_UPSCALER", "6") }
-        }
-
-        // The 8 GB ladder: smaller texture heaps that empty whole, no empty heap kept, unused
-        // host copies given up after 30 s, the 420 MiB shader arena, the written-pipeline cache
-        // and pipelines started when set. A value the caller set wins over every one of these.
-        let tuning = VXTuning.automatic(memoryGB: memoryGB, state: state,
-                                        lowDetail: lowDetail, lever: lever)
-        for (key, value) in tuning.environment { setIfUnset(key, value) }
-        // A one-run diagnostic: no host draws, so the title's own CPU work is the whole frame.
-        if state.ceilingProbe { setIfUnset("VICTORY_NO_DRAWS", "1") }
-
-        return Performance(memoryGB: memoryGB, profile: profile, console: console, host: host,
-                           gpuBudgetMB: gpuBudget, memorySaver: memorySaver, mode: mode,
-                           ceilingProbe: state.ceilingProbe, tuning: tuning)
-    }
-
-    /// VIctory's own D3D12/DXGI host needs these Wine DLLs; without them the default D3DMetal
-    /// path is the GPU path and no extra switch is set.
-    private static func supportsMetalHost(wine: URL, fileManager: FileManager) -> Bool {
-        let dlls = wine.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("lib/wine/x86_64-windows")
-        return ["winemetal.dll", "victorymsc.dll"]
-            .allSatisfy { fileManager.fileExists(atPath: dlls.appendingPathComponent($0).path) }
-    }
-
-    /// The one host decision used by both `plan` and `readiness`: an explicit valid host wins,
-    /// otherwise the Wine DLLs decide. Nil means the caller named an invalid host.
-    private static func resolvedHost(wine: URL, environment: [String: String],
-                                     fileManager: FileManager) -> String? {
-        let requested = environment["VICTORY_HOST"]?.trimmingCharacters(in: .whitespaces) ?? ""
-        if !requested.isEmpty {
-            return requested == "metal" || requested == "d3d12" ? requested : nil
-        }
-        return supportsMetalHost(wine: wine, fileManager: fileManager) ? "metal" : "d3d12"
-    }
-
-    private static func resolveProfile(_ requested: String?, root: URL, memory: UInt64?,
-                                       fileManager: FileManager) throws -> String {
-        let profile: String
-        if let requested, !requested.isEmpty {
-            profile = requested
-        } else {
-            let gb = (memory ?? ProcessInfo.processInfo.physicalMemory) / (1 << 30)
-            switch gb {
-            case 32...: profile = "m1max"
-            case 24..<32: profile = "24gb"
-            default: profile = "16gb"
-            }
-        }
-        let file = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
-        guard fileManager.fileExists(atPath: file.path) else {
-            throw Failure("No such VORTEX profile",
-                          "VICTORY_SET=\(profile) has no tools/macos/sets/\(profile).txt. The sets are: "
-                          + supportedProfiles.joined(separator: ", ") + ".")
-        }
-        return profile
-    }
-
-    private static func isOutside(_ url: URL, _ root: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        let prefix = root.standardizedFileURL.path + "/"
-        return !path.hasPrefix(prefix)
-    }
-
-    private static func windowsPath(_ url: URL) -> String {
-        "Z:" + url.standardizedFileURL.path.replacingOccurrences(of: "/", with: "\\")
-    }
-
-    private static func augmentedPath(_ path: String?, home: String) -> String {
-        let common = ["\(home)/.cargo/bin", "/opt/homebrew/opt/rustup/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-        var parts = (path ?? "").split(separator: ":").map(String.init)
-        for entry in common where !parts.contains(entry) { parts.insert(entry, at: 0) }
-        return parts.joined(separator: ":")
     }
 
     // MARK: Lock and log

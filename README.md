@@ -215,6 +215,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
 | [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | VORTEX identity, the comparison with the external VIctory runtime, and evidence-based improvements for both layers |
 | [elvora-launcher/rust/titles/openroad/README.md](elvora-launcher/rust/titles/openroad/README.md) | Elvora: Open Road: controls, headless rendering, PNG output and the original Rust title layout |
+| [docs/releases/0.12.0-rc.1.md](docs/releases/0.12.0-rc.1.md) | 0.12.0-rc.1 release notes: expanded VORTEX Rust ownership, persisted prebuild store, VODKA-inspired slow report-window diagnostics, safe cache-layout fallback, and an Open Road Clippy/MSRV cleanup |
 | [docs/releases/0.11.0-rc.1.md](docs/releases/0.11.0-rc.1.md) | 0.11.0-rc.1 release notes: Rust backend and VORTEX crate migration, pure-Rust ATRAC9 theme songs, removal of the vendored VIctory tree and bridge, and ARCANE's Metal window presenter |
 | [docs/releases/0.10.0-rc.1.md](docs/releases/0.10.0-rc.1.md) | 0.10.0-rc.1 release notes: Elvora: Open Road as the built-in Rust showcase instead of the external Americas path, plus the pending ARCANE, KRYPTA and VORTEX changes |
 | [docs/releases/0.8.3.md](docs/releases/0.8.3.md) | 0.8.3 release notes: ARCANE's offscreen Metal render pass and VX's per-title cache identity and non-destructive quarantine |

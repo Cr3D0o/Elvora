@@ -184,7 +184,7 @@ public struct VXMemorySampler: Equatable, Sendable {
 public enum VXMemoryControl {
     /// One worker whenever the OS already says memory is scarce; two only when it is normal.
     public static func warmWorkers(pressureLevel: Int) -> Int {
-        VXWarmPolicy.workers(memoryPressure: pressureLevel >= VXMemoryTelemetry.defaultPressureEventLevel)
+        VXWarmPolicy.workers(pressureLevel: pressureLevel)
     }
 
     /// A warm stops at the first sample that crosses its explicit budget. The caller must keep the

@@ -85,6 +85,20 @@ public struct VXFrameSummary: Codable, Equatable, Sendable {
     /// Lines that looked like the runtime's frame report but did not carry the required core
     /// fields. They are counted and reported, never silently treated as absent evidence.
     public let unparsedFrameLines: Int
+    /// Slow report-window diagnostics in the spirit of VODKA's long-frame checks. The input is
+    /// the runtime's 5-second aggregate report window, so these count slow windows, never
+    /// per-frame hitches. Optional so evidence written before these fields still decodes.
+    public let slowWindowThresholdMS: Double?
+    public let slowWindowCount: Int?
+    public let slowWindowPercent: Double?
+    /// Longest consecutive sequence of measured windows at or above `slowWindowThresholdMS`.
+    public let longestSlowRunWindows: Int?
+    public let severeSlowWindowThresholdMS: Double?
+    public let severeSlowWindowCount: Int?
+    /// Median preparing and GPU times across the slow windows only; nil when none were slow
+    /// or when the older summary did not carry these diagnostics.
+    public let medianPreparingOnSlowWindowsMS: Double?
+    public let medianGPUOnSlowWindowsMS: Double?
 
     public var reportWindows: Int { frames }
     public var medianFPS: Double { medianFrameTimeMS > 0 ? 1_000 / medianFrameTimeMS : 0 }
@@ -99,6 +113,24 @@ public struct VXFrameSummary: Codable, Equatable, Sendable {
     /// but this is not a per-frame pacing measurement.
     public var frameTimeCVPercent: Double {
         meanFrameTimeMS > 0 ? frameTimeStdDevMS / meanFrameTimeMS * 100 : 0
+    }
+
+    /// Compact slow-window text for the panel and report. Nil for older evidence that predates
+    /// the diagnostics, so an old summary never claims zero slow windows.
+    public var slowWindowSummary: String? {
+        guard let threshold = slowWindowThresholdMS, let count = slowWindowCount,
+              let percent = slowWindowPercent, let severeThreshold = severeSlowWindowThresholdMS,
+              let severe = severeSlowWindowCount else { return nil }
+        var text = String(format: "slow report windows ≥%.0f ms: %d (%.1f%%) · ≥%.0f ms: %d",
+                          threshold, count, percent, severeThreshold, severe)
+        if let run = longestSlowRunWindows, run > 1 {
+            text += " · longest slow run \(run) windows"
+        }
+        if let preparing = medianPreparingOnSlowWindowsMS,
+           let gpu = medianGPUOnSlowWindowsMS {
+            text += String(format: " · slow-window prep %.1f ms / GPU %.1f ms", preparing, gpu)
+        }
+        return text
     }
 
     /// The same evidence as JSON fields, without the path or a recorded flag.
@@ -137,6 +169,14 @@ public struct VXFrameSummary: Codable, Equatable, Sendable {
         values["unparsed_frame_lines"] = unparsedFrameLines
         values["dropped_frames"] = NSNull()
         values["dropped_frames_basis"] = "the runtime reports dropped draws, not presented frames"
+        values["slow_window_threshold_ms"] = slowWindowThresholdMS ?? NSNull()
+        values["slow_window_count"] = slowWindowCount ?? NSNull()
+        values["slow_window_percent"] = slowWindowPercent ?? NSNull()
+        values["longest_slow_run_windows"] = longestSlowRunWindows ?? NSNull()
+        values["severe_slow_window_threshold_ms"] = severeSlowWindowThresholdMS ?? NSNull()
+        values["severe_slow_window_count"] = severeSlowWindowCount ?? NSNull()
+        values["median_preparing_on_slow_windows_ms"] = medianPreparingOnSlowWindowsMS ?? NSNull()
+        values["median_gpu_on_slow_windows_ms"] = medianGPUOnSlowWindowsMS ?? NSNull()
         return values
     }
 
@@ -157,6 +197,9 @@ public struct VXFrameSummary: Codable, Equatable, Sendable {
             text += String(format: " · dropped draws %.2f/frame", droppedPerFrameMedian)
         } else {
             text += " · dropped draws not reported"
+        }
+        if let slow = slowWindowSummary {
+            text += " · \(slow)"
         }
         return text
     }

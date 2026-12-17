@@ -8,6 +8,7 @@ use crate::font;
 use crate::sim::{
     car_corners, grid_coord, Beacon, BlockKind, Game, Rect, Vec2, BLOCKS, GRID, TILE, WORLD_SIZE,
 };
+use std::ops::{Add, Sub};
 
 const PI: f32 = std::f32::consts::PI;
 
@@ -718,7 +719,6 @@ fn draw_scene(canvas: &mut Canvas, game: &Game) {
         }
         draw_beacon(
             canvas,
-            beacon,
             Vec2::new(sx(beacon.pos.x), sy(beacon.pos.y)),
             index,
             Some(index) == target_index,
@@ -1024,7 +1024,6 @@ fn offset_poly(points: &[Vec2], offset: Vec2) -> Vec<Vec2> {
 
 fn draw_beacon(
     canvas: &mut Canvas,
-    beacon: &Beacon,
     screen: Vec2,
     index: usize,
     is_target: bool,
@@ -1080,7 +1079,6 @@ fn draw_beacon(
     let sparkle = Color::rgba(255, 246, 214, 135);
     canvas.fill_rect(screen.x - arm, screen.y - 0.5, arm * 2.0, 1.0, sparkle);
     canvas.fill_rect(screen.x - 0.5, screen.y - arm, 1.0, arm * 2.0, sparkle);
-    let _ = beacon;
 }
 
 fn draw_target_indicator(
@@ -1204,8 +1202,7 @@ fn draw_player_car(
     canvas.fill_polygon(&shadow, Color::rgba(3, 5, 11, 125));
 
     // Wheels peeking out at the four corners.
-    for corner_index in 0..4 {
-        let c = world_corners[corner_index];
+    for (corner_index, c) in world_corners.iter().enumerate() {
         let wheel_pos = Vec2::new(sx(c.x), sy(c.y)).sub(forward.scale(if corner_index < 2 {
             4.0
         } else {

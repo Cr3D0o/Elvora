@@ -1,4 +1,5 @@
 use crate::hash::{file_size_and_sha256, normalize_sha256, sha256_bytes, sha256_file, FileError};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -20,14 +21,17 @@ pub struct CacheIdentityRequest<'a> {
 
 /// The identity fields computed from the request. The digest is the cache path component; the
 /// individual fields explain why a cache is cold after a runtime, profile or host change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CacheIdentity {
+    #[serde(rename = "titleID")]
     pub title_id: String,
     pub build: String,
     pub game_bytes: i64,
     pub game_hash: String,
     pub runtime_hash: String,
     pub host: String,
+    #[serde(rename = "d3dMetalVersion")]
     pub d3d_metal_version: String,
     pub profile_hash: String,
     pub executable_name: String,
@@ -287,6 +291,183 @@ pub fn quarantine(
     }
     fs::rename(&source, &destination).map_err(|error| QuarantineError::Io(error.to_string()))?;
     Ok(Some(destination))
+}
+
+/// The app-owned layout for one cache identity. All paths are resolved here so Swift keeps
+/// only the value object and the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheLayout {
+    pub home: String,
+    #[serde(rename = "titleID")]
+    pub title_id: String,
+    #[serde(rename = "safeTitleID")]
+    pub safe_title_id: String,
+    pub title_root: String,
+    pub identity_root: String,
+    #[serde(rename = "cacheURL")]
+    pub cache_url: String,
+    pub quarantine_root: String,
+    #[serde(rename = "driverCacheURL")]
+    pub driver_cache_url: String,
+    pub windows_cache_path: String,
+}
+
+/// The identity and its placement, carried by the launcher plan and the panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheState {
+    pub identity: CacheIdentity,
+    pub layout: CacheLayout,
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn standardize_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    lexical_normalize(&absolute)
+}
+
+/// Resolves an existing path's symlinks. On macOS Foundation keeps the `/var`, `/tmp` and `/etc`
+/// spellings rather than exposing `/private/...`; strip that prefix to match the launcher.
+pub(crate) fn resolve_symlinks_path(path: &Path) -> PathBuf {
+    let standardized = standardize_absolute(path);
+    let Ok(canonical) = fs::canonicalize(&standardized) else {
+        return standardized;
+    };
+    let canonical_text = path_text(&canonical);
+    let original_text = path_text(&standardized);
+    if !original_text.starts_with("/private/") {
+        if let Some(stripped) = canonical_text.strip_prefix("/private") {
+            if stripped.starts_with('/') {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    canonical
+}
+
+pub(crate) fn standardize_path(path: &Path) -> PathBuf {
+    standardize_absolute(path)
+}
+
+fn darwin_user_cache_directory(fallback_home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // _CS_DARWIN_USER_CACHE_DIR is 65538 on macOS.
+        const CS_DARWIN_USER_CACHE_DIR: libc::c_int = 65538;
+        let size = unsafe { libc::confstr(CS_DARWIN_USER_CACHE_DIR, std::ptr::null_mut(), 0) };
+        if size > 0 {
+            let mut buffer = vec![0_u8; size];
+            let written = unsafe {
+                libc::confstr(
+                    CS_DARWIN_USER_CACHE_DIR,
+                    buffer.as_mut_ptr().cast::<libc::c_char>(),
+                    buffer.len(),
+                )
+            };
+            if written > 0 {
+                if let Ok(text) = std::str::from_utf8(&buffer[..written.saturating_sub(1)]) {
+                    if !text.is_empty() {
+                        return PathBuf::from(text);
+                    }
+                }
+            }
+        }
+    }
+    fallback_home.join("Library/Caches")
+}
+
+pub fn cache_layout(
+    home: &Path,
+    title_id: &str,
+    identity: &CacheIdentity,
+    driver_cache_override: Option<&str>,
+) -> CacheLayout {
+    let home_path = standardize_absolute(home);
+    let safe_title_id = safe_component(title_id);
+    let title_root = home_path
+        .join("Library/Caches/Elvora/Victory")
+        .join(&safe_title_id);
+    let identity_root = title_root.join(&identity.digest);
+    let cache_url = identity_root.join("cache");
+    let quarantine_root = title_root.join("quarantine");
+    let driver_cache = match driver_cache_override.filter(|value| !value.is_empty()) {
+        Some(value) => standardize_absolute(Path::new(value)),
+        None => darwin_user_cache_directory(&home_path)
+            .join("d3dm")
+            .join(&identity.executable_name),
+    };
+    let standardized_cache = standardize_absolute(&cache_url);
+    let windows_cache_path = format!("Z:{}", path_text(&standardized_cache).replace('/', "\\"));
+    CacheLayout {
+        home: path_text(&home_path),
+        title_id: title_id.to_owned(),
+        safe_title_id,
+        title_root: path_text(&title_root),
+        identity_root: path_text(&identity_root),
+        cache_url: path_text(&cache_url),
+        quarantine_root: path_text(&quarantine_root),
+        driver_cache_url: path_text(&driver_cache),
+        windows_cache_path,
+    }
+}
+
+/// Builds the cache state from the original game executable. The title falls back to the source
+/// folder name when the caller has no real identifier.
+#[allow(clippy::too_many_arguments)]
+pub fn cache_state(
+    title_id: Option<&str>,
+    build: Option<&str>,
+    source: &Path,
+    runtime: &Path,
+    runtime_hash: Option<&str>,
+    host: &str,
+    d3d_metal_version: Option<&str>,
+    profile: &Path,
+    executable_name: Option<&str>,
+    home: &Path,
+    driver_cache_override: Option<&str>,
+) -> Result<CacheState, CacheIdentityError> {
+    let resolved_source = resolve_symlinks_path(source);
+    let resolved_runtime = resolve_symlinks_path(runtime);
+    let resolved_profile = resolve_symlinks_path(profile);
+    let requested = title_id.unwrap_or("").trim().to_owned();
+    let fallback = resolved_source
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_owned();
+    let title = if requested.is_empty() {
+        if fallback.is_empty() {
+            "unknown".to_owned()
+        } else {
+            fallback
+        }
+    } else {
+        requested
+    };
+    let identity = compute_identity(&CacheIdentityRequest {
+        title_id: &title,
+        build,
+        game: &resolved_source,
+        runtime: &resolved_runtime,
+        runtime_hash,
+        host,
+        d3d_metal_version,
+        profile: &resolved_profile,
+        executable_name,
+    })?;
+    let layout = cache_layout(home, &title, &identity, driver_cache_override);
+    Ok(CacheState { identity, layout })
 }
 
 /// Formats Unix seconds as UTC `yyyyMMdd-HHmmss`, matching the launcher's quarantine stamp.

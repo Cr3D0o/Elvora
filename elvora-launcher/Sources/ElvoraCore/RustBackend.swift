@@ -19,6 +19,48 @@ public enum RustBackend {
         public init() {}
     }
 
+    /// A structured domain error returned as JSON on exit status 4.
+    public struct JSONCommandFailure: Error {
+        public let object: [String: Any]
+        public init(_ object: [String: Any]) { self.object = object }
+    }
+
+    /// Runs a JSON stdin/stdout command. Exit 0 returns the decoded JSON value; exit 4 returns
+    /// the backend's structured error object for the caller to map to its typed Swift error.
+    public static func jsonCommand(_ command: String, payload: [String: Any]) throws -> Any {
+        let input = try JSONSerialization.data(withJSONObject: payload, options: [])
+        let said = try run([command], input: input)
+        if said.status == 4 {
+            guard let object = (try? JSONSerialization.jsonObject(with: said.output)) as? [String: Any] else {
+                throw Failure("the Rust conversion backend returned an invalid error for \(command)")
+            }
+            throw JSONCommandFailure(object)
+        }
+        guard said.status == 0 else { throw failed(said) }
+        guard let object = try? JSONSerialization.jsonObject(with: said.output, options: [.fragmentsAllowed]) else {
+            throw Failure("the Rust conversion backend returned invalid JSON for \(command)")
+        }
+        return object
+    }
+
+    /// Encodes a value as a JSON object with dates in seconds since 1970, matching the backend
+    /// protocol. The result is suitable for JSONSerialization and for embedding in a request.
+    public static func jsonObject<T: Encodable>(_ value: T) throws -> Any {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(value)
+        return try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+    }
+
+    /// Decodes a JSON value returned by a backend command using seconds-since-1970 dates.
+    public static func decodeJSON<T: Decodable>(_ type: T.Type, from object: Any) throws -> T {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.fragmentsAllowed])
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try decoder.decode(type, from: data)
+    }
+
     /// A decoded theme song: interleaved float samples, metadata and the loop range in frames.
     public struct ThemeSongRead: Sendable {
         public let sampleRate: Int
@@ -932,6 +974,74 @@ public enum RustBackend {
     public static func prebuildMarkerClear(cache: URL) throws {
         let said = try run(["vx-prebuild-marker", "clear", cache.path])
         guard said.status == 0 else { throw failed(said) }
+    }
+
+    private static func prebuildStoreError(_ failure: JSONCommandFailure, folder: URL) -> Error {
+        let object = failure.object
+        let fallbackPath = folder.appendingPathComponent("vx-prebuild.json").path
+        switch object["error"] as? String {
+        case "unreadable":
+            return VXPrebuildStoreError.unreadable(object["path"] as? String ?? fallbackPath)
+        case "corrupt":
+            return VXPrebuildStoreError.corrupt(object["path"] as? String ?? fallbackPath)
+        case "unsupportedVersion":
+            guard let version = (object["version"] as? NSNumber)?.intValue else {
+                return Failure("the Rust conversion backend returned an invalid prebuild store version")
+            }
+            return VXPrebuildStoreError.unsupportedVersion(version)
+        default:
+            return Failure("the Rust conversion backend returned an invalid prebuild store error")
+        }
+    }
+
+    /// The derived prebuild terminal state returned by Rust, the single owner of the status
+    /// policy for both store writes and Swift display callers.
+    public struct PrebuildStatusRead: Sendable {
+        public let effectiveStatus: VXPrebuildStatus
+        public let partial: Bool
+    }
+
+    /// Classifies one prebuild result in Rust. Callers keep a conservative fallback when the
+    /// backend cannot run; the classification rules themselves live only in Rust.
+    public static func prebuildStatus(_ result: VXPrebuildResult) throws -> PrebuildStatusRead {
+        guard let encoded = try jsonObject(result) as? [String: Any] else {
+            throw Failure("the Rust conversion backend received an invalid prebuild result")
+        }
+        let said = try run(["vx-prebuild-status"],
+                           input: try JSONSerialization.data(withJSONObject: encoded))
+        guard said.status == 0 else { throw failed(said) }
+        guard let object = (try? JSONSerialization.jsonObject(with: said.output)) as? [String: Any],
+              let rawStatus = object["effectiveStatus"] as? String,
+              let status = VXPrebuildStatus(rawValue: rawStatus),
+              let partial = object["partial"] as? Bool else {
+            throw Failure("the Rust conversion backend returned an invalid prebuild status")
+        }
+        return PrebuildStatusRead(effectiveStatus: status, partial: partial)
+    }
+
+    /// Loads the persisted prebuild result store in Rust. A missing file is empty; a corrupt
+    /// or future store maps to the typed prebuild store error instead of becoming empty.
+    public static func prebuildStoreLoad(folder: URL) throws -> VXPrebuildRecords {
+        do {
+            let result = try jsonCommand("vx-prebuild-store-load",
+                                         payload: ["folder": folder.path])
+            return try decodeJSON(VXPrebuildRecords.self, from: result)
+        } catch let failure as JSONCommandFailure {
+            throw prebuildStoreError(failure, folder: folder)
+        }
+    }
+
+    /// Normalizes, prunes and atomically writes one prebuild result in Rust.
+    public static func prebuildStoreRecord(folder: URL,
+                                           result: VXPrebuildResult) throws -> VXPrebuildRecords {
+        let encoded = try jsonObject(result)
+        do {
+            let output = try jsonCommand("vx-prebuild-store-record",
+                                         payload: ["folder": folder.path, "result": encoded])
+            return try decodeJSON(VXPrebuildRecords.self, from: output)
+        } catch let failure as JSONCommandFailure {
+            throw prebuildStoreError(failure, folder: folder)
+        }
     }
 
     /// Parses a runtime prebuild log file in Rust and streams it line by line.

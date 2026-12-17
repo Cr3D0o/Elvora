@@ -54,6 +54,13 @@ warm-up report windows (`--warmup <n>`, default five) and reports nearest-rank p
 1%-low FPS, report-window standard deviation/CV, dropped draws, streaming counters, median
 preparing time, GPU time and draws. Percentiles are over the runtime's five-second aggregate
 windows, not presented frames; the basis is in every report.
+Frame summaries also classify slow report windows at 50 ms and 100 ms, the two long-frame
+thresholds used by [VODKA](https://github.com/skuza-oss/vodka)'s performance review. They
+report the slow-window count, percentage, longest consecutive run (broken by an unmeasurable
+window) and median preparing/GPU times on slow windows. The fixed pair keeps evidence
+comparable across runs; the thresholds are written into every summary, and the unit remains
+the runtime's five-second report window, never a per-frame hitch count. Older evidence without
+the fields decodes with the diagnostics unavailable rather than zero.
 It records nothing and refuses a log without a frame report; a log's numbers do not become a
 claimable GTA VI run by themselves. A log whose frame lines are all inside the warm-up is refused
 with its line count, not reported as a log without frames, and frame lines without a positive frame

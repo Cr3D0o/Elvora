@@ -7,6 +7,12 @@ use std::cmp::Ordering;
 use std::fs;
 use std::path::Path;
 
+/// The two aggregate-window thresholds recommended by the VODKA performance protocol
+/// (50 ms and 100 ms). Elvora's input is the runtime's 5-second report window, not a single
+/// frame, so these count report windows and never claim a per-frame hitch rate.
+pub const SLOW_WINDOW_THRESHOLD_MS: f64 = 50.0;
+pub const SEVERE_SLOW_WINDOW_THRESHOLD_MS: f64 = 100.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameSample {
     #[serde(rename = "frameTimeMS")]
@@ -76,6 +82,23 @@ pub struct FrameSummary {
     pub dropped_frame_reports: i64,
     #[serde(rename = "unparsedFrameLines")]
     pub unparsed_frame_lines: i64,
+    #[serde(rename = "slowWindowThresholdMS")]
+    pub slow_window_threshold_ms: f64,
+    #[serde(rename = "slowWindowCount")]
+    pub slow_window_count: i64,
+    #[serde(rename = "slowWindowPercent")]
+    pub slow_window_percent: f64,
+    /// Longest consecutive sequence of measured report windows at or above the slow threshold.
+    #[serde(rename = "longestSlowRunWindows")]
+    pub longest_slow_run_windows: i64,
+    #[serde(rename = "severeSlowWindowThresholdMS")]
+    pub severe_slow_window_threshold_ms: f64,
+    #[serde(rename = "severeSlowWindowCount")]
+    pub severe_slow_window_count: i64,
+    #[serde(rename = "medianPreparingOnSlowWindowsMS")]
+    pub median_preparing_on_slow_windows_ms: Option<f64>,
+    #[serde(rename = "medianGPUOnSlowWindowsMS")]
+    pub median_gpu_on_slow_windows_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +387,33 @@ pub fn summarize_samples(
         .iter()
         .copied()
         .reduce(|left, right| if right > left { right } else { left });
+    let slow: Vec<&FrameSample> = measured
+        .iter()
+        .copied()
+        .filter(|sample| sample.frame_time_ms >= SLOW_WINDOW_THRESHOLD_MS)
+        .collect();
+    let slow_count = slow.len() as i64;
+    let slow_percent = slow_count as f64 / count * 100.0;
+    let severe_count = measured
+        .iter()
+        .filter(|sample| sample.frame_time_ms >= SEVERE_SLOW_WINDOW_THRESHOLD_MS)
+        .count() as i64;
+    let mut longest_slow_run = 0i64;
+    let mut current_slow_run = 0i64;
+    // Walk every post-warmup window, not only the measured list: an unmeasurable window between
+    // two slow windows breaks the consecutive run instead of silently joining them.
+    for sample in &after_warmup {
+        if sample.frame_time_ms >= SLOW_WINDOW_THRESHOLD_MS {
+            current_slow_run += 1;
+            if current_slow_run > longest_slow_run {
+                longest_slow_run = current_slow_run;
+            }
+        } else {
+            current_slow_run = 0;
+        }
+    }
+    let slow_preparing: Vec<f64> = slow.iter().map(|sample| sample.preparing_ms).collect();
+    let slow_gpu: Vec<f64> = slow.iter().map(|sample| sample.gpu_ms).collect();
     Some(FrameSummary {
         frames: measured.len() as i64,
         skipped_warmup_frames: warmup,
@@ -386,6 +436,14 @@ pub fn summarize_samples(
         dropped_per_frame_max: dropped_max,
         dropped_frame_reports: dropped.len() as i64,
         unparsed_frame_lines: unparsed_frame_lines.max(0),
+        slow_window_threshold_ms: SLOW_WINDOW_THRESHOLD_MS,
+        slow_window_count: slow_count,
+        slow_window_percent: slow_percent,
+        longest_slow_run_windows: longest_slow_run,
+        severe_slow_window_threshold_ms: SEVERE_SLOW_WINDOW_THRESHOLD_MS,
+        severe_slow_window_count: severe_count,
+        median_preparing_on_slow_windows_ms: optional_percentile(&slow_preparing, 0.5),
+        median_gpu_on_slow_windows_ms: optional_percentile(&slow_gpu, 0.5),
     })
 }
 
@@ -516,6 +574,67 @@ mod tests {
         assert_eq!(mixed.frames, 1);
         assert_eq!(mixed.unmeasurable_frames, 1);
         assert_eq!(mixed.unparsed_frame_lines, 2);
+        assert_eq!(summary.slow_window_count, 0);
+        assert_eq!(summary.slow_window_percent, 0.0);
+        assert_eq!(summary.longest_slow_run_windows, 0);
+        assert_eq!(summary.median_preparing_on_slow_windows_ms, None);
+        assert_eq!(summary.median_gpu_on_slow_windows_ms, None);
+    }
+
+    #[test]
+    fn slow_report_windows_count_thresholds_runs_and_contributions() {
+        let mut samples = Vec::new();
+        for (frame, preparing, gpu) in [
+            (30.0, 2.0, 10.0),
+            (50.0, 5.0, 25.0),
+            (120.0, 12.0, 60.0),
+            (60.0, 6.0, 30.0),
+            (40.0, 4.0, 20.0),
+            (100.0, 10.0, 50.0),
+            (130.0, 13.0, 65.0),
+            (20.0, 1.0, 8.0),
+        ] {
+            let mut item = sample(frame, 11);
+            item.preparing_ms = preparing;
+            item.gpu_ms = gpu;
+            samples.push(item);
+        }
+        samples.push(sample(0.0, 0));
+        let summary = summarize_samples(&samples, 0, 0).unwrap();
+        assert_eq!(summary.frames, 8);
+        assert_eq!(summary.slow_window_threshold_ms, 50.0);
+        assert_eq!(summary.slow_window_count, 5);
+        assert_eq!(summary.slow_window_percent, 62.5);
+        assert_eq!(summary.severe_slow_window_threshold_ms, 100.0);
+        assert_eq!(summary.severe_slow_window_count, 3);
+        assert_eq!(summary.longest_slow_run_windows, 3);
+        assert_eq!(summary.median_preparing_on_slow_windows_ms, Some(10.0));
+        assert_eq!(summary.median_gpu_on_slow_windows_ms, Some(50.0));
+
+        let warmed = summarize_samples(&samples, 2, 0).unwrap();
+        assert_eq!(warmed.frames, 6);
+        assert_eq!(warmed.slow_window_count, 4);
+        assert_eq!(warmed.longest_slow_run_windows, 2);
+
+        let mut below = sample(49.999, 11);
+        below.preparing_ms = 1.0;
+        below.gpu_ms = 2.0;
+        let boundary = summarize_samples(&[below], 0, 0).unwrap();
+        assert_eq!(boundary.slow_window_count, 0);
+        assert_eq!(boundary.severe_slow_window_count, 0);
+
+        let split = vec![
+            sample(50.0, 11),
+            sample(120.0, 11),
+            sample(0.0, 0),
+            sample(100.0, 11),
+            sample(130.0, 11),
+        ];
+        let broken = summarize_samples(&split, 0, 0).unwrap();
+        assert_eq!(broken.frames, 4);
+        assert_eq!(broken.unmeasurable_frames, 1);
+        assert_eq!(broken.slow_window_count, 4);
+        assert_eq!(broken.longest_slow_run_windows, 2);
     }
 
     #[test]
