@@ -26,55 +26,20 @@ public struct VXWarmLedger: Equatable, Sendable {
         self.badKeys = badKeys
     }
 
-    public static func read(cache: URL, fingerprint: String,
-                            fileManager: FileManager = .default) -> VXWarmLedger {
+    public static func read(cache: URL, fingerprint: String) -> VXWarmLedger {
         let pipelines = cache.appendingPathComponent("pipelines", isDirectory: true)
         return parse(done: pipelines.appendingPathComponent("warm-done.txt"),
                      bad: pipelines.appendingPathComponent("warm-bad.txt"),
-                     fingerprint: fingerprint, fileManager: fileManager)
+                     fingerprint: fingerprint)
     }
 
-    public static func parse(done: URL, bad: URL, fingerprint: String,
-                             fileManager: FileManager = .default) -> VXWarmLedger {
-        var ledger = VXWarmLedger()
-        for (url, isBad) in [(done, false), (bad, true)] {
-            guard fileManager.fileExists(atPath: url.path) else { continue }
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  values.isRegularFile == true,
-                  let size = values.fileSize, size <= Self.maximumBytes,
-                  let data = try? Data(contentsOf: url),
-                  let text = String(data: data, encoding: .utf8) else {
-                ledger.unreadable = true
-                continue
-            }
-            for line in text.split(whereSeparator: \.isNewline).map(String.init) {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.isEmpty else { continue }
-                let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-                if isBad {
-                    if parts.count >= 3, parts[0] == fingerprint, isKey(parts[1]) {
-                        ledger.currentBad += 1
-                        ledger.badKeys.insert(parts[1].lowercased())
-                    } else if parts.count >= 2, isKey(parts[0]) {
-                        // The old two-token form has no fingerprint. It belongs to no
-                        // trustworthy runtime boundary and is never skipped as current.
-                        ledger.foreign += 1
-                    } else if parts.count >= 2, parts[0] == fingerprint {
-                        ledger.malformed += 1
-                    } else {
-                        ledger.foreign += 1
-                    }
-                } else if parts.count == 2, parts[0] == fingerprint, isKey(parts[1]) {
-                    ledger.currentDone += 1
-                } else {
-                    ledger.foreign += 1
-                }
-            }
+    public static func parse(done: URL, bad: URL, fingerprint: String) -> VXWarmLedger {
+        guard let read = try? RustBackend.warmLedger(done: done, bad: bad, fingerprint: fingerprint) else {
+            // A checker that cannot run is unknown state, never an empty healthy ledger.
+            return VXWarmLedger(unreadable: true)
         }
-        return ledger
-    }
-
-    public static func isKey(_ value: String) -> Bool {
-        value.count == 32 && value.allSatisfy(\.isHexDigit)
+        return VXWarmLedger(currentDone: read.currentDone, currentBad: read.currentBad,
+                            foreign: read.foreign, malformed: read.malformed,
+                            unreadable: read.unreadable, badKeys: Set(read.badKeys))
     }
 }

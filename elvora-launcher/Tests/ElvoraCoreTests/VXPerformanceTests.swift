@@ -78,9 +78,9 @@ final class VXPerformanceTests: XCTestCase {
         return data
     }
 
-    private func aheadInputs() -> (VXManifest, VXWarmResult, VXCacheReport) {
+    private func aheadInputs() throws -> (VXManifest, VXWarmResult, VXCacheReport) {
         let key = String(repeating: "a", count: 32)
-        let manifest = VXManifest(titleID: "TITLE", build: "1", identity: "identity",
+        let manifest = try VXManifest(titleID: "TITLE", build: "1", identity: "identity",
                                   mode: "optimised", sourceRunToken: "run", keys: [key])
         let warm = VXWarmResult(manifestFingerprint: manifest.fingerprint,
                                 runtimeFingerprint: "runtime",
@@ -92,7 +92,7 @@ final class VXPerformanceTests: XCTestCase {
     }
 
     func testPipelineAheadNeedsEveryPositivePreparedCacheSignal() throws {
-        let (manifest, warm, report) = aheadInputs()
+        let (manifest, warm, report) = try aheadInputs()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ahead-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let pipelines = root.appendingPathComponent("pipelines", isDirectory: true)
@@ -208,7 +208,7 @@ final class VXPerformanceTests: XCTestCase {
             VXFrameSample(frameTimeMS: p50, preparingMS: 1, gpuMS: p50 * 0.6,
                           drawsPerFrame: draws)
         }
-        let summary = VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames)
+        let summary = try! VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames)
         return VXABRun(mode: mode, profile: mode == "checkout" ? "checkout-default" : "16gb",
                        build: build, titleID: titleID,
                        startedAt: Date(timeIntervalSince1970: 1_800_000_000 + seconds),
@@ -528,9 +528,9 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertEqual(state.gpuBudgetMB, 2_560)
     }
 
-    func testTheLadderSeedsFromTheBudgetTheLaunchUsed() {
+    func testTheLadderSeedsFromTheBudgetTheLaunchUsed() throws {
         let evidence = samples(frame: 100, gpu: 70, count: 120)
-        guard let summary = VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
+        guard let summary = try VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
         let run = VXABRun(mode: "optimised", profile: "16gb", build: "1", summary: summary)
         let clean = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false, titleExit: "0")
         var state = VXTuningState(ladderEnabled: true)
@@ -541,9 +541,9 @@ final class VXPerformanceTests: XCTestCase {
 
     // MARK: Post-run settlement
 
-    func testTheGovernorIsOptInAndRespectsItsWarmup() {
+    func testTheGovernorIsOptInAndRespectsItsWarmup() throws {
         let evidence = samples(frame: 100, gpu: 70, count: 300)
-        guard let summary = VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
+        guard let summary = try VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
         let run = VXABRun(mode: "optimised", profile: "16gb", build: "1", summary: summary)
         let clean = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false, titleExit: "0")
         var state = VXTuningState()
@@ -553,7 +553,7 @@ final class VXPerformanceTests: XCTestCase {
 
         state.resolutionGovernorEnabled = true
         let shortSamples = samples(frame: 100, gpu: 70, count: 100)
-        guard let shortSummary = VXFrameLog.summarize(shortSamples, warmupFrames: 0) else {
+        guard let shortSummary = try VXFrameLog.summarize(shortSamples, warmupFrames: 0) else {
             return XCTFail("no short summary")
         }
         let short = VXABRun(mode: "optimised", profile: "16gb", build: "1", summary: shortSummary)
@@ -566,9 +566,9 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertEqual(state.renderScale, 0.5)
     }
 
-    func testACeilingProbeIsNotACandidateAndDisarmsAfterItsRun() {
+    func testACeilingProbeIsNotACandidateAndDisarmsAfterItsRun() throws {
         let evidence = samples(frame: 100, gpu: 70, count: 200)
-        guard let summary = VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
+        guard let summary = try VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
         let probe = VXABRun(mode: "optimised-ceiling", profile: "16gb", build: "1", summary: summary)
         XCTAssertFalse(probe.isCandidate)
         let clean = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false, titleExit: "0")
@@ -580,11 +580,11 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertTrue(state.runs.isEmpty, "a diagnostic is not A/B evidence")
     }
 
-    func testAFailedProbeStillDisarmsAndANonCleanRunIsNotEvidence() {
+    func testAFailedProbeStillDisarmsAndANonCleanRunIsNotEvidence() throws {
         let clean = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false, titleExit: "0")
         let oom = VXRunSignals(outOfMemory: true, stoppedQueue: false, crashed: false, titleExit: "3")
         let evidence = samples(frame: 100, gpu: 70, count: 200)
-        guard let summary = VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
+        guard let summary = try VXFrameLog.summarize(evidence, warmupFrames: 0) else { return XCTFail("no summary") }
         let run = VXABRun(mode: "optimised", profile: "16gb", build: "1", titleID: "gta", summary: summary)
 
         // A probe that produced no frame report at all still turns its switch off.
@@ -852,10 +852,10 @@ final class VXPerformanceTests: XCTestCase {
         let complete = VXCache.report(cache: cache)
         XCTAssertTrue(complete.prebuilt)
         XCTAssertFalse(complete.prebuildPartial)
-        XCTAssertNil(VXPrebuildPartialMarker.fingerprint(cache: cache))
+        XCTAssertNil(try VXPrebuildPartialMarker.fingerprint(cache: cache))
 
         try VXPrebuildPartialMarker.write(cache: cache, fingerprint: "fingerprint-1")
-        XCTAssertEqual(VXPrebuildPartialMarker.fingerprint(cache: cache), "fingerprint-1")
+        XCTAssertEqual(try VXPrebuildPartialMarker.fingerprint(cache: cache), "fingerprint-1")
         let partial = VXCache.report(cache: cache)
         XCTAssertFalse(partial.prebuilt)
         XCTAssertTrue(partial.prebuildPartial)
@@ -879,6 +879,19 @@ final class VXPerformanceTests: XCTestCase {
         try "build 1.0\n".write(to: log, atomically: true, encoding: .utf8)
         XCTAssertNil(VXCache.libraryMapped(log: log))
         XCTAssertNil(VXCache.libraryMapped(log: nil))
+    }
+
+    func testCacheReportReadsTheLibraryMappingFromTheLogInOneCall() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vx-report-log-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let log = folder.appendingPathComponent("run.log")
+        try "build 1.0\nhost pipeline library loaded bytes=4096 mapped=true ms=3\n"
+            .write(to: log, atomically: true, encoding: .utf8)
+        let report = VXCache.report(cache: folder.appendingPathComponent("cache"), log: log)
+        XCTAssertEqual(report.libraryMapped, true)
+        XCTAssertTrue(report.isCold)
     }
 
     func testTheCacheConditionNamesTheRecordedStateWithoutClaimingSpeed() {
@@ -977,32 +990,36 @@ final class VXPerformanceTests: XCTestCase {
         XCTAssertTrue(tail.head.contains("new"))
     }
 
-    func testTheStatusReadsAMemoizedHeadAndTail() {
-        let status = VXPlay.status(head: "build          Series 1.0.2.1\nconsole        series-s\n",
-                                   tail: ["frame 1", "title exited with 0"])
+    func testTheStatusReadsAMemoizedHeadAndTail() throws {
+        let status = try VXPlay.status(head: "build          Series 1.0.2.1\nconsole        series-s\n",
+                                        tail: ["frame 1", "title exited with 0"])
         XCTAssertEqual(status.build, "Series 1.0.2.1")
         XCTAssertEqual(status.console, "series-s")
         XCTAssertEqual(status.titleExit, "0")
         XCTAssertEqual(status.tail, ["frame 1", "title exited with 0"])
     }
 
-    func testTheSignalsRecogniseAnOutOfMemoryStop() {
-        let oom = VXRunSignals(logText: "kIOGPUCommandBufferCallbackErrorOutOfMemory", titleExit: "3")
+    func testTheSignalsRecogniseAnOutOfMemoryStop() throws {
+        let oom = try VXRunSignals(logText: "kIOGPUCommandBufferCallbackErrorOutOfMemory",
+                                  titleExit: "3")
         XCTAssertTrue(oom.outOfMemory)
         XCTAssertFalse(oom.isClean)
-        let clean = VXRunSignals(logText: "frame 1", titleExit: "0")
+        let clean = try VXRunSignals(logText: "frame 1", titleExit: "0")
         XCTAssertTrue(clean.isClean)
         XCTAssertFalse(clean.outOfMemory)
     }
 
-    func testTheSignalsSeparateAGPUQueueStopFromATitleAllocationFailure() {
-        let stopped = VXRunSignals(logText: "VIctory: host GPU failure: the host queue stopped running work",
-                                   titleExit: nil)
+    func testTheSignalsSeparateAGPUQueueStopFromATitleAllocationFailure() throws {
+        let stopped = try VXRunSignals(logText: "VIctory: host GPU failure: the host queue stopped running work",
+                                       titleExit: nil)
         XCTAssertTrue(stopped.stoppedQueue)
         XCTAssertFalse(stopped.outOfMemory)
         XCTAssertFalse(stopped.isClean)
-        XCTAssertEqual(VXGPUFailure(logText: "MTL4CommandQueueErrorDomain Code=3 Insufficient Memory"),
-                       .outOfMemory)
-        XCTAssertNil(VXGPUFailure(logText: "the title's allocator reported out of memory"))
+        let oomStatus = try VXPlay.status(head: "MTL4CommandQueueErrorDomain Code=3 Insufficient Memory", tail: [])
+        XCTAssertEqual(oomStatus.gpuFailure, .outOfMemory)
+        let allocatorStatus = try VXPlay.status(head: "the title's allocator reported out of memory", tail: [])
+        XCTAssertNil(allocatorStatus.gpuFailure)
+        XCTAssertFalse(VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false,
+                                    titleExit: "0", logUnreadable: true).isClean)
     }
 }

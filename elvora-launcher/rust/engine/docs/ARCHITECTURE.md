@@ -57,8 +57,9 @@ are later layers. The engine never assumes a fixed macOS address is free; it res
 
 - `fs::GameRoot`: read-only, canonical containment and symlink escape rejection.
 - `gpu::GpuBackend`: reference software clear/triangle and a readable RGBA frame. On macOS,
-  `MetalBackend` also owns the real `MTLDevice`, and `MetalFrameRenderer` reuses one offscreen
-  target, two buffers and one queue. There is no presenter or wgpu backend yet.
+  `MetalBackend` also owns the real `MTLDevice`; `MetalFrameRenderer` reuses one offscreen target,
+  two buffers and one queue, and `MetalPresenter` presents RGBA8 frames to an `NSWindow` +
+  `CAMetalLayer` drawable through the reusable Metal pipeline. There is no wgpu backend.
 - `shader_cache`: versioned shader identity, SHA-256 key, atomic disk entries, integrity checking,
   eviction and corruption recovery. The Metal compute path uses it for translated MSL; persistent
   compiled binary archives are disabled because the writer crashes this host.
@@ -72,12 +73,14 @@ controller. They do not claim PS5 hardware semantics.
 ### Graphics and shaders
 
 The AGC/PM4 command processor and RDNA shader translation are the long pole. The runtime currently
-uses `SoftwareGpu`; the Metal layer is an offscreen primitive/probe path. Part 9 adds a reusable
-1-target/2-buffer/1-queue frame path, safe submit/wait ownership and a readback-free completion
-path. It also removes native Metal work from empty D3D12 submissions. It does not add a presenter,
-a swap chain or command-list lowering. Part 10 adds shader identity, cache reuse and translated-MSL
-persistence, but no presenter. Part 11 still needs a Metal presenter and deterministic command/state
-tests; do not promise a playable commercial title before resource aliasing,
+uses `SoftwareGpu`; the Metal layer is an offscreen primitive/probe path plus a windowed presenter.
+Part 9 adds a reusable 1-target/2-buffer/1-queue frame path, safe submit/wait ownership and a
+readback-free completion path. It also removes native Metal work from empty D3D12 submissions.
+A Metal presenter (`arcane-platform::presenter`) now owns a resizable `NSWindow`/`CAMetalLayer`,
+two reused RGBA8 source textures, a cached fullscreen pipeline, bounded in-flight frames and
+`presentDrawable`; `arcane gpu-present` presents synthetic test frames, and `Engine::run_with_frame_sink`
+feeds the runtime's software bring-up frames to the presenter through `arcane run --present`. Both paths report CPU timings only. Guest command-list lowering and guest-rendered game frames are still missing, as are
+deterministic command/state tests; do not promise a playable commercial title before resource aliasing,
 synchronization and shader numerics have tests. Vulkan/KosmicKrisp is a later backend option, not a
 shortcut around the command processor.
 
@@ -105,13 +108,11 @@ sources; unknown behavior remains unknown.
 | `arcane-loader` | PT_LOAD/BSS, entry/protection validation, import extraction/binding |
 | `arcane-cpu` | interpreter, decoder, ARM64 translator, opt-in JIT |
 | `arcane-hle` | exact import registry and HLE installation |
-| `arcane-platform` | filesystem, software GPU, audio, input |
+| `arcane-platform` | filesystem, software GPU, Metal frame renderer and window presenter, audio, input |
 | `arcane-runtime` | image/session orchestration and frame production |
 | `arcane-protocol` | versioned launcher messages |
 | `arcane-xbox` | read-only Xbox/GTA VI compatibility and memory-plan bridge |
-| `arcane-victory` | client for the separate GPL-3.0-or-later `victory-bridge` process; links no VIctory code |
 | `arcane` | `ARCANE` executable |
-| `arcane-inspect`, `arcane-run` | development probes |
 
 The public x86-64 decoder and instruction IR live in `arcane-cpu::x86`. Coverage, diagnostics,
 tests and the decoder baseline are in [x86-decoder.md](x86-decoder.md). It is not yet wired into
@@ -179,7 +180,9 @@ relocations. It does not map a PE, execute x86-64, or provide GDK/D3D12.X servic
 5. **Rosetta is temporary.** Keep it out of the shipping path.
 6. **Performance is unproven.** Measure against the old engine on identical hardware/title. The
    Part 5 cache has synthetic block measurements only. Part 9 has synthetic offscreen Metal probe
-   measurements only. Part 10 has synthetic compute-shader compile and cache measurements only; it
-   has no presented frame, game FPS, 1%-low, shader-stutter or GPU-utilisation measurement yet.
-   Part 11 has synthetic offscreen frame and JIT profiles only; Part 13 has a synthetic adaptive
-   level benchmark only. Neither reports game FPS, per-frame game lows or a Rosetta comparison.
+   measurements, and `gpu-present` reports CPU upload/encode/wait timings for synthetic presented
+   frames, not GPU time. Part 10 has synthetic compute-shader compile and cache measurements only;
+   there is no guest-rendered game frame, game FPS, 1%-low, shader-stutter or GPU-utilisation
+   measurement yet. Part 11 has synthetic offscreen frame and JIT profiles only; Part 13 has a
+   synthetic adaptive level benchmark only. Neither reports game FPS, per-frame game lows or a
+   Rosetta comparison.

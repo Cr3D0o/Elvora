@@ -13,6 +13,11 @@ pub use crate::metal_backend::{
     MetalInfo, MetalResourceStorage, MetalShaderStats, MetalSubmission, MetalTexture,
     MetalTextureSpec, MetalTextureType, ShaderCompileHandle,
 };
+#[cfg(target_os = "macos")]
+pub use crate::presenter::{
+    fill_synthetic_frame, rgba8_byte_len, synthetic_frame, MetalPresenter, MetalPresenterConfig,
+    MetalPresenterStats, PresentOutcome,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba8 {

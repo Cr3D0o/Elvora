@@ -20,7 +20,7 @@ covers the project overview and build steps.
 | [elvora-overhaul-scorecard-2026-12.md](elvora-overhaul-scorecard-2026-12.md) | Compatibility scorecard and the work still outstanding |
 | [victory-elvora-engineering-audit-2026-12-03.md](victory-elvora-engineering-audit-2026-12-03.md) | VIctory-macOS architecture and licensing audit, Elvora comparison, four-system map and the measured XMem/ASTRIX implementation |
 | [xbox-architecture-alignment-2026-12-03.md](xbox-architecture-alignment-2026-12-03.md) | VIctory source status after the takedown, exact loader/runtime/GPU comparison, process-wide TLS registry, host-execution decision, licensing and current blockers |
-| [victory-integration-2026-12-04.md](victory-integration-2026-12-04.md) | Vendored GPL-3.0-or-later VIctory tree, the separate `victory-bridge` process, protocol 1, the licence boundary and the measured title/DLL results |
+| [releases/0.11.0-rc.1.md](releases/0.11.0-rc.1.md) | 0.11.0-rc.1 release notes: Rust backend and VORTEX crate migration, pure-Rust ATRAC9 theme songs, removal of the vendored VIctory tree and bridge, and ARCANE's Metal window presenter |
 | [releases/0.10.0-rc.1.md](releases/0.10.0-rc.1.md) | 0.10.0-rc.1 release notes: Elvora: Open Road as the built-in original Rust showcase instead of the external Americas path, plus the pending ARCANE, KRYPTA and VORTEX changes |
 | [releases/0.5.0.md](releases/0.5.0.md) | 0.5.0 release notes: the bounded native ARCANE Xbox start, its measured stop and zero frames |
 | [releases/0.4.0.md](releases/0.4.0.md) | 0.4.0 release notes: the native ARCANE Xbox check gate and its measured blockers |

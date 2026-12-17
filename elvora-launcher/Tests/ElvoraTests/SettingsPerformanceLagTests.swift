@@ -267,7 +267,7 @@ final class SettingsPerformanceLagTests: XCTestCase {
         let (cache, folder) = try cacheState()
         defer { try? FileManager.default.removeItem(at: folder) }
         let key = String(repeating: "a", count: 32)
-        let manifest = VXManifest(titleID: cache.identity.titleID, build: "1.0",
+        let manifest = try VXManifest(titleID: cache.identity.titleID, build: "1.0",
                                   identity: cache.identity.digest, mode: "checkout",
                                   sourceRunToken: "run-1", keys: [key])
         let warm = VXWarmResult(manifestFingerprint: manifest.fingerprint,
@@ -305,7 +305,7 @@ final class SettingsPerformanceLagTests: XCTestCase {
         let (cache, folder) = try cacheState()
         defer { try? FileManager.default.removeItem(at: folder) }
         let key = String(repeating: "b", count: 32)
-        let manifest = VXManifest(titleID: cache.identity.titleID, build: "1.0",
+        let manifest = try VXManifest(titleID: cache.identity.titleID, build: "1.0",
                                   identity: cache.identity.digest, mode: "checkout",
                                   sourceRunToken: "run-2", keys: [key])
         let manifestStore = VXManifestStore(root: folder.appendingPathComponent("manifests"))

@@ -13,8 +13,11 @@ path = "src/main.rs"
 # Reading the game corpora the launcher unpacks: a zip's central directory and its deflate data.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # The metadata inside a dump (sce_sys/param.json) and the patch files' shape.
+serde.workspace = true
 serde_json.workspace = true
 # The engine owns container parsing; the launcher backend and runtime share one implementation.
 elvora-self = { path = "../engine/crates/elvora-self" }
 # The UnrealPak reader used by `pak-list` and `pak-read`.
 elvora-codecs = { path = "../codecs" }
+# The VORTEX cache identity, hashing and quarantine logic.
+elvora-vortex = { path = "../vortex" }

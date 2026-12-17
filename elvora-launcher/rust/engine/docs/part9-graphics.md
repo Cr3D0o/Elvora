@@ -1,9 +1,11 @@
 # Part 9 — CPU-to-GPU graphics integration
 
 Status: implemented and tested on the development Apple M3. This part optimises the existing
-offscreen Metal path and the D3D12.X empty-submission path. It does **not** add a game graphics
-backend, a presenter, a swap chain or a general command-list lowering. The runtime still uses the
-interpreter and the deterministic software GPU, so there is no game FPS or frame-time result.
+offscreen Metal path and the D3D12.X empty-submission path. A follow-on change adds a real Metal
+window presenter (`arcane-platform::presenter` and `arcane gpu-present`) for RGBA8 test/software
+frames; it does **not** add a game graphics backend, command-list lowering or guest-rendered game
+frames. The runtime still uses the interpreter and the deterministic software GPU, so there is no
+game FPS or game frame-time result.
 
 Estimate announced before implementation: **12–20 engineer-days / 8–14 agent-hours** for an honest
 audit and optimisation of the existing graphics path. A real game graphics backend, a presented
@@ -15,13 +17,12 @@ The audit found three separate layers, not one complete game pipeline.
 
 | Layer | What exists | What does not exist |
 | --- | --- | --- |
-| Runtime | `arcane-runtime::Engine::run` executes the guest with `Interpreter`, clears a `SoftwareGpu` framebuffer and clones it for each synthetic frame. | The JIT is not referenced by the runtime. No guest graphics submission reaches Metal. |
-| Metal primitive layer | `arcane_platform::MetalBackend` creates a real `MTLDevice`, buffers, textures, command queues, shared-event fences, compute pipelines and an offscreen triangle render pass. | No window, drawable, swap chain, presented frame or game resource lifetime. |
+| Runtime | `arcane-runtime::Engine::run` executes the guest with `Interpreter`, then clears a `SoftwareGpu` framebuffer and draws the deterministic bring-up triangle for each software frame. `run_with_frame_sink` hands each frame to a caller. | The JIT is not referenced by the runtime. No guest graphics submission reaches Metal. |
+| Metal primitive layer | `arcane_platform::MetalBackend` creates a real `MTLDevice`, buffers, textures, command queues, shared-event fences, compute pipelines and an offscreen triangle render pass; `MetalPresenter` adds a window, `CAMetalLayer` drawable, reusable source textures and `presentDrawable`. | No guest graphics submission reaches Metal; no game resource lifetime. |
 | Xbox compatibility layer | `arcane-xbox` implements a D3D12.X-shaped device, queues, fences, resources and allocators over the real Metal device. | Command-list render/draw/copy commands are recorded but refused. There is no AGC/PM4 processor, RDNA decoder, root signature/resource binding or full graphics command lowering. |
 
-There is no Vulkan backend in this tree. `third_party/victory-macos` is a separate runtime and is not
-changed or attributed to Elvora. The GTA VI image-copy probe in `arcane-xbox` handles one verified
-shader group; it is not a general renderer.
+There is no Vulkan backend in this tree. The GTA VI image-copy probe in `arcane-xbox` handles one
+verified shader group; it is not a general renderer.
 
 ## Audit findings
 
@@ -205,9 +206,31 @@ renderer does not grow these resources over 300 frames.
 - No game workload reaches this path. No game can be classified as CPU-bound, GPU-bound or
   translation-bound from these probes. A GPU-bound game must not be described as CPU-limited.
 
+## Window presenter (added after Part 9)
+
+`arcane-platform/src/presenter.rs` adds a reusable `MetalPresenter` over the backend's `MTLDevice`:
+
+- an AppKit `NSWindow`/`NSView` hosting a resizable `CAMetalLayer` (`BGRA8Unorm`, optional vsync);
+- two shared RGBA8 source textures, one fullscreen textured-triangle pipeline, one sampler and one
+  command queue, all allocated once;
+- at most two command buffers in flight; each frame uploads RGBA8 pixels, renders into the drawable,
+  calls `presentDrawable`, and never reads back to the CPU;
+- stats for submitted/presented/dropped frames, drawable misses, resizes, allocation counts and
+  CPU upload/encode/wait timings. GPU time remains unreported because `metal` 0.29 lacks timestamps.
+
+`arcane gpu-present [--frames N] [--width W] [--height H] [--no-vsync] [--title TEXT]` opens that
+window and presents an animated synthetic test pattern, labelled `synthetic_frames: true` and
+`game_frames: false`. `arcane run <elf> [--frames N] --present` connects the runtime's software
+frames to the same presenter through `Engine::run_with_frame_sink`; those are ARCANE's software
+bring-up frames, not guest game frames. `MetalPresenterConfig::activate_application` defaults to
+false so a host that already runs AppKit (such as the SwiftUI launcher) keeps its lifecycle; the
+standalone CLI sets it true. This is a real presented frame path, not a guest game frame or an FPS
+claim.
+
 ## Remaining limitations
 
-- No window, drawable, swap chain or presented frame.
+- Guest command lists and guest-rendered frames do not yet reach the presenter. Neither the
+  presenter's synthetic test pattern nor the runtime's software bring-up triangle is a game frame.
 - No general D3D12 command-list lowering. Draw, render, copy and state methods on non-empty lists
   still return `E_NOTIMPL`.
 - No AGC/PM4 command processor or general RDNA shader translation. The existing image-copy probe is
@@ -224,7 +247,9 @@ renderer does not grow these resources over 300 frames.
 
 ## Part 10 handoff
 
-1. Add a presenter and swap chain, then connect one presented frame to the reusable renderer.
+1. Connect guest-produced RGBA8 frames and the reusable renderer to the existing `MetalPresenter`
+   (the runtime software-frame sink and `arcane run --present` are the current bring-up path); add a
+   real per-frame timestamp source and keep synthetic/software results separate from game FPS.
 2. Lower real D3D12/AGC command lists: resource bindings, render passes, draws, copies, state cache
    and fence ownership. Replace the `E_NOTIMPL` boundary rather than bypass it.
 3. Add per-resource completion tracking and a bounded frame ring. Do not reuse a target before its

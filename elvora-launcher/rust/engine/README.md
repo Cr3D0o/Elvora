@@ -17,9 +17,11 @@ fault or guest crash cannot take down the SwiftUI app; that is isolation, not a 
 > pad state. SELF/fSELF containers are unwrapped in-tree before the ELF loader runs, and the
 > session verifies the image SHA-256 the launcher supplied. The current bring-up interpreter
 > executes the instruction subset needed to exercise that spine. A real title still stops at the
-> first unsupported instruction or unbound library. The full module graph, commercial HLE
-> coverage, AGC/PM4, RDNA shaders, a Metal presenter, CoreAudio, HID and the native JIT are the
-> remaining implementation phases. Nothing below claims those are complete.
+> first unsupported instruction or unbound library. The reusable Metal window presenter and
+> `arcane gpu-present` / `arcane run --present` software frame path exist; the full module graph,
+> commercial HLE coverage, AGC/PM4, RDNA shaders, guest frames reaching the presenter, CoreAudio,
+> HID and the native JIT are the remaining implementation phases. Nothing below claims those are
+> complete.
 
 ## What "the whole engine" means here
 
@@ -33,7 +35,7 @@ fault or guest crash cannot take down the SwiftUI app; that is isolation, not a 
 | Image loading | `arcane-loader` | PT_LOAD/BSS, entry/protection validation, relocation-import extraction, GOT binding |
 | CPU | `arcane-cpu` | Correctness interpreter with stack, call/return, indirect GOT calls and host dispatch; JIT is next |
 | HLE boundary | `arcane-hle` | Exact `(module, library, NID)` registry, token binding, explicit missing-import errors |
-| Platform services | `arcane-platform` | Contained game root, software GPU, bounded mixer, pad state/merge |
+| Platform services | `arcane-platform` | Contained game root, software GPU, Metal frame renderer and window presenter, bounded mixer, pad state/merge |
 | Runtime | `arcane-runtime` | Session lifecycle, container/ELF loading, HLE wiring, frame production |
 | Launcher protocol | `arcane-protocol` | Versioned typed NDJSON messages, hash-bearing Initialize and limits |
 | Xbox bridge | `arcane-xbox` | Read-only GTA VI/Xbox report and guest memory plan |
@@ -99,8 +101,8 @@ EOF will become a shutdown signal when the fd transport lands.
    threads and exception/unwind boundaries; keep the interpreter as the oracle.
 3. **HLE**: implement boot-critical `libkernel`/`libc`, then filesystem, time, sync, threads and
    service libraries in coverage order. Every export gets a contract test.
-4. **Graphics**: Metal/wgpu presenter, AGC/PM4 command processing, RDNA shader IR → SPIR-V/Metal,
-   pipeline/resource caches.
+4. **Graphics**: connect guest frames to the existing Metal presenter (add wgpu if needed), AGC/PM4
+   command processing, RDNA shader IR → SPIR-V/Metal, pipeline/resource caches.
 5. **Audio/input**: CoreAudio callback and DualSense/HID backends behind the existing traits.
 6. **Launcher switch**: make the unlock path launch the bundled engine, pass fds, verify
    image/module hashes, and make toolkit downloads data-only. Only then is the external toolkit

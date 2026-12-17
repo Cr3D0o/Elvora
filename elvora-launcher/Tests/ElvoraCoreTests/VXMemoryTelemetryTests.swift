@@ -15,7 +15,7 @@ final class VXMemoryTelemetryTests: XCTestCase {
                                          truncated: false,
                                          recordedAt: Date(timeIntervalSince1970: 1_800_000_000)),
             versions: VXRunVersions(cacheIdentity: "cache-test"),
-            frameSummary: VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames))
+            frameSummary: try! VXFrameLog.summarize(samples, warmupFrames: VXFrameLog.defaultWarmupFrames))
     }
     func testTreeParseSumsOnlyDescendantsAndFootprint() {
         let output = """

@@ -380,7 +380,7 @@ extension AppModel {
                                                         mode: mode) else {
                         return .failed("No recorded pipeline manifest for this title, cache identity and performance side. Record a clean run first.")
                     }
-                    guard let packRoot = VXPrebuildPolicy.packRoot(for: plan) else {
+                    guard let packRoot = try VXPrebuildPolicy.packRoot(for: plan) else {
                         return .failed("No regular Game/shaders.rpf exists beside the original title executable; host prebuild was not started.")
                     }
                     let pressure = VXMemoryTelemetry.pressureLevel()

@@ -73,10 +73,11 @@ extension AppModel {
                      symbol: "xbox.logo", kind: .info("VIctory · external GPL process"), wraps: true),
         ]
         if let graphics = arcaneGraphics {
-            let detail: String
+            var detail: String
             if graphics.available {
                 let memory = graphics.maxBufferLength.map { "\($0 / 1_073_741_824) GiB max buffer" } ?? "unknown buffer limit"
                 detail = "\(graphics.backend.capitalized) · unified memory \(graphics.unifiedMemory == true ? "yes" : "no") · \(memory)"
+                if graphics.presenter == true { detail += " · Metal presenter built" }
             } else {
                 detail = graphics.error ?? "Metal is unavailable"
             }

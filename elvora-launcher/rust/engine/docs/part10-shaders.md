@@ -15,7 +15,6 @@ remain **80–150+ engineer-days**.
 | `MetalBackend::compile_compute_pipeline` | Real `new_library_with_source`, function lookup and `MTLComputePipelineState`; in-memory cache | General pipeline descriptors and a persistent compiled pipeline |
 | GTA VI image-copy probe | One real RDNA image-copy group translated to MSL, compiled and dispatched | A general RDNA decoder; the running title never requests this shader |
 | D3D12.X | Device, queues, fences, resources and command-list recording | Draw/render shader creation and non-empty command-list lowering |
-| `arcane-victory` | Client for the separate VIctory bridge | It is not an Elvora shader compiler; its results are not attributed to Elvora |
 | Swift ASTRIX Vision | Separate host frame generator | Not connected to the ARCANE guest CPU or graphics path |
 
 There is no DirectX shader compiler, Vulkan shader path or general Metal shader backend in this tree.

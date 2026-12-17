@@ -1,0 +1,13 @@
+[package]
+name = "elvora-vortex"
+version.workspace = true
+edition.workspace = true
+description = "VORTEX cache identity, hashing and quarantine logic for Elvora"
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

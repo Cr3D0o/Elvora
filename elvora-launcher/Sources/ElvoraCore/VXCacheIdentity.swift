@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -33,22 +32,16 @@ public struct VXCacheIdentity: Equatable, Sendable {
     public let d3dMetalVersion: String
     public let profileHash: String
     public let executableName: String
+    /// The driver boundary passed to the runtime as `VICTORY_DRIVER_ID`. It is separate from the
+    /// cache directory digest so a report can name the driver even when the identity path is old.
+    /// Under Wine, `Host::driver()` is zero; this is the actual D3DMetal/host identity.
+    public let driverIdentity: String
     /// A SHA-256 of the canonical identity fields, as hexadecimal.
     public let digest: String
 
     /// The short display and quarantine suffix. The on-disk identity directory uses the full
     /// digest; this remains useful in a row or a quarantine folder name.
     public var short: String { String(digest.prefix(16)) }
-
-    /// The driver boundary passed to the runtime as `VICTORY_DRIVER_ID`. It is separate from the
-    /// cache directory digest so a report can name the driver even when the identity path is old.
-    /// Under Wine, `Host::driver()` is zero; this is the actual D3DMetal/host identity.
-    public var driverIdentity: String {
-        let canonical = [host, d3dMetalVersion, executableName].joined(separator: "\u{0}")
-        return SHA256.hash(data: Data(canonical.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-    }
 
     public static func make(titleID: String,
                             build: String? = nil,
@@ -58,92 +51,42 @@ public struct VXCacheIdentity: Equatable, Sendable {
                             host: String,
                             d3dMetalVersion: String? = nil,
                             profile: URL,
-                            executableName: String = "victory.exe",
-                            fileManager: FileManager = .default) throws -> VXCacheIdentity {
-        let title = titleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { throw VXCacheIdentityError.missingTitle }
-
+                            executableName: String = "victory.exe") throws -> VXCacheIdentity {
         let game = game.resolvingSymlinksInPath().standardizedFileURL
         let runtime = runtime.resolvingSymlinksInPath().standardizedFileURL
         let profile = profile.resolvingSymlinksInPath().standardizedFileURL
-        let gameValues = try values(of: game, fileManager: fileManager)
-        // A launch that already verified the runtime build record can use the manifest's
-        // SHA-256 here. Re-hashing the same 100 MB executable on every readiness refresh is
-        // redundant. The runtime path still has to name a readable regular file, and the
-        // fallback still covers callers that only have a path.
-        let runtimeHash: String
-        if let verified = VXSHA256.normalized(verifiedRuntimeHash) {
-            try validateRegularFile(runtime, fileManager: fileManager)
-            runtimeHash = verified
-        } else {
-            runtimeHash = try hash(of: runtime, fileManager: fileManager)
+        let read: RustBackend.CacheIdentityRead
+        do {
+            read = try RustBackend.cacheIdentity(titleID: titleID,
+                                                 build: build,
+                                                 game: game,
+                                                 runtime: runtime,
+                                                 verifiedRuntimeHash: verifiedRuntimeHash,
+                                                 host: host,
+                                                 d3dMetalVersion: d3dMetalVersion,
+                                                 profile: profile,
+                                                 executableName: executableName)
+        } catch let failure as RustBackend.CacheIdentityFailure {
+            switch failure {
+            case .missingTitle:
+                throw VXCacheIdentityError.missingTitle
+            case .unreadable(let path):
+                throw VXCacheIdentityError.unreadable(path)
+            case .notAFile(let path):
+                throw VXCacheIdentityError.notAFile(path)
+            }
         }
-        let profileHash = try hash(of: profile, fileManager: fileManager)
-        let build = build?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "unknown"
-        let d3dMetalVersion = d3dMetalVersion?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "unknown"
-        let host = host.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "unknown"
-        let executableName = executableName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "victory.exe"
-
-        let canonical = [
-            title,
-            build,
-            String(gameValues.bytes),
-            gameValues.hash,
-            runtimeHash,
-            host,
-            d3dMetalVersion,
-            profileHash,
-            executableName,
-        ].joined(separator: "\u{0}")
-        let digest = SHA256.hash(data: Data(canonical.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-
-        return VXCacheIdentity(titleID: title,
-                               build: build,
-                               gameBytes: gameValues.bytes,
-                               gameHash: gameValues.hash,
-                               runtimeHash: runtimeHash,
-                               host: host,
-                               d3dMetalVersion: d3dMetalVersion,
-                               profileHash: profileHash,
-                               executableName: executableName,
-                               digest: digest)
-    }
-
-    private static func values(of url: URL, fileManager: FileManager) throws -> (bytes: Int64, hash: String) {
-        let values = try validateRegularFile(url, fileManager: fileManager)
-        return (Int64(values.fileSize ?? 0), try hash(of: url, fileManager: fileManager))
-    }
-
-    private static func validateRegularFile(_ url: URL, fileManager: FileManager) throws -> URLResourceValues {
-        guard fileManager.isReadableFile(atPath: url.path) else {
-            throw VXCacheIdentityError.unreadable(url.path)
-        }
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true else {
-            throw VXCacheIdentityError.notAFile(url.path)
-        }
-        return values
-    }
-
-    /// Streams the file so a multi-gigabyte executable never becomes one allocation. Only the
-    /// title executable, runtime executable and profile file reach this path.
-    static func hash(of url: URL, fileManager: FileManager, chunkSize: Int = 1 << 20) throws -> String {
-        guard fileManager.isReadableFile(atPath: url.path) else {
-            throw VXCacheIdentityError.unreadable(url.path)
-        }
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            throw VXCacheIdentityError.unreadable(url.path)
-        }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let data = try handle.read(upToCount: chunkSize) ?? Data()
-            if data.isEmpty { break }
-            hasher.update(data: data)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return VXCacheIdentity(titleID: read.titleID,
+                               build: read.build,
+                               gameBytes: read.gameBytes,
+                               gameHash: read.gameHash,
+                               runtimeHash: read.runtimeHash,
+                               host: read.host,
+                               d3dMetalVersion: read.d3dMetalVersion,
+                               profileHash: read.profileHash,
+                               executableName: read.executableName,
+                               driverIdentity: read.driverIdentity,
+                               digest: read.digest)
     }
 }
 
@@ -198,89 +141,17 @@ public struct VXCacheLayout: Equatable, Sendable {
     }
 
     /// Move this identity's app-owned directory aside. Never delete, never touch the Wine prefix
-    /// or the shared driver cache, and return nil when there is nothing to move. Every path in the
-    /// chain is canonicalized, so a symlinked title root or quarantine parent cannot redirect the
-    /// move outside Elvora's cache.
+    /// or the shared driver cache, and return nil when there is nothing to move. The Rust cache
+    /// module resolves every path in the chain, so a symlinked root cannot redirect the move
+    /// outside Elvora's cache.
     public func quarantine(reason: String = "user",
-                           now: Date = Date(),
-                           fileManager: FileManager = .default) throws -> URL? {
-        let cacheRoot = home.appendingPathComponent("Library/Caches/Elvora/Victory", isDirectory: true)
-            .standardizedFileURL
-        let titleRoot = self.titleRoot.standardizedFileURL
-        let source = identityRoot.standardizedFileURL
-        guard !Self.isSymbolicLink(cacheRoot, fileManager: fileManager),
-              !Self.isSymbolicLink(titleRoot, fileManager: fileManager) else {
-            throw VXCacheQuarantineError.symbolicLink
-        }
-        guard fileManager.fileExists(atPath: source.path) else { return nil }
-        guard !Self.isSymbolicLink(source, fileManager: fileManager) else {
-            throw VXCacheQuarantineError.symbolicLink
-        }
-        let cacheRootResolved = Self.canonical(cacheRoot, fileManager: fileManager)
-        let titleRootResolved = Self.canonical(titleRoot, fileManager: fileManager)
-        let sourceResolved = Self.canonical(source, fileManager: fileManager)
-        guard Self.isContained(titleRootResolved, in: cacheRootResolved),
-              Self.isContained(sourceResolved, in: titleRootResolved) else {
-            throw VXCacheQuarantineError.outsideCacheRoot
-        }
-
-        let quarantine = quarantineRoot.standardizedFileURL
-        if fileManager.fileExists(atPath: quarantine.path),
-           Self.isSymbolicLink(quarantine, fileManager: fileManager) {
-            throw VXCacheQuarantineError.symbolicLink
-        }
-        let quarantineResolved = Self.canonical(quarantine, fileManager: fileManager)
-        guard Self.isContained(quarantineResolved, in: titleRootResolved) else {
-            throw VXCacheQuarantineError.outsideCacheRoot
-        }
-
-        let stamp = Self.timestamp(now)
-        let reason = Self.safeComponent(reason)
-        let name = "\(stamp)-\(reason)-\(identity.short)"
-        try fileManager.createDirectory(at: quarantine, withIntermediateDirectories: true)
-
-        var destination = quarantine.appendingPathComponent(name, isDirectory: true)
-        var suffix = 2
-        while fileManager.fileExists(atPath: destination.path) {
-            destination = quarantine.appendingPathComponent("\(name)-\(suffix)", isDirectory: true)
-            suffix += 1
-        }
-        guard Self.isContained(Self.canonical(destination, fileManager: fileManager), in: cacheRootResolved) else {
-            throw VXCacheQuarantineError.outsideCacheRoot
-        }
-        try fileManager.moveItem(at: source, to: destination)
-        return destination
-    }
-
-    /// Resolve every existing symlink in the path, then append the parts that do not exist yet.
-    /// Foundation leaves a missing trailing component unresolved, which would mix a lexical
-    /// quarantine path with a resolved title root.
-    private static func canonical(_ url: URL, fileManager: FileManager) -> URL {
-        var missing: [String] = []
-        var existing = url.standardizedFileURL
-        while !fileManager.fileExists(atPath: existing.path) {
-            let parent = existing.deletingLastPathComponent()
-            if parent.path == existing.path { break }
-            missing.append(existing.lastPathComponent)
-            existing = parent
-        }
-        var resolved = existing.resolvingSymlinksInPath().standardizedFileURL
-        for component in missing.reversed() {
-            resolved.appendPathComponent(component, isDirectory: false)
-        }
-        return resolved.standardizedFileURL
-    }
-
-    private static func isContained(_ url: URL, in root: URL) -> Bool {
-        let rootPath = root.standardizedFileURL.path
-        let path = url.standardizedFileURL.path
-        return path == rootPath || path.hasPrefix(rootPath + "/")
-    }
-
-    private static func isSymbolicLink(_ url: URL, fileManager: FileManager) -> Bool {
-        guard fileManager.fileExists(atPath: url.path),
-              let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]) else { return false }
-        return values.isSymbolicLink == true
+                           now: Date = Date()) throws -> URL? {
+        try RustBackend.cacheQuarantine(home: home,
+                                        titleID: safeTitleID,
+                                        identity: identity.digest,
+                                        short: identity.short,
+                                        reason: Self.safeComponent(reason),
+                                        now: now)
     }
 
     public static func safeComponent(_ raw: String) -> String {
@@ -301,14 +172,6 @@ public struct VXCacheLayout: Equatable, Sendable {
         }
         return fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
-    }
-
-    private static func timestamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: date)
     }
 }
 
@@ -353,7 +216,6 @@ public struct VXCacheState: Equatable, Sendable {
                             profile: URL,
                             executableName: String = "victory.exe",
                             home: URL,
-                            fileManager: FileManager = .default,
                             driverCacheURL: URL? = nil) throws -> VXCacheState {
         let resolvedSource = source.resolvingSymlinksInPath().standardizedFileURL
         let requested = titleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -367,15 +229,9 @@ public struct VXCacheState: Equatable, Sendable {
                                                 host: host,
                                                 d3dMetalVersion: d3dMetalVersion,
                                                 profile: profile,
-                                                executableName: executableName,
-                                                fileManager: fileManager)
+                                                executableName: executableName)
         return VXCacheState(identity: identity,
                             layout: VXCacheLayout(home: home, titleID: title, identity: identity,
                                                   driverCacheURL: driverCacheURL))
     }
-}
-
-
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

@@ -19,10 +19,11 @@ final class VXManifestTests: XCTestCase {
         String(repeating: String(character), count: 32)
     }
 
-    private func manifest(keys: [String], limit: Int = 2_000) -> VXManifest {
-        VXManifest(titleID: "PPSA01234", build: "01.002.000", identity: "identity",
-                   mode: "optimised", sourceRunToken: "run-token", recordedAt: Date(timeIntervalSince1970: 1_700_000_000.123456),
-                   keys: keys, limit: limit)
+    private func manifest(keys: [String], limit: Int = 2_000) throws -> VXManifest {
+        try VXManifest(titleID: "PPSA01234", build: "01.002.000", identity: "identity",
+                       mode: "optimised", sourceRunToken: "run-token",
+                       recordedAt: Date(timeIntervalSince1970: 1_700_000_000.123456),
+                       keys: keys, limit: limit)
     }
 
     func testNormalizationPreservesOrderAndDropsInvalidAndDuplicateKeys() throws {
@@ -38,7 +39,7 @@ final class VXManifestTests: XCTestCase {
         \(key("c"))
         """.write(to: early, atomically: true, encoding: .utf8)
 
-        let value = try XCTUnwrap(VXManifest(earlyPipelines: early, titleID: "PPSA01234",
+        let value = try XCTUnwrap(try VXManifest(earlyPipelines: early, titleID: "PPSA01234",
                                              build: "01.002.000", identity: "identity",
                                              mode: "optimised", sourceRunToken: "run-token"))
         XCTAssertEqual(value.keys, [first, second, key("c")])
@@ -46,31 +47,32 @@ final class VXManifestTests: XCTestCase {
         XCTAssertFalse(value.truncated)
     }
 
-    func testTheFirstPassCapMarksTheManifestTruncatedWithoutReordering() {
+    func testTheFirstPassCapMarksTheManifestTruncatedWithoutReordering() throws {
         let keys = [key("a"), key("b"), key("c")]
-        let value = manifest(keys: keys, limit: 2)
+        let value = try manifest(keys: keys, limit: 2)
         XCTAssertEqual(value.keys, Array(keys.prefix(2)))
         XCTAssertTrue(value.truncated)
-        XCTAssertNotEqual(value.fingerprint, manifest(keys: Array(keys.prefix(2))).fingerprint)
+        XCTAssertNotEqual(value.fingerprint, try manifest(keys: Array(keys.prefix(2))).fingerprint)
     }
 
-    func testFingerprintCoversMetadataAndKeyOrder() {
+    func testFingerprintCoversMetadataAndKeyOrder() throws {
         let first = key("a")
         let second = key("b")
-        let one = manifest(keys: [first, second])
-        let reordered = manifest(keys: [second, first])
-        let renamed = VXManifest(titleID: "OTHER", build: "01.002.000", identity: "identity",
-                                 mode: "optimised", sourceRunToken: "run-token",
-                                 recordedAt: Date(timeIntervalSince1970: 1_700_000_000),
-                                 keys: [first, second])
+        let one = try manifest(keys: [first, second])
+        let reordered = try manifest(keys: [second, first])
+        let renamed = try VXManifest(titleID: "OTHER", build: "01.002.000", identity: "identity",
+                                     mode: "optimised", sourceRunToken: "run-token",
+                                     recordedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                                     keys: [first, second])
         XCTAssertNotEqual(one.fingerprint, reordered.fingerprint)
         XCTAssertNotEqual(one.fingerprint, renamed.fingerprint)
-        XCTAssertEqual(one.fingerprint, manifest(keys: [first, second]).fingerprint)
+        XCTAssertEqual(one.fingerprint, try manifest(keys: [first, second]).fingerprint)
+        XCTAssertEqual(one.fingerprint, "f23998774649daccb51a0c2a9c8f4e5afc8d56f7ef6612af7f4cadbca203f1a8")
         XCTAssertEqual(one.fingerprint.count, 64)
     }
 
     func testStoreWritesJsonAndSelectionAndValidatesTheFingerprintOnLoad() throws {
-        let value = manifest(keys: [key("a"), key("b")])
+        let value = try manifest(keys: [key("a"), key("b")])
         let store = VXManifestStore(root: root, fileManager: manager)
         try store.save(value)
         let json = store.jsonURL(titleID: value.titleID, identity: value.identity, mode: value.mode)
@@ -95,6 +97,36 @@ final class VXManifestTests: XCTestCase {
         XCTAssertTrue(recovered.repairedText)
         XCTAssertEqual(recovered.manifest, value)
         XCTAssertEqual(try String(contentsOf: text, encoding: .utf8), value.text)
+    }
+
+    func testEvidenceHelperRestartsAfterItStops() throws {
+        let first = try manifest(keys: [key("a")])
+        RustBackend.killEvidenceHelperForTesting()
+        let second = try manifest(keys: [key("a")])
+        XCTAssertEqual(first.fingerprint, second.fingerprint)
+    }
+
+    func testDecodeRejectsInvalidKeysAndDuplicates() throws {
+        let value = try manifest(keys: [key("a"), key("b")])
+        let store = VXManifestStore(root: root, fileManager: manager)
+        try store.save(value)
+        let json = store.jsonURL(titleID: value.titleID, identity: value.identity, mode: value.mode)
+        let original = try JSONSerialization.jsonObject(with: Data(contentsOf: json)) as? [String: Any]
+        for keys in [[key("A"), key("b")], [key("a"), key("a")]] {
+            var object = try XCTUnwrap(original)
+            object["keys"] = keys
+            try JSONSerialization.data(withJSONObject: object).write(to: json)
+            XCTAssertThrowsError(try store.load(titleID: value.titleID, identity: value.identity,
+                                                mode: value.mode)) {
+                XCTAssertEqual($0 as? VXManifestError, .invalidKeys)
+            }
+        }
+        var legacy = try XCTUnwrap(original)
+        legacy.removeValue(forKey: "truncated")
+        try JSONSerialization.data(withJSONObject: legacy).write(to: json)
+        let loaded = try XCTUnwrap(try store.load(titleID: value.titleID, identity: value.identity,
+                                                  mode: value.mode))
+        XCTAssertFalse(loaded.truncated)
     }
 
     func testArchiveRequiresACleanRunAndArchivesTheSourceOrder() throws {

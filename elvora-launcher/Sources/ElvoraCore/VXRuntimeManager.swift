@@ -273,9 +273,8 @@ public enum VXRuntimeManager {
     }
 
     private static func gitState(root: URL) -> (head: String, status: String, stamp: String)? {
-        // Scope both identity and status to the runtime checkout. The vendored checkout is a
-        // subdirectory of Elvora; an unrelated commit or dirty file elsewhere in the app must
-        // not make its verified runtime stale.
+        // Scope both identity and status to the runtime checkout. An unrelated commit or dirty
+        // file elsewhere in the app must not make its verified runtime stale.
         guard let head = gitOutput(root: root, arguments: ["log", "-1", "--format=%H", "--", "."]),
               let status = gitOutput(root: root, arguments: ["status", "--porcelain", "--", "."]) else {
             return nil
@@ -283,8 +282,8 @@ public enum VXRuntimeManager {
         let cleanHead = head.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHead.isEmpty else { return nil }
         // `git -C <subdir> status --porcelain` names paths from the repository root, not from
-        // <subdir>. The vendored checkout is a subdirectory of Elvora, so resolve against the
-        // top level or every hash would silently be `MISSING`.
+        // <subdir>, so resolve against the repository top level or every hash would silently
+        // be `MISSING`.
         let top = gitOutput(root: root, arguments: ["rev-parse", "--show-toplevel"])
             .flatMap { URL(fileURLWithPath: $0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? root
         return (cleanHead, status, sourceStamp(status: status, root: top))

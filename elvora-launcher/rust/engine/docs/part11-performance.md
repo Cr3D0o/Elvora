@@ -189,7 +189,8 @@ normal path avoids this cost. This is instrumentation overhead, not game profili
 - No separate register-allocation, SIMD execution, thread-scheduling or allocator timing. Register
   allocation is inside translation; the others are absent.
 - The JIT fixture has no persistent cache, so cached-versus-uncached comparison is not exposed.
-- The profiler does not yet hook a real presenter, game command list or VORTEX process.
+- The profiler does not yet hook the Metal presenter, a game command list or the VORTEX process;
+  `gpu-present` reports its own CPU upload/encode/wait counters separately.
 - The comparison is descriptive; it has no bootstrap interval and never produces a superiority
   verdict. It refuses different sample/iteration counts, CPU brands, architectures and engine
   versions; a default 300-frame synthetic run is also shorter than five seconds, so it is marked as
@@ -198,7 +199,8 @@ normal path avoids this cost. This is instrumentation overhead, not game profili
 
 ## Part 12 handoff
 
-1. Add a native presenter and a real per-frame timestamp source; keep a synthetic basis distinct.
+1. Hook the native `MetalPresenter` and a real per-frame timestamp source into the profiler; keep a
+   synthetic basis distinct from a presented game frame.
 2. Add a supported VORTEX frame trace or per-frame hook so 1%/0.1% lows have per-frame evidence.
 3. Add Metal counter sampling and, if the wrapper permits, command-buffer GPU time; never infer
    GPU time from CPU wait.

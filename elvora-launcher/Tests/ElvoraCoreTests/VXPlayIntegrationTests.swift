@@ -35,10 +35,10 @@ final class VXPlayIntegrationTests: XCTestCase {
             if text.contains("frame presented") { break }
             Thread.sleep(forTimeInterval: 1)
         }
-        let running = VXPlay.status(log: log)
+        let running = try VXPlay.status(log: log)
         let outcome = VXPlay.stop(session, timeout: 30)
         stopped = true
-        let finished = VXPlay.status(log: log)
+        let finished = try VXPlay.status(log: log)
         text = (try? String(contentsOf: log, encoding: .utf8)) ?? text
 
         XCTAssertEqual(running.host, "d3d12", "the runtime must draw through D3DMetal")

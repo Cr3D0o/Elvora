@@ -188,12 +188,14 @@ Implemented and tested:
   render target, compiles an inline vertex/fragment pipeline once and caches it, encodes a clear
   plus one triangle, waits for the command buffer and reads every pixel back. `arcane gpu-triangle`
   reports it as one counted frame (`frames: 1`, `draws: 1`) and refuses with a structured error
-  when Metal is unavailable. This is an offscreen bring-up frame: no drawable, no window, no title
-  content, so it is not a presenter and not a title frame.
+  when Metal is unavailable. This is an offscreen bring-up frame: no drawable, no window and no
+  title content, so it is not a presented frame and not a title frame. Separately,
+  `arcane-platform::presenter` and `arcane gpu-present` provide a reusable windowed Metal presenter
+  for synthetic test patterns and ARCANE's own software frames.
 
 Not implemented, and refused rather than approximated: general RDNA decoding, descriptor/root
-state reconstruction, a title-requested shader path, title graphics pipelines and a Metal
-presenter. `translate_to_msl` accepts only the selected GTA VI image-copy operation group and
+state reconstruction, a title-requested shader path, title graphics pipelines and guest command
+lists reaching the presenter. `translate_to_msl` accepts only the selected GTA VI image-copy operation group and
 names the first word outside it:
 
 ```text
@@ -420,8 +422,8 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
    queue/completion semantics are not.
 4. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
 5. `d3d12_xs` has a genuine device, real buffer/texture creation and five live DIRECT/COMPUTE
-   queues and fences in the current title run, but command lists and a presenter are missing, so no
-   frame is ever produced by the title.
+   queues and fences in the current title run, but command lists are missing and the Metal
+   presenter is not connected to Xbox submissions, so no frame is ever produced by the title.
 6. One real GTA VI image-copy operation group is decoded and dispatched, but general RDNA
    decoding and title resource/root binding do not exist, so no title-requested shader path is
    available yet.

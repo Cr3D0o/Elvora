@@ -94,10 +94,15 @@ func performanceRecord(context: Context) throws -> CLIOutcome {
         Thread.sleep(forTimeInterval: 0.25)
     }
     let stop = VXPlay.stop(session, timeout: 20)
-    let status = VXPlay.status(for: session)
+    let status = try VXPlay.status(for: session)
     let log = session.plan.log
-    let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-    let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
+    let text: String
+    do {
+        text = try String(contentsOf: log, encoding: .utf8)
+    } catch {
+        throw CLIError.compatibility("The runtime log could not be read: \(error.localizedDescription)")
+    }
+    let signals = try VXRunSignals(logText: text, titleExit: status.titleExit)
     let clean = signals.isClean && !stop.forced && stop.exited && status.titleExit == "0"
     guard clean, plan.cacheApplied, let cache = plan.cache else {
         throw CLIError.compatibility("The recording run was not clean, so no manifest was archived. Verify the title exited 0; the log is \(log.path).")
@@ -244,7 +249,7 @@ func performancePrebuild(context: Context) throws -> CLIOutcome {
                                         mode: mode) else {
         throw CLIError.compatibility("No recorded pipeline manifest exists for this exact cache identity and performance side.")
     }
-    guard let packRoot = VXPrebuildPolicy.packRoot(for: plan) else {
+    guard let packRoot = try VXPrebuildPolicy.packRoot(for: plan) else {
         throw CLIError.compatibility("No regular Game/shaders.rpf exists beside the original title executable; host prebuild was not started.")
     }
     let pressure = VXMemoryTelemetry.pressureLevel()
@@ -384,27 +389,35 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     }
     let stop = VXPlay.stop(session, timeout: 20)
     let elapsed = max(0, Date().timeIntervalSince(startedAt))
-    let status = VXPlay.status(for: session)
+    let status = try VXPlay.status(for: session)
     let log = session.plan.log
-    let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-    let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
-    let clean = signals.isClean && !stop.forced && stop.exited && status.titleExit == "0"
-    let evidence = VXStartupEvidence.read(log: log)
-    // The report windows and pipeline counters are parsed once, then shared by the optional
+    let text: String
+    do {
+        text = try String(contentsOf: log, encoding: .utf8)
+    } catch {
+        throw CLIError.compatibility("The runtime log could not be read: \(error.localizedDescription)")
+    }
+    // The report windows and runtime log evidence are parsed once, then shared by the optional
     // evidence archive and the output below. Warm/prebuild attach only when the baseline manifest
     // is exactly this run's manifest.
-    let parsedFrames = VXFrameLog.parse(in: text)
-    let frameSummary = VXFrameLog.summarize(parsedFrames.samples,
-                                             warmupFrames: plan.warmupFrames,
-                                             unparsedFrameLines: parsedFrames.unparsed)
-    var pipeline = VXPipelineEvidence.read(logText: text) ?? VXPipelineEvidence()
+    let created = (try? log.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+    let logEvidence = try VXLogEvidence.read(logText: text, createdAt: created,
+                                             titleExit: status.titleExit)
+    let signals = logEvidence.signals
+    let clean = signals.isClean && !stop.forced && stop.exited && status.titleExit == "0"
+    let evidence = logEvidence.startup
+    let parsedFrames = try VXFrameLog.parse(in: text)
+    let frameSummary = try VXFrameLog.summarize(parsedFrames.samples,
+                                                 warmupFrames: plan.warmupFrames,
+                                                 unparsedFrameLines: parsedFrames.unparsed)
+    var pipeline = logEvidence.pipeline ?? VXPipelineEvidence()
     let exactManifest = evidenceBaseline.manifest?.fingerprint
     pipeline.attach(warm: evidenceBaseline.warm.flatMap { $0.manifestFingerprint == exactManifest ? $0 : nil },
                     prebuild: evidenceBaseline.prebuild.flatMap { $0.manifestFingerprint == exactManifest ? $0 : nil })
     // A pause marker belongs to this run only. Clear it after every stop so a crash or a forced
     // stop cannot make the next prepared launch inherit background work that never resumes.
     VXPipelineAheadPolicy.clearPause(cacheURL: cache.cacheURL)
-    _ = try VXManifestRecorder.attachStartup(plan: plan, log: log,
+    _ = try VXManifestRecorder.attachStartup(plan: plan, startup: evidence,
                                              runToken: plan.runToken, clean: clean)
     let warmForReport = manifest.flatMap { (try? warmStore.load())?.result(for: $0) }
     let report = VXCache.report(cache: cache.layout.cacheURL, driver: cache.layout.driverCacheURL,
@@ -701,7 +714,7 @@ func performanceFrames(context: Context) throws -> CLIOutcome {
     } catch {
         throw CLIError.compatibility("The VORTEX log could not be read: \(error.localizedDescription)")
     }
-    let runtimeBuild = VXFrameLog.runtimeBuild(in: text)
+    let runtimeBuild = try VXFrameLog.runtimeBuild(in: text)
     let sceneValue = scene?.rawValue ?? "unknown"
     let limitations = [
         "Frame-only report: no per-identity cache snapshot or pipeline manifest was attached.",

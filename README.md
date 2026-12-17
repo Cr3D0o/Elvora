@@ -40,7 +40,7 @@ Wine/Metal and contains no VIctory code. (`VX` remains the internal code prefix 
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | 🏎 | **[Elvora: Open Road](#elvora-open-road)**, built in | An original native Rust title: a procedural neon city, arcade car physics, 12 beacons, HUD and minimap, all drawn by its own renderer, bitmap font and PNG writer. No third-party game assets or engines. It is first in the library and launches natively with Play, as Elvora's own built-in showcase instead of the external GTA VI / Americas path. |
-| ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. The current PlayStation play path still uses the relinker/MoltenVK bundle; ARCANE's native presenter is not wired into it yet. |
+| ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. ARCANE has its own tested Metal window presenter and frame path for its own frames, but the current PlayStation play path still uses the relinker/MoltenVK bundle. |
 | 🎮 | **VORTEX · Xbox**, external-runtime orchestration | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness, cache identity, preparation and logs. It starts with the checkout's own configuration; the candidate launch profile is opt-in, and its A/B is a present-capped loading scene, not gameplay. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
 
 Everything in the launcher, Elvora: Open Road and ARCANE is native: no Electron and no bundled
@@ -49,8 +49,7 @@ chooses an optional external Xbox runtime, which is why no VIctory code is linke
 `Elvora.app`. ARCANE has a genuine Metal-backed D3D12.X device, real buffer/texture resources,
 real DIRECT/COMPUTE/COPY command queues and genuine `MTLSharedEvent`-backed fences; the app-level
 queue probe submits completed Metal command buffers and a verified blit fill, and the fence probe
-waits on a real guest event after Metal completion. Command lists, a Metal presenter, a frame and
-gameplay remain unimplemented, so no native ARCANE frame is claimed.
+waits on a real guest event after Metal completion. A real Metal window presenter (`arcane gpu-present`) presents synthetic test frames, and `arcane run <elf> --present` presents the runtime's software bring-up frames; command lists, guest-rendered game frames and gameplay remain unimplemented, so no game frame is claimed.
 
 ## Current status
 
@@ -169,7 +168,7 @@ Implemented and tested:
 - TLS: callbacks run in order before entry with `DLL_PROCESS_ATTACH`; the main thread and `CreateThread` workers get their own TEB and zero-filled TLS block from the template.
 - CPU: CMOVcc, SETcc, SHLD/SHRD, BSWAP, a verified SSE/SSE2 subset (`movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`), string operations with REP/REPE/REPNE and DF, `CPUID`, `RDTSC`, and the earlier interpreter subset.
 
-Not implemented yet: command-list execution, general RDNA decoding, most AVX-256 arithmetic, SSE3+, x87, and the Metal presenter. The D3D12.X device, its Metal buffer/texture backend, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences are implemented. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
+Not implemented yet: command-list execution, general RDNA decoding, most AVX-256 arithmetic, SSE3+, x87, and connecting guest-rendered frames to the Metal presenter. The D3D12.X device, its Metal buffer/texture backend, DIRECT/COMPUTE/COPY command queues, `MTLSharedEvent`-backed fences and the window presenter are implemented. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
 
 ## Architecture
 
@@ -191,7 +190,9 @@ flowchart LR
 elvora-launcher/        the product: SwiftUI app and its one Rust workspace
   Sources/              launcher UI and ElvoraCore
   rust/Cargo.toml       the workspace that builds every Rust program the app ships
-  rust/core/            SELF → ELF conversion backend
+  rust/core/            SELF → ELF conversion backend and launcher decoding commands
+  rust/codecs/          Rust game codecs (UnrealPak, ATRAC9 theme songs)
+  rust/vortex/          VORTEX cache identity, hashing and quarantine
   rust/unlocker/        relink supervisor
   rust/engine/          ARCANE engine crates (arcane-*, elvora-self)
   rust/titles/openroad/ original Rust title: Elvora: Open Road
@@ -214,6 +215,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
 | [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | VORTEX identity, the comparison with the external VIctory runtime, and evidence-based improvements for both layers |
 | [elvora-launcher/rust/titles/openroad/README.md](elvora-launcher/rust/titles/openroad/README.md) | Elvora: Open Road: controls, headless rendering, PNG output and the original Rust title layout |
+| [docs/releases/0.11.0-rc.1.md](docs/releases/0.11.0-rc.1.md) | 0.11.0-rc.1 release notes: Rust backend and VORTEX crate migration, pure-Rust ATRAC9 theme songs, removal of the vendored VIctory tree and bridge, and ARCANE's Metal window presenter |
 | [docs/releases/0.10.0-rc.1.md](docs/releases/0.10.0-rc.1.md) | 0.10.0-rc.1 release notes: Elvora: Open Road as the built-in Rust showcase instead of the external Americas path, plus the pending ARCANE, KRYPTA and VORTEX changes |
 | [docs/releases/0.8.3.md](docs/releases/0.8.3.md) | 0.8.3 release notes: ARCANE's offscreen Metal render pass and VX's per-title cache identity and non-destructive quarantine |
 | [docs/releases/0.8.2.md](docs/releases/0.8.2.md) | 0.8.2 release notes: the runtime's GPU backend stays visible after exit, and the CPU/GPU split stated precisely |
@@ -250,7 +252,6 @@ Elvora is **source-available**, not open source. The proposed **Elvora Source-Av
 - **You may not** redistribute the original or a modified version, repackage or republish Elvora under another name, sell or commercially distribute it, or remove copyright and attribution notices without prior written permission.
 - **Attribution** is required for any permitted published derivative: identify Elvora as the original project, preserve notices, identify your changes and do not imply endorsement.
 - **Third-party material** keeps its own licence. See [THIRD_PARTY_NOTICES.md](elvora-launcher/THIRD_PARTY_NOTICES.md) and the licence texts under `elvora-launcher/THIRD_PARTY_LICENSES/`.
-- **Separately licensed components** keep their own licence: `elvora-launcher/gpl/victory-bridge` is GPL-3.0-or-later, is not built into `Elvora.app` and is not linked by any Elvora crate. See [elvora-launcher/gpl/README.md](elvora-launcher/gpl/README.md).
 - **Prior releases** distributed under GPL-2.0 remain available under that licence. The new licence does not revoke rights already granted for those releases.
 
 Permission requests go through the project's repository: [github.com/Cr3D0o/Elvora](https://github.com/Cr3D0o/Elvora). No private contact address is published here. Have the terms reviewed by qualified counsel before relying on them.

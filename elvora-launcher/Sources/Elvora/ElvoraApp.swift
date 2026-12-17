@@ -73,6 +73,9 @@ struct ElvoraApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.global(qos: .utility).async {
+            RustBackend.prewarmEvidenceService()
+        }
         DispatchQueue.main.async {
             guard let window = NSApp.windows.first else { return }
             // Its background color and opacity follow the theme (GlassWindowHook): black, or clear
@@ -120,6 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// elvora:// links, and folders opened with Elvora from Finder.
     func application(_ application: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated { AppModel.received(urls) }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        RustBackend.shutdownEvidenceService()
     }
 }
 

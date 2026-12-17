@@ -41,8 +41,7 @@ final class VXCacheIdentityTests: XCTestCase {
                                 host: host,
                                 d3dMetalVersion: d3dMetalVersion,
                                 profile: profile ?? self.profile,
-                                home: root,
-                                fileManager: manager)
+                                home: root)
     }
 
     func testTheIdentityUsesTheTitleAndChangesWithContent() throws {
@@ -97,6 +96,23 @@ final class VXCacheIdentityTests: XCTestCase {
         XCTAssertEqual(unsafe.layout.safeTitleID, "escape")
         XCTAssertFalse(unsafe.cacheURL.path.contains(".."))
         XCTAssertTrue(unsafe.cacheURL.path.hasPrefix(root.path + "/Library/Caches/Elvora/Victory/"))
+    }
+
+    func testAnEmptyTitleAndANonRegularInputAreRefusedWithTypedErrors() throws {
+        XCTAssertThrowsError(try VXCacheIdentity.make(titleID: "   ",
+                                                      game: game,
+                                                      runtime: runtime,
+                                                      host: "d3d12",
+                                                      profile: profile)) { error in
+            XCTAssertEqual(error as? VXCacheIdentityError, .missingTitle)
+        }
+        XCTAssertThrowsError(try VXCacheIdentity.make(titleID: "PPSA01234",
+                                                      game: root,
+                                                      runtime: runtime,
+                                                      host: "d3d12",
+                                                      profile: profile)) { error in
+            XCTAssertEqual(error as? VXCacheIdentityError, .notAFile(root.path))
+        }
     }
 
     func testMissingTitleFallsBackToTheSourceFolder() throws {
@@ -177,8 +193,7 @@ final class VXCacheIdentityTests: XCTestCase {
         let cache = try VXCacheState.make(titleID: "PPSA01234", build: "01.002.000",
                                           source: game, runtime: runtime,
                                           host: "d3d12", d3dMetalVersion: "4.0b3",
-                                          profile: profile, home: linkedHome,
-                                          fileManager: manager)
+                                          profile: profile, home: linkedHome)
         try manager.createDirectory(at: cache.cacheURL, withIntermediateDirectories: true)
         try Data("cache".utf8).write(to: cache.cacheURL.appendingPathComponent("keep.bin"))
 

@@ -2256,7 +2256,7 @@
   "quitAnyway": "Quit anyway",
   "quitUnlocksDetail": "Cancel and quit throws the work away. To stop and go on later, go back and use Pause, and keep the launcher open.",
   "quitRemovingNote": "Removing games can be neither paused nor cancelled.",
-  "engineArcaneDetail": "Elvora's PlayStation engine. The current PlayStation play path uses the relinker/MoltenVK bundle; ARCANE's native renderer is not wired into it yet, so no native-frame claim is made.",
+  "engineArcaneDetail": "Elvora's PlayStation engine. The current PlayStation play path uses the relinker/MoltenVK bundle; ARCANE has its own Metal window presenter and frame path, but is not wired into that retail play path yet, so no game-frame claim is made.",
   "themeObsidian": "Obsidian",
   "themeNeonTokyo": "Neon Tokyo",
   "themeDeepOcean": "Deep Ocean",

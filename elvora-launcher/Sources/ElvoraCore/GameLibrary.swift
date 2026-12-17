@@ -241,7 +241,7 @@ public enum GameLibrary {
         }
         // An Xbox Series title: a console PE32+ and no PS5 eboot.bin. It is listed with what the
         // image asks for. The native ARCANE diagnostic can map it; play goes through VORTEX, which
-        // starts the separate GPL VIctory process (docs/victory-integration-2026-12-04.md).
+        // starts the separate external VIctory process across a process boundary.
         if !fileManager.fileExists(atPath: eboot.path), let image = XboxReader.title(in: folder) {
             return Game(folder: folder, titleID: image.identifier, name: image.titleName, version: "", icon: nil,
                         background: nil, music: nil, executable: .xbox, xbox: image)

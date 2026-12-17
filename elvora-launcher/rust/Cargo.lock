@@ -27,7 +27,6 @@ dependencies = [
  "arcane-platform",
  "arcane-protocol",
  "arcane-runtime",
- "arcane-victory",
  "arcane-xbox",
  "elvora-self",
  "flate2",
@@ -70,13 +69,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arcane-inspect"
-version = "0.1.0"
-dependencies = [
- "arcane-elf",
-]
-
-[[package]]
 name = "arcane-loader"
 version = "0.1.0"
 dependencies = [
@@ -106,6 +98,7 @@ version = "0.1.0"
 dependencies = [
  "block",
  "metal",
+ "objc",
  "sha2",
 ]
 
@@ -115,14 +108,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "arcane-run"
-version = "0.1.0"
-dependencies = [
- "arcane-cpu",
- "arcane-loader",
 ]
 
 [[package]]
@@ -140,14 +125,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arcane-victory"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "arcane-xbox"
 version = "0.1.0"
 dependencies = [
@@ -158,6 +135,12 @@ dependencies = [
  "metal",
  "xbox-detect",
 ]
+
+[[package]]
+name = "atrac9"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c554a46d5a4e6dfd1cf8c4ec8cc0f79cde48dd8aa75ab036ac4e9ea3a434f19"
 
 [[package]]
 name = "binary-reader"
@@ -290,6 +273,8 @@ version = "0.1.0"
 dependencies = [
  "elvora-codecs",
  "elvora-self",
+ "elvora-vortex",
+ "serde",
  "serde_json",
  "zip",
 ]
@@ -298,6 +283,7 @@ dependencies = [
 name = "elvora-codecs"
 version = "0.1.0"
 dependencies = [
+ "atrac9",
  "flate2",
 ]
 
@@ -320,6 +306,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "elvora-vortex"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

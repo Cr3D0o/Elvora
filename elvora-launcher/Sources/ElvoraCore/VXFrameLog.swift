@@ -33,45 +33,11 @@ public struct VXFrameSample: Codable, Equatable, Sendable {
         self.droppedPerFrame = droppedPerFrame
     }
 
-    private static let pattern = try? NSRegularExpression(
-        pattern: "[0-9]+(?:\\.[0-9]+)? fps, ([0-9]+(?:\\.[0-9]+)?) ms/frame \\(([0-9]+(?:\\.[0-9]+)?) preparing.*?;\\s*([0-9]+(?:\\.[0-9]+)?) on the GPU(?:;.*?)?\\), ([0-9]+) draws/frame")
-    private static let copiesPattern = try? NSRegularExpression(
-        pattern: "copies ([0-9]+(?:\\.[0-9]+)?) ms ([0-9]+(?:\\.[0-9]+)?) MB, textures ([0-9]+(?:\\.[0-9]+)?) ms ([0-9]+(?:\\.[0-9]+)?) MB")
-    private static let copyBackPattern = try? NSRegularExpression(
-        pattern: "copying back ([0-9]+(?:\\.[0-9]+)?) MB")
-    private static let droppedPattern = try? NSRegularExpression(
-        pattern: "dropped ([0-9]+(?:\\.[0-9]+)?) without a host pipeline")
-
     /// Parses `30.0 fps, 33.4 ms/frame (0.8 preparing: ...; 7.7 on the GPU; ...), 11 draws/frame`.
-    /// A line that does not carry the core fields is skipped rather than filled in. Optional
-    /// counters stay nil when the runtime did not print them.
-    public static func parse(_ line: String) -> VXFrameSample? {
-        guard let pattern else { return nil }
-        let range = NSRange(line.startIndex..., in: line)
-        guard let match = pattern.firstMatch(in: line, options: [], range: range) else { return nil }
-        func number(_ index: Int) -> Double? {
-            guard let range = Range(match.range(at: index), in: line) else { return nil }
-            return Double(line[range])
-        }
-        guard let frameTime = number(1), let preparing = number(2),
-              let gpu = number(3), let draws = number(4) else { return nil }
-
-        func optionalNumber(_ expression: NSRegularExpression?, _ index: Int) -> Double? {
-            guard let expression,
-                  let match = expression.firstMatch(in: line, options: [], range: range),
-                  match.numberOfRanges > index,
-                  let valueRange = Range(match.range(at: index), in: line) else { return nil }
-            return Double(line[valueRange])
-        }
-
-        let copies = optionalNumber(copiesPattern, 2)
-        let textures = optionalNumber(copiesPattern, 4)
-        let copyBack = optionalNumber(copyBackPattern, 1)
-        let dropped = optionalNumber(droppedPattern, 1)
-        return VXFrameSample(frameTimeMS: frameTime, preparingMS: preparing,
-                             gpuMS: gpu, drawsPerFrame: Int(draws),
-                             copiesMBPerFrame: copies, texturesMBPerFrame: textures,
-                             copiesBackMBPerFrame: copyBack, droppedPerFrame: dropped)
+    /// A line that does not carry the core fields is skipped rather than filled in. The line
+    /// grammar and optional counters live in `elvora-vortex::frame_log`.
+    public static func parse(_ line: String) throws -> VXFrameSample? {
+        try RustBackend.frameLogParse(text: line).samples.first
     }
 }
 
@@ -238,129 +204,37 @@ public enum VXFrameLog {
     public static let defaultWarmupFrames = 5
 
     /// Parses every frame report line and counts the lines that looked like one but lost a core
-    /// field. A malformed line is not evidence, but it is reported instead of disappearing.
-    public static func parse(in text: String) -> (samples: [VXFrameSample], unparsed: Int) {
-        var samples: [VXFrameSample] = []
-        var unparsed = 0
-        for rawLine in text.split(separator: "\n") {
-            let line = String(rawLine)
-            if let sample = VXFrameSample.parse(line) {
-                samples.append(sample)
-            } else if line.contains("ms/frame") || (line.contains(" fps,") && line.contains("draws/frame")) {
-                unparsed += 1
-            }
-        }
-        return (samples, unparsed)
+    /// field. The line scan and count live in `elvora-vortex::frame_log`.
+    public static func parse(in text: String) throws -> (samples: [VXFrameSample], unparsed: Int) {
+        try RustBackend.frameLogParse(text: text)
     }
 
-    public static func samples(in text: String) -> [VXFrameSample] {
-        parse(in: text).samples
+    public static func samples(in text: String) throws -> [VXFrameSample] {
+        try parse(in: text).samples
     }
 
     /// The runtime's own build line (`build          Series …`), for a frame-only report. This is
     /// read as written; it is never inferred from an Elvora build or a file timestamp.
-    public static func runtimeBuild(in text: String) -> String? {
-        for rawLine in text.split(separator: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.hasPrefix("build") else { continue }
-            let value = line.dropFirst("build".count).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty { return value }
-        }
-        return nil
+    public static func runtimeBuild(in text: String) throws -> String? {
+        try RustBackend.frameLogRuntimeBuild(text: text)
     }
 
-    /// Reads `path`, then summarises it. A missing file, a log without frame lines, a log whose
-    /// frame times are all zero and a log that the warm-up empties are four different answers.
+    /// Reads `path`, then summarises it in Rust. A missing file, a log without frame lines, a log
+    /// whose frame times are all zero and a log that the warm-up empties are four different answers.
     public static func read(path: String, warmupFrames: Int = defaultWarmupFrames) throws -> VXFrameSummary {
-        guard FileManager.default.fileExists(atPath: path) else {
-            throw VXFrameLogError.notFound(path: path)
-        }
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
-            throw VXFrameLogError.unreadable(path: path)
-        }
-        return try summary(in: text, path: path, warmupFrames: warmupFrames)
+        try RustBackend.frameLogRead(path: path, warmupFrames: warmupFrames)
     }
 
-    /// Summarises `text`, reporting a refusal with the exact counts it saw.
+    /// Summarises `text` in Rust, reporting a refusal with the exact counts it saw.
     public static func summary(in text: String, path: String, warmupFrames: Int) throws -> VXFrameSummary {
-        let parsed = parse(in: text)
-        let samples = parsed.samples
-        guard !samples.isEmpty else {
-            if parsed.unparsed > 0 {
-                throw VXFrameLogError.malformedOnly(path: path, unparsed: parsed.unparsed)
-            }
-            throw VXFrameLogError.noFrames(path: path)
-        }
-        guard samples.contains(where: { $0.frameTimeMS > 0 }) else {
-            throw VXFrameLogError.noPositiveFrameTime(path: path, lines: samples.count)
-        }
-        guard let summary = summarize(samples, warmupFrames: warmupFrames,
-                                      unparsedFrameLines: parsed.unparsed) else {
-            throw VXFrameLogError.nothingMeasurableAfterWarmup(
-                path: path, lines: samples.count, warmup: max(0, warmupFrames))
-        }
-        return summary
+        try RustBackend.frameLogSummary(text: text, path: path, warmupFrames: warmupFrames)
     }
 
-    /// The caller owns the warm-up policy; the library does not default it.
+    /// The caller owns the warm-up policy; the library does not default it. The nearest-rank
+    /// percentiles and report-window arithmetic live in `elvora-vortex::frame_log`.
     public static func summarize(_ samples: [VXFrameSample], warmupFrames: Int,
-                                 unparsedFrameLines: Int = 0) -> VXFrameSummary? {
-        let warmup = max(0, warmupFrames)
-        // A frame the runtime printed without a positive time is not measured evidence, and it is
-        // not counted as one: every field below describes the same set of report windows.
-        let afterWarmup = samples.dropFirst(warmup)
-        let measured = afterWarmup.filter { $0.frameTimeMS > 0 }
-        guard !measured.isEmpty else { return nil }
-        let frameTimes = measured.map(\.frameTimeMS).sorted()
-        let preparing = measured.map(\.preparingMS).sorted()
-        let gpu = measured.map(\.gpuMS).sorted()
-        let draws = measured.map(\.drawsPerFrame).sorted()
-        let mean = frameTimes.reduce(0, +) / Double(frameTimes.count)
-        let variance = frameTimes.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(frameTimes.count)
-        let slowCount = max(1, frameTimes.count / 100)
-        let slowMean = frameTimes.suffix(slowCount).reduce(0, +) / Double(slowCount)
-        let dropped = measured.compactMap(\.droppedPerFrame)
-        return VXFrameSummary(
-            frames: measured.count,
-            skippedWarmupFrames: warmup,
-            unmeasurableFrames: afterWarmup.count - measured.count,
-            medianFrameTimeMS: percentile(frameTimes, 0.5),
-            p95FrameTimeMS: percentile(frameTimes, 0.95),
-            p99FrameTimeMS: percentile(frameTimes, 0.99),
-            maxFrameTimeMS: frameTimes[frameTimes.count - 1],
-            minFrameTimeMS: frameTimes[0],
-            meanFrameTimeMS: mean,
-            slowestOnePercentMeanFrameTimeMS: slowMean,
-            frameTimeStdDevMS: variance.squareRoot(),
-            medianPreparingMS: percentile(preparing, 0.5),
-            medianGPUMS: percentile(gpu, 0.5),
-            medianDrawsPerFrame: lowerMedian(draws),
-            medianCopiesMBPerFrame: optionalPercentile(measured.compactMap(\.copiesMBPerFrame), 0.5),
-            medianTexturesMBPerFrame: optionalPercentile(measured.compactMap(\.texturesMBPerFrame), 0.5),
-            medianCopiesBackMBPerFrame: optionalPercentile(measured.compactMap(\.copiesBackMBPerFrame), 0.5),
-            droppedPerFrameMedian: optionalPercentile(dropped, 0.5),
-            droppedPerFrameMax: dropped.max(),
-            droppedFrameReports: dropped.count,
-            unparsedFrameLines: max(0, unparsedFrameLines))
-    }
-
-    /// Nearest rank: with 20 frames the 95th percentile is the 19th sorted frame, not an
-    /// interpolation that no frame reached.
-    private static func percentile(_ sorted: [Double], _ fraction: Double) -> Double {
-        guard !sorted.isEmpty else { return 0 }
-        let rank = Int((fraction * Double(sorted.count)).rounded(.up)) - 1
-        return sorted[min(max(rank, 0), sorted.count - 1)]
-    }
-
-    private static func optionalPercentile(_ values: [Double], _ fraction: Double) -> Double? {
-        guard !values.isEmpty else { return nil }
-        return percentile(values.sorted(), fraction)
-    }
-
-    /// The lower median, the same frame `percentile(_, 0.5)` picks, without a detour through
-    /// `Double`.
-    private static func lowerMedian(_ sorted: [Int]) -> Int {
-        guard !sorted.isEmpty else { return 0 }
-        return sorted[(sorted.count - 1) / 2]
+                                 unparsedFrameLines: Int = 0) throws -> VXFrameSummary? {
+        try RustBackend.frameLogSummarize(samples: samples, warmupFrames: warmupFrames,
+                                          unparsedFrameLines: unparsedFrameLines)
     }
 }

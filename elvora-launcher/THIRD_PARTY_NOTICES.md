@@ -14,56 +14,18 @@ package versions are recorded in `Package.resolved`.
 
 | Component | Version / source | Licence | Notes |
 | --- | --- | --- | --- |
-| LibAtrac9 (`Sources/CAtrac9`) | 2018, Alex Barney | MIT | `THIRD_PARTY_LICENSES/LibAtrac9-MIT.txt` |
 | Noto Sans fonts (`Fonts/`) | Noto Project Authors | SIL Open Font License 1.1 | `THIRD_PARTY_LICENSES/Noto-OFL.txt`; the full `Fonts/OFL.txt` travels beside the fonts |
 | WebRTC Swift package (`stasel/WebRTC`) | 155.0.0 | BSD-3-Clause | `THIRD_PARTY_LICENSES/WebRTC-BSD-3-Clause.txt` |
 | LiveKit client SDK (`livekit/client-sdk-swift`) | 2.18.0 | Apache-2.0 | `THIRD_PARTY_LICENSES/Apache-2.0.txt`, NOTICE included |
 | LiveKit UniFFI XCFramework (`livekit/livekit-uniffi-xcframework`) | 0.1.9 | Apache-2.0 | `THIRD_PARTY_LICENSES/LiveKit-UniFFI-Apache-2.0.txt` |
 | LiveKit WebRTC XCFramework (`livekit/webrtc-xcframework`) | 150.7871.3 | MIT | `THIRD_PARTY_LICENSES/LiveKit-WebRTC-MIT.txt` |
-| VIctory-macOS source (`third_party/victory-macos`) | commit `d6436a3cf84c40c4621619578fbc10235e1e5ef2` | GPL-3.0-or-later | Vendored unmodified, **not linked**; `THIRD_PARTY_LICENSES/GPL-3.0-or-later.txt`; provenance in `third_party/victory-macos/ELVORA-PROVENANCE.md` |
-| `victory-bridge` (`gpl/victory-bridge`) | Elvora-authored 0.1.0 | GPL-3.0-or-later | Separately licensed component, **not linked** into Elvora and not in `Elvora.app`; scope note in `gpl/README.md` |
 
 LiveKit's NOTICE is reproduced in `THIRD_PARTY_LICENSES/LiveKit-NOTICE.txt`.
-
-## Vendored source: VIctory-macOS (GPL-3.0-or-later)
-
-`third_party/victory-macos/` is the complete VIctory-macOS source tree at
-commit `d6436a3cf84c40c4621619578fbc10235e1e5ef2`, imported unmodified on
-2026-12-04. It keeps upstream's GPL-3.0-or-later `LICENSE`, its `README.md`,
-`CONTRIBUTING.md` and all copyright notices. Its origin returned HTTP 451 with
-a Take-Two notice at import time; the source came from a complete pre-takedown
-clone. A 576-entry SHA-256 manifest and the full provenance record are in
-`third_party/victory-macos/ELVORA-PROVENANCE.md`.
-
-This material is **not** a member of Elvora's Cargo workspace and no Elvora
-crate or binary links it. `gpl/victory-bridge/` is a separate
-GPL-3.0-or-later program that uses two of the vendored crates; ARCANE runs it
-as a child process and reads JSON from it. Elvora claims no copyright in this
-material and places no additional restriction on it. A distributed copy of the
-bridge must carry the GPL text and the complete corresponding source for the
-bridge and the vendored tree.
-
-The GPL source is not part of `Elvora.app` and is not built by the application's
-build. See `docs/victory-integration-2026-12-04.md` for the boundary and the
-specific operations that were rejected because they would create a combined
-work.
-
-## Separately licensed component: victory-bridge (GPL-3.0-or-later)
-
-`gpl/victory-bridge/` is written for Elvora but released under
-GPL-3.0-or-later because it links the vendored VIctory crates. The root licence's
-definitions do not carve it out textually: §1.2 calls Elvora source "Software"
-unless it is Third-Party Material, and §1.7 limits Third-Party Material to
-material owned by a third party. The bridge is Elvora-authored, so a literal
-reading would put it under the root licence, while GPL-3.0 §10 forbids adding
-that licence's restrictions to it.
-
-The intended scope is stated in `gpl/README.md`: the directory is a separately
-licensed component under its own `LICENSE`, not "Software" under the root
-licence, not built into `Elvora.app`, and not linked by any Elvora crate. The
-licensor should make that textual by adding a "Separately Licensed Component"
-category to §1.2/§1.7, or by moving the directory outside this repository. This
-notice does not amend the licence.
+Theme-song ATRAC9 decoding uses the pure-Rust `atrac9` crate (MIT), listed under
+Rust dependencies; its licence is in `THIRD_PARTY_LICENSES/Atrac9-MIT.txt`.
+The vendored VIctory source tree, `victory-bridge` and the `arcane-victory` client
+were removed. VORTEX uses only a user-supplied external VIctory checkout, across a
+process boundary; no VIctory code is linked or shipped in `Elvora.app`.
 
 ## Rust dependencies
 
@@ -75,10 +37,16 @@ covered by the root `LICENSE`.
 | --- | --- | --- |
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
 | `arbitrary` | 1.5.0 | MIT OR Apache-2.0 |
+| `atrac9` | 0.1.1 | MIT |
+| `bitflags` | 1.3.2 | MIT/Apache-2.0 |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
+| `block` | 0.1.6 | MIT |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
 | `bumpalo` | 3.20.4 | MIT OR Apache-2.0 |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
+| `core-foundation` | 0.9.4 | MIT OR Apache-2.0 |
+| `core-foundation-sys` | 0.8.7 | MIT OR Apache-2.0 |
+| `core-graphics-types` | 0.1.3 | MIT OR Apache-2.0 |
 | `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 |
 | `crossbeam-utils` | 0.8.23 | MIT OR Apache-2.0 |
@@ -89,6 +57,9 @@ covered by the root `LICENSE`.
 | `errno` | 0.3.15 | MIT OR Apache-2.0 |
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT |
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 |
+| `foreign-types` | 0.5.0 | MIT/Apache-2.0 |
+| `foreign-types-macros` | 0.2.4 | MIT/Apache-2.0 |
+| `foreign-types-shared` | 0.3.1 | MIT/Apache-2.0 |
 | `generic-array` | 0.14.7 | MIT |
 | `getrandom` | 0.4.3 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
@@ -97,9 +68,13 @@ covered by the root `LICENSE`.
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `log` | 0.4.35 | MIT OR Apache-2.0 |
+| `malloc_buf` | 0.0.6 | MIT |
 | `memchr` | 2.8.3 | Unlicense OR MIT |
+| `metal` | 0.29.0 | MIT OR Apache-2.0 |
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
+| `objc` | 0.2.7 | MIT |
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 |
+| `paste` | 1.0.15 | MIT OR Apache-2.0 |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 |
 | `r-efi` | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
@@ -119,6 +94,7 @@ covered by the root `LICENSE`.
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 |
 | `zip` | 2.6.1 | MIT |
+| `zlib-rs` | 0.6.8 | Zlib |
 | `zmij` | 1.0.23 | MIT |
 | `zopfli` | 0.8.4 | Apache-2.0 |
 
@@ -141,7 +117,7 @@ dependency in this list is GPL-only.
   were actually distributed under GPL-2.0 remain under that licence; see
   section 14.3 of `LICENSE`.
 - `r-efi` is dual-licensed with an LGPL-2.1-or-later alternative, but it is a target-specific crate for UEFI builds and is not linked into the macOS application. Counsel should confirm that no target-specific dependency with reciprocal obligations is shipped in a particular build.
-- The WebRTC frameworks and the macOS system libarchive may carry additional third-party notices inside their binary distributions. Those notices have not been exhaustively enumerated here; counsel should inspect the packaged frameworks before a public binary release.
+- The WebRTC frameworks may carry additional third-party notices inside their binary distributions. Those notices have not been exhaustively enumerated here; counsel should inspect the packaged frameworks before a public binary release.
 - Apache-2.0 components require preservation of their notices and licence
   texts; the LiveKit NOTICE and Apache text are included. BSD-3-Clause and MIT
   components require preservation of their copyright and permission notices;
@@ -149,9 +125,7 @@ dependency in this list is GPL-only.
 - This notice does not replace a full dependency-licence review for a public
   binary release. Legal counsel should confirm that the packaged frameworks and
   every resolved crate are accompanied by the notices their licences require.
-- The GPL-3.0-or-later VIctory source under `third_party/` is deliberate
-  third-party material, not a dependency of Elvora's crates or application. It
-  is reached only across a process boundary; linking it into an Elvora binary
-  or bundling the bridge into `Elvora.app` would create obligations Elvora's
-  own licence does not permit, and neither is done. Counsel should confirm the
-  aggregation analysis for any distribution model that includes the bridge.
+- The vendored GPL-3.0-or-later VIctory source tree and `victory-bridge` are no
+  longer part of this repository. The optional VORTEX path drives only the
+  user's separate external VIctory checkout across a process boundary; no part
+  of it is linked into or shipped with `Elvora.app`.

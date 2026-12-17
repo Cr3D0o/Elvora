@@ -18,8 +18,8 @@ final class VXPerformanceOverlayLayoutTests: XCTestCase {
         return stats
     }
 
-    private func progress() -> VXPreparationProgress {
-        let manifest = VXManifest(titleID: "PPSA00001", build: "01.000", identity: "cache",
+    private func progress() throws -> VXPreparationProgress {
+        let manifest = try VXManifest(titleID: "PPSA00001", build: "01.000", identity: "cache",
                                   mode: "checkout", sourceRunToken: "run-1",
                                   keys: [String(repeating: "a", count: 32)])
         return VXPreparationProgress.make(manifest: manifest, warm: nil, prebuild: nil,
@@ -73,19 +73,19 @@ final class VXPerformanceOverlayLayoutTests: XCTestCase {
         makeHost(style: style, model: model, width: width, frameWidth: width).fittingSize
     }
 
-    func testDetailedPanelIsTallEnoughForPreparationRows() {
+    func testDetailedPanelIsTallEnoughForPreparationRows() throws {
         let withoutPreparation = contentSize(style: .detailed, model: model(stats: stats(),
                                                                             progress: nil))
         let withPreparation = contentSize(style: .detailed,
-                                          model: model(stats: stats(), progress: progress()))
+                                          model: model(stats: stats(), progress: try progress()))
         print("detailed overlay: without preparation \(withoutPreparation), with \(withPreparation)")
         XCTAssertGreaterThan(withPreparation.height, withoutPreparation.height,
                              "the preparation section must add visible height, not clip")
         XCTAssertGreaterThanOrEqual(withPreparation.height, 1)
     }
 
-    func testDetailedPanelMatchesItsRenderedHeight() {
-        let model = model(stats: stats(), progress: progress())
+    func testDetailedPanelMatchesItsRenderedHeight() throws {
+        let model = model(stats: stats(), progress: try progress())
         let fitted = fittedSize(style: .detailed, model: model)
         let sized = contentSize(style: .detailed, model: model)
         print("detailed overlay: fitted \(fitted), panel \(sized)")
@@ -94,8 +94,8 @@ final class VXPerformanceOverlayLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(sized.height, 800, "the panel is capped to the display")
     }
 
-    func testMinimalPanelFitsItsLineAndExpandsForLongCounts() {
-        let normal = model(stats: stats(), progress: progress())
+    func testMinimalPanelFitsItsLineAndExpandsForLongCounts() throws {
+        let normal = model(stats: stats(), progress: try progress())
         let fitted = fittedSize(style: .minimal, model: normal)
         let sized = contentSize(style: .minimal, model: normal)
         print("minimal overlay: fitted \(fitted), panel \(sized)")
@@ -121,8 +121,8 @@ final class VXPerformanceOverlayLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(rendered.height, narrow.height + 1)
     }
 
-    func testRenderedDetailedViewFitsTheMeasuredPanelAtNarrowWidths() {
-        let model = model(stats: stats(), progress: progress())
+    func testRenderedDetailedViewFitsTheMeasuredPanelAtNarrowWidths() throws {
+        let model = model(stats: stats(), progress: try progress())
         let sized = contentSize(style: .detailed, model: model,
                                 available: CGSize(width: 320, height: 600))
         let rendered = renderedSize(style: .detailed, model: model, width: sized.width)
@@ -133,8 +133,8 @@ final class VXPerformanceOverlayLayoutTests: XCTestCase {
                                  "the rendered root must fit the panel's measured height")
     }
 
-    func testPanelContentViewTakesTheMeasuredSize() {
-        let model = model(stats: stats(), progress: progress())
+    func testPanelContentViewTakesTheMeasuredSize() throws {
+        let model = model(stats: stats(), progress: try progress())
         let size = contentSize(style: .detailed, model: model)
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -147,11 +147,11 @@ final class VXPerformanceOverlayLayoutTests: XCTestCase {
         XCTAssertEqual(panel.contentView?.frame.height ?? 0, size.height, accuracy: 0.5)
     }
 
-    func testLivePanelHostUsesTheMeasuredSize() {
-        let model = model(stats: stats(), progress: progress())
+    func testLivePanelHostUsesTheMeasuredSize() throws {
+        let model = model(stats: stats(), progress: try progress())
         let size = contentSize(style: .detailed, model: model)
         let panel = VXPerformanceOverlayPanel(
-            gameName: "GTA VI", stats: stats(), progress: progress(), style: .detailed,
+            gameName: "GTA VI", stats: stats(), progress: try progress(), style: .detailed,
             corner: .topLeft, accent: .blue, pid: 0, processPIDs: [])
         panel.show()
         defer { panel.close() }

@@ -3,7 +3,8 @@
 Elvora has two console identities:
 
 - **ARCANE** owns PlayStation titles. The current PlayStation play path is the existing
-  relinker/MoltenVK bundle; ARCANE's native renderer has no command-list/presenter frame yet.
+  relinker/MoltenVK bundle; ARCANE has a Metal presenter for its own software/synthetic frames,
+  but no guest command-list or guest game frame yet.
 - **VORTEX** manages Xbox sessions. VORTEX is Elvora's Xbox orchestration, caching and evidence layer;
   it drives the user's separate **VIctory** GPL process under Wine and Metal. No VIctory code is
   linked into `Elvora.app`. VORTEX does not execute guest code; the native engine remains ARCANE.
@@ -128,8 +129,9 @@ baseline exist.
    sides use the same profile.
 6. Never call a menu, loading screen or host-side ASTRIX frame a gameplay result.
 
-ARCANE's current PlayStation path cannot satisfy this protocol: it has no frame/presenter path, so
-its renderer/JIT/culling/streaming entries remain gated. The native `xbox-start` diagnostic is an
+ARCANE's current PlayStation path cannot satisfy this protocol: it has no guest-rendered frame path
+(the Metal presenter currently shows only software/synthetic frames), so its
+renderer/JIT/culling/streaming entries remain gated. The native `xbox-start` diagnostic is an
 instruction-budget probe, not a VORTEX performance run.
 
 ## Current evidence

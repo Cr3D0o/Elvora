@@ -6,6 +6,7 @@ resolver = "2"
 members = [
     "core",
     "codecs",
+    "vortex",
     "unlocker",
     "engine/crates/*",
     "titles/*",

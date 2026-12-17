@@ -23,7 +23,7 @@ final class VXStartupEvidenceTests: XCTestCase {
         2026-12-05T23:39:58.312000Z  INFO victory_gpu::queue: frame presented frame=2
         """.write(to: log, atomically: true, encoding: .utf8)
         let created = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-05T23:39:50Z"))
-        let evidence = try XCTUnwrap(VXStartupEvidence.read(log: log, logCreatedAt: created))
+        let evidence = try XCTUnwrap(try VXStartupEvidence.read(log: log, logCreatedAt: created))
         XCTAssertEqual(evidence.timeToFirstFrameSeconds, 8.145, accuracy: 0.0001)
         XCTAssertEqual(evidence.firstFrameTimesMS.count, 2)
         XCTAssertEqual(evidence.firstFrameTimesMS[0], 8_145, accuracy: 0.1)
@@ -40,7 +40,7 @@ final class VXStartupEvidenceTests: XCTestCase {
         """
         try text.write(to: log, atomically: true, encoding: .utf8)
         let created = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-05T23:39:50Z"))
-        let evidence = try XCTUnwrap(VXStartupEvidence.read(log: log, logCreatedAt: created))
+        let evidence = try XCTUnwrap(try VXStartupEvidence.read(log: log, logCreatedAt: created))
         let ahead = try XCTUnwrap(evidence.pipelineAhead)
         XCTAssertEqual(ahead.started, 20)
         XCTAssertEqual(ahead.completed, 17)
@@ -64,7 +64,7 @@ final class VXStartupEvidenceTests: XCTestCase {
         """
         try text.write(to: log, atomically: true, encoding: .utf8)
         let created = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-05T23:39:50Z"))
-        let ahead = try XCTUnwrap(VXStartupEvidence.read(log: log, logCreatedAt: created)?.pipelineAhead)
+        let ahead = try XCTUnwrap(try VXStartupEvidence.read(log: log, logCreatedAt: created)?.pipelineAhead)
         XCTAssertEqual(ahead.started, 0)
         XCTAssertEqual(ahead.completed, 3)
         XCTAssertEqual(ahead.queueLimit, 0)
@@ -78,7 +78,7 @@ final class VXStartupEvidenceTests: XCTestCase {
         2026-12-05T23:39:58.145000Z  INFO victory_gpu::queue: frame presented frame=1
         """.write(to: log, atomically: true, encoding: .utf8)
         let created = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-05T23:39:50Z"))
-        let evidence = try XCTUnwrap(VXStartupEvidence.read(log: log, logCreatedAt: created))
+        let evidence = try XCTUnwrap(try VXStartupEvidence.read(log: log, logCreatedAt: created))
         XCTAssertNil(evidence.pipelineAhead)
     }
 
@@ -86,15 +86,15 @@ final class VXStartupEvidenceTests: XCTestCase {
         let log = root.appendingPathComponent("run.log")
         try "frame presented (since the last line: draws) frame=1\n"
             .write(to: log, atomically: true, encoding: .utf8)
-        XCTAssertNil(VXStartupEvidence.read(log: log, logCreatedAt: Date()))
+        XCTAssertNil(try VXStartupEvidence.read(log: log, logCreatedAt: Date()))
     }
 
     func testTheManifestStoreCanFindTheNewestValidManifestForDisplay() throws {
         let store = VXManifestStore(root: root)
-        let first = VXManifest(titleID: "TITLE", build: "1", identity: "id", mode: "checkout",
+        let first = try VXManifest(titleID: "TITLE", build: "1", identity: "id", mode: "checkout",
                                sourceRunToken: "one", recordedAt: Date(timeIntervalSince1970: 100),
                                keys: [String(repeating: "a", count: 32)])
-        let second = VXManifest(titleID: "TITLE", build: "1", identity: "id", mode: "optimised",
+        let second = try VXManifest(titleID: "TITLE", build: "1", identity: "id", mode: "optimised",
                                 sourceRunToken: "two", recordedAt: Date(timeIntervalSince1970: 200),
                                 keys: [String(repeating: "b", count: 32)])
         try store.save(first)

@@ -256,7 +256,7 @@ final class PerformanceLabTests: XCTestCase {
     private let measuredFrameLine = "2026-12-05T14:37:43.714057Z  INFO victory_gpu::host: 30.0 fps, 33.4 ms/frame (0.8 preparing: copies 0.3 ms 1.6 MB, textures 0.0 ms 0.0 MB; 7.7 on the GPU; 0.0 copying back 0.0 MB), 11 draws/frame, dropped 0 without a host pipeline"
 
     func testAVXFrameLineParsesEveryMeasuredField() throws {
-        let sample = try XCTUnwrap(VXFrameSample.parse(measuredFrameLine))
+        let sample = try XCTUnwrap(try VXFrameSample.parse(measuredFrameLine))
         XCTAssertEqual(sample.frameTimeMS, 33.4)
         XCTAssertEqual(sample.preparingMS, 0.8)
         XCTAssertEqual(sample.gpuMS, 7.7)
@@ -267,17 +267,17 @@ final class PerformanceLabTests: XCTestCase {
         XCTAssertEqual(sample.copiesBackMBPerFrame, 0.0)
     }
 
-    func testALogWithoutAFrameReportYieldsNoSamples() {
+    func testALogWithoutAFrameReportYieldsNoSamples() throws {
         let text = "image: game.exe\nmetal: Apple M3\ntls: 1 callback(s) installed\n"
-        XCTAssertTrue(VXFrameLog.samples(in: text).isEmpty)
-        XCTAssertNil(VXFrameLog.summarize(VXFrameLog.samples(in: text), warmupFrames: 0))
+        XCTAssertTrue(try VXFrameLog.samples(in: text).isEmpty)
+        XCTAssertNil(try VXFrameLog.summarize(try VXFrameLog.samples(in: text), warmupFrames: 0))
     }
 
     func testVXFrameSummaryUsesNearestRankPercentilesAndDropsWarmup() throws {
         let samples = zip([10.0, 20.0, 30.0, 40.0], [7, 9, 11, 13]).map { frame, draws in
             VXFrameSample(frameTimeMS: frame, preparingMS: 1, gpuMS: 4, drawsPerFrame: draws)
         }
-        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.frames, 4)
         XCTAssertEqual(summary.medianFrameTimeMS, 20)
         XCTAssertEqual(summary.p95FrameTimeMS, 40)
@@ -287,22 +287,22 @@ final class PerformanceLabTests: XCTestCase {
         XCTAssertEqual(summary.medianDrawsPerFrame, 9)
         XCTAssertEqual(summary.medianFPS, 50)
 
-        let warmed = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 3))
+        let warmed = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 3))
         XCTAssertEqual(warmed.frames, 1)
         XCTAssertEqual(warmed.skippedWarmupFrames, 3)
         XCTAssertEqual(warmed.medianFrameTimeMS, 40)
         XCTAssertEqual(warmed.medianDrawsPerFrame, 13)
-        XCTAssertNil(VXFrameLog.summarize(samples, warmupFrames: 4))
+        XCTAssertNil(try VXFrameLog.summarize(samples, warmupFrames: 4))
     }
 
     func testAShortLogIsNotALogWithoutFrames() throws {
         let short = "INFO victory_gpu::host: 30.0 fps, 33.3 ms/frame (0.8 preparing: copies 0.0 ms 0.0 MB; 7.9 on the GPU; 0.0 copying back 0.0 MB), 11 draws/frame"
-        let samples = VXFrameLog.samples(in: short)
+        let samples = try VXFrameLog.samples(in: short)
         XCTAssertEqual(samples.count, 1)
-        XCTAssertNil(VXFrameLog.summarize(samples, warmupFrames: 5))
+        XCTAssertNil(try VXFrameLog.summarize(samples, warmupFrames: 5))
         XCTAssertEqual(refusal(of: short, warmup: 5),
                        .nothingMeasurableAfterWarmup(path: "run.log", lines: 1, warmup: 5))
-        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.frames, 1)
         XCTAssertEqual(summary.medianFrameTimeMS, 33.3)
     }
@@ -310,7 +310,7 @@ final class PerformanceLabTests: XCTestCase {
     func testAFrameWithoutAPositiveTimeIsNotCounted() throws {
         let samples = [VXFrameSample(frameTimeMS: 0, preparingMS: 0, gpuMS: 0, drawsPerFrame: 0),
                        VXFrameSample(frameTimeMS: 33.3, preparingMS: 1, gpuMS: 8, drawsPerFrame: 11)]
-        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.frames, 1)
         XCTAssertEqual(summary.medianFrameTimeMS, 33.3)
         XCTAssertEqual(summary.unmeasurableFrames, 1)
@@ -398,7 +398,7 @@ final class PerformanceLabTests: XCTestCase {
         let samples = [VXFrameSample(frameTimeMS: 33.3, preparingMS: 1, gpuMS: 8, drawsPerFrame: 11),
                        VXFrameSample(frameTimeMS: 0, preparingMS: 0, gpuMS: 0, drawsPerFrame: 0),
                        VXFrameSample(frameTimeMS: 33.5, preparingMS: 1, gpuMS: 8, drawsPerFrame: 11)]
-        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.frames, 2)
         XCTAssertEqual(summary.unmeasurableFrames, 1)
         XCTAssertEqual(summary.fields["unmeasurable_frames"] as? Int, 1)
@@ -409,7 +409,7 @@ final class PerformanceLabTests: XCTestCase {
         let samples = zip([10.0, 20.0, 30.0, 40.0], [7, 9, 11, 13]).map { frame, draws in
             VXFrameSample(frameTimeMS: frame, preparingMS: 1, gpuMS: 4, drawsPerFrame: draws)
         }
-        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        let summary = try XCTUnwrap(try VXFrameLog.summarize(samples, warmupFrames: 0))
         XCTAssertEqual(summary.report,
                        "4 report window(s) (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · p99 40.00 ms · max 40.00 ms · 1% low 25.0 fps · report CV 44.7% · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame · dropped draws not reported")
         XCTAssertEqual(summary.fields.count, 32)

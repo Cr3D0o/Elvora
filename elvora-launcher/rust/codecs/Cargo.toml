@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Pure-Rust ATRAC9 decoder for games' theme songs (MIT, see THIRD_PARTY_NOTICES.md).
+atrac9 = "0.1"
 
 [lints.rust]
 unsafe_code = "forbid"

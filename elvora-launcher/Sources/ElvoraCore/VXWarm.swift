@@ -50,31 +50,8 @@ public enum VXWarmPolicy {
                                 cache: VXCacheState,
                                 manifestURL: URL,
                                 mode: String) throws {
-        try validate(manifest)
-        guard manifest.version == VXManifest.schemaVersion else {
-            throw VXManifestError.unsupportedVersion(manifest.version)
-        }
-        guard manifest.identity == cache.identity.digest else {
-            throw VXPrebuildError.manifestIdentityMismatch
-        }
-        guard manifest.titleID == cache.identity.titleID else {
-            throw VXPrebuildError.manifestIdentityMismatch
-        }
-        guard manifest.mode == mode else {
-            throw VXPrebuildError.manifestModeMismatch(manifest.mode, mode)
-        }
-        if !manifest.build.isEmpty, manifest.build != cache.identity.build {
-            throw VXPrebuildError.manifestBuildMismatch(manifest.build, cache.identity.build)
-        }
-        guard let values = try? manifestURL.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize,
-              size <= VXManifestStore.maximumTextBytes else {
-            throw VXManifestError.textMismatch
-        }
-        guard let text = try? String(contentsOf: manifestURL, encoding: .utf8),
-              text == manifest.text else {
-            throw VXManifestError.textMismatch
-        }
+        try RustBackend.warmValidate(manifest: manifest, cache: cache,
+                                     manifestURL: manifestURL, mode: mode)
     }
 }
 

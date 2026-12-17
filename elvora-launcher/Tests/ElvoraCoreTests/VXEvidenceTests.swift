@@ -11,7 +11,7 @@ final class VXEvidenceTests: XCTestCase {
     }
 
     private func frameSummary(_ samples: [VXFrameSample], warmup: Int = 0) -> VXFrameSummary {
-        guard let summary = VXFrameLog.summarize(samples, warmupFrames: warmup) else {
+        guard let summary = try! VXFrameLog.summarize(samples, warmupFrames: warmup) else {
             fatalError("the test fixture has no measurable frame report")
         }
         return summary
@@ -21,10 +21,11 @@ final class VXEvidenceTests: XCTestCase {
                          cache: VXCacheCondition? = .warm,
                          summary: VXFrameSummary? = nil,
                          samples: [VXFrameSample]? = nil) -> VXRunContext {
-        let effectiveSummary = summary ?? VXFrameLog.summarize(
+        let fallback = try! VXFrameLog.summarize(
             (0..<6).map { _ in VXFrameSample(frameTimeMS: 100, preparingMS: 1, gpuMS: 50,
                                              drawsPerFrame: 4_800) },
             warmupFrames: VXFrameLog.defaultWarmupFrames)
+        let effectiveSummary = summary ?? fallback
         return VXRunContext(scene: scene, cacheApplied: true,
                      cache: cache.map { VXCacheEvidence(state: $0, bytes: 1_024, files: 2) },
                      manifest: VXManifestEvidence(fingerprint: "manifest-test", build: "1.0",
@@ -92,30 +93,30 @@ final class VXEvidenceTests: XCTestCase {
 
     func testAParsedLineKeepsOnlyTheOptionalCountersItActuallyPrinted() throws {
         let full = "2026-12-05T14:37:43.714057Z  INFO victory_gpu::host: 30.0 fps, 33.4 ms/frame (0.8 preparing: copies 0.3 ms 1.6 MB, textures 0.0 ms 0.0 MB; 7.7 on the GPU; 0.0 copying back 0.0 MB), 11 draws/frame, dropped 0.5 without a host pipeline"
-        let parsed = try XCTUnwrap(VXFrameSample.parse(full))
+        let parsed = try XCTUnwrap(try VXFrameSample.parse(full))
         XCTAssertEqual(parsed.droppedPerFrame, 0.5)
         XCTAssertEqual(parsed.copiesMBPerFrame, 1.6)
 
         let old = "INFO victory_gpu::host: 30.0 fps, 33.4 ms/frame (0.8 preparing: copies 0.3 ms 1.6 MB; 7.7 on the GPU), 11 draws/frame"
-        let oldParsed = try XCTUnwrap(VXFrameSample.parse(old))
+        let oldParsed = try XCTUnwrap(try VXFrameSample.parse(old))
         XCTAssertNil(oldParsed.droppedPerFrame)
         XCTAssertNil(oldParsed.texturesMBPerFrame)
         XCTAssertNil(oldParsed.copiesBackMBPerFrame)
     }
 
-    func testMalformedFrameLinesAreCountedInsteadOfDisappearing() {
+    func testMalformedFrameLinesAreCountedInsteadOfDisappearing() throws {
         let text = """
         30.0 fps, 33.4 ms/frame (0.8 preparing: copies 0.3 ms 1.6 MB; 7.7 on the GPU), 11 draws/frame
         30.0 fps, not-a-frame-time ms/frame, 11 draws/frame
         unrelated log line
         """
-        let parsed = VXFrameLog.parse(in: text)
+        let parsed = try VXFrameLog.parse(in: text)
         XCTAssertEqual(parsed.samples.count, 1)
         XCTAssertEqual(parsed.unparsed, 1)
         let summary = frameSummary(parsed.samples)
         XCTAssertEqual(summary.unparsedFrameLines, 0)
-        let withMalformed = VXFrameLog.summarize(parsed.samples, warmupFrames: 0,
-                                                 unparsedFrameLines: parsed.unparsed)
+        let withMalformed = try VXFrameLog.summarize(parsed.samples, warmupFrames: 0,
+                                                     unparsedFrameLines: parsed.unparsed)
         XCTAssertEqual(withMalformed?.unparsedFrameLines, 1)
         XCTAssertTrue(withMalformed?.report.contains("could not be parsed") == true)
     }
@@ -129,7 +130,7 @@ final class VXEvidenceTests: XCTestCase {
         shaders from the cache and translated so far hits=22 misses=4
         pipeline ahead summary pending=0 queue_limit=2048 started=6 completed=5 failed=1 reused=2 skipped=1 paused=0 admitted=8 first_use_cold=3 first_use_waits=1 first_use_wait_ms=12.5 ahead_first_use_ready=4 ahead_first_use_waits=1 ahead_first_use_wait_ms=2.5
         """
-        var evidence = try XCTUnwrap(VXPipelineEvidence.read(logText: log))
+        var evidence = try XCTUnwrap(try VXLogEvidence.read(logText: log).pipeline)
         XCTAssertEqual(evidence.hostPipelinesMade, 12)
         XCTAssertEqual(evidence.hostPipelinesLoaded, 30)
         XCTAssertEqual(evidence.hostPipelinesStartedEarly, 4)
@@ -150,7 +151,7 @@ final class VXEvidenceTests: XCTestCase {
         XCTAssertEqual(evidence.aheadSkipped, 1)
         XCTAssertTrue(evidence.summary.contains("12 made"))
 
-        let manifest = VXManifest(titleID: "gta", build: "1.0", identity: "id",
+        let manifest = try VXManifest(titleID: "gta", build: "1.0", identity: "id",
                                   mode: "optimised", sourceRunToken: "run",
                                   keys: [String(repeating: "a", count: 32)])
         let warm = VXWarmResult(manifestFingerprint: manifest.fingerprint, requestedKeys: 1,
@@ -220,7 +221,7 @@ final class VXEvidenceTests: XCTestCase {
         for index in 0..<5 {
             differentWarmup.append(run(mode: "checkout", p50: 100, at: Double(index * 2)))
             var candidate = run(mode: "optimised", p50: 90, at: Double(index * 2 + 1))
-            candidate.context?.frameSummary = VXFrameLog.summarize(
+            candidate.context?.frameSummary = try! VXFrameLog.summarize(
                 (0..<6).map { _ in VXFrameSample(frameTimeMS: 90, preparingMS: 1,
                                                  gpuMS: 50, drawsPerFrame: 4_800) },
                 warmupFrames: 0)

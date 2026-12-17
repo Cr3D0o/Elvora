@@ -20,7 +20,7 @@ playability or performance claim.
 
 | Identity | What it is | What it owns | What it does not own |
 | --- | --- | --- | --- |
-| **ARCANE** | Elvora's built-in native Rust engine | PlayStation loader, guest memory, x86-64 interpreter, HLE boundary, the native Xbox `xbox-stages`/`xbox-start` diagnostic | The Xbox Play path, VIctory's Windows runtime, a native presenter/frame |
+| **ARCANE** | Elvora's built-in native Rust engine | PlayStation loader, guest memory, x86-64 interpreter, HLE boundary, the native Xbox `xbox-stages`/`xbox-start` diagnostic, and a Metal window presenter for its own frames | The Xbox Play path, VIctory's Windows runtime, guest-rendered game frames |
 | **VORTEX** | Elvora's Xbox orchestration, caching and evidence layer. Formerly **VX (Victory eXecution)**. | Readiness, staging, cache identity and quarantine, manifest capture, warm/prebuild policy, one heavy-job lock, launch lifecycle, logs, startup and A/B evidence | Guest execution, graphics, shaders, memory semantics, VIctory internals |
 | **VIctory** | The external GPL-3.0-or-later Xbox runtime at the user's checkout | Windows PE execution under Wine/Rosetta, D3D12 through D3DMetal (or its own D3D12-on-Metal host), shader translation, HLE, driver and host-pipeline caches | Elvora's product identity, cache policy, readiness UI or evidence schema |
 
@@ -29,11 +29,11 @@ external engine).** If "internal engine" means the component that executes guest
 natively, that component is **ARCANE**, not VORTEX. VORTEX does not replace ARCANE and does not
 become a second native runtime.
 
-The boundary is deliberate and is recorded in
-[`elvora-launcher/docs/victory-owned-runtime.md`](../elvora-launcher/docs/victory-owned-runtime.md):
-no VIctory crate is in Elvora's Cargo workspace or `Package.swift`, the runtime is not copied into
-`Elvora.app`, and the GPL source remains beside the build. VORTEX is an aggregation and control
-layer, not a combined work.
+The boundary is deliberate: no VIctory crate is in Elvora's Cargo workspace or `Package.swift`,
+the runtime and its source are not copied into `Elvora.app` or this repository, and VORTEX drives
+only the user's separate external VIctory checkout across a process boundary. VORTEX is an
+aggregation and control layer, not a combined work. The earlier vendored VIctory tree and
+`victory-bridge` were removed.
 
 ## 2. VORTEX vs VIctory: the new Elvora layer and the old external engine
 
@@ -64,12 +64,12 @@ runs the guest natively under Wine/Rosetta instead of interpreting it.
 | --- | --- | --- |
 | **Execution model** | Native x86-64 interpreter in Elvora, with an HLE boundary and a Metal-backed D3D12.X device path. The current native start is bounded and diagnostic: it executes guest code, creates the device and reports the exact stop, but presents no frame. | Runs the Xbox PE under CrossOver Wine plus Rosetta 2. No interpreter or JIT of its own; the host CPU executes translated Windows code. |
 | **Loader / CPU** | Clean-room ELF/PE loader, overlay and relocation handling, guest thread and TLS setup, and an interpreter with ASTRIX metrics. It still needs broader support-DLL coverage and a JIT before it can carry retail titles. | `victory-loader::prepare` converts the title into a DLL and lets the Windows loader map it. TLS and thread attach/detach are redirected around that conversion. |
-| **Graphics / shaders** | Metal-backed D3D12.X resources, queues, fences and a native Xbox GPU path; command-list recording and a presenter are still bring-up work. RDNA shader blobs have a parser and scalar MSL scaffold, not a complete shader compiler. | D3D12 through Apple D3DMetal, or its own `d3d12.dll` over DXMT `winemetal`. GFX10/DXBC/DXIL is lowered to DXIL 6.6 and passed to Metal Shader Converter; console wave64 runs as two 32-lane waves. |
+| **Graphics / shaders** | Metal-backed D3D12.X resources, queues, fences and a native Xbox GPU path; command-list recording and connecting guest frames to the Metal presenter are still bring-up work. A reusable Metal presenter already draws ARCANE's synthetic/software frames. RDNA shader blobs have a parser and scalar MSL scaffold, not a complete shader compiler. | D3D12 through Apple D3DMetal, or its own `d3d12.dll` over DXMT `winemetal`. GFX10/DXBC/DXIL is lowered to DXIL 6.6 and passed to Metal Shader Converter; console wave64 runs as two 32-lane waves. |
 | **Memory** | Guest arena, unified heap and partial 64 KiB GDK heap semantics; memory ownership is native and explicit. | `xmem.dll` over host `VirtualAlloc2`, pagefile-backed physical pages, texture heaps, the shader arena and compiling workers. |
 | **Filesystem / RPF** | Read-only package provider over the dump; it can expose files but has no complete RPF/RPF9 table-of-contents mounter. | Virtual drives, long-path handling and DirectStorage worker queues. It also has **no RPF/RPF9 table-of-contents decoder or mounter**; an archive is an opaque byte stream. |
 | **HLE** | The Xbox HLE boundary exists for the native diagnostic, but coverage is deliberately narrow and refuses what it cannot implement. | Broad XMem, DirectStorage, GameInput, XGameRuntime and D3D12.X implementations, with explicit refusals where the API is unsupported. |
-| **Evidence** | ASTRIX metrics, a staged native-start report and explicit stop reasons. There is no frame evidence yet. | Frame report, pipeline counts, exit line, HLE/GPU refusals and library load/save counters. |
-| **Licensing** | Elvora source-available code, no GPL runtime linked into the app. | GPL-3.0-or-later, separate process, upstream attribution and complete corresponding source kept beside the build. |
+| **Evidence** | ASTRIX metrics, a staged native-start report and explicit stop reasons. There is a synthetic/software-frame presenter path, but no guest game-frame evidence yet. | Frame report, pipeline counts, exit line, HLE/GPU refusals and library load/save counters. |
+| **Licensing** | Elvora source-available code, no GPL runtime linked into the app. | GPL-3.0-or-later at the user's separate external checkout; no VIctory code is linked into the app or shipped in this repository. |
 
 **What ARCANE already does well.** It has a real loader, interpreter and guest-memory model rather
 than a mock; its HLE boundary refuses unimplemented calls instead of pretending success; its
@@ -83,9 +83,11 @@ playable:
 1. **Close the support-DLL gap before widening the title set.** Track every unresolved import and
    HLE refusal by title, and make the native-start report say which DLL or call stopped it. A
    retail title should fail with a named missing contract, not a generic stop.
-2. **Finish the presenter and command-list path.** The device, resources, queues and fences exist;
-   the next honest milestone is a recorded command list that reaches a present call and produces a
-   frame, even a solid clear. Do not call the native path playable before that frame exists.
+2. **Connect guest frames to the presenter and finish the command-list path.** The device,
+   resources, queues, fences and a reusable Metal presenter exist; the next honest milestone is a
+   recorded guest command list that reaches a present call and produces a guest frame. Until then,
+   the presenter shows only ARCANE's own synthetic/software frames. Do not call the native path
+   playable before that guest frame exists.
 3. **Add an RPF/RPF9 table-of-contents reader.** The package provider can expose files, but a
    complete TOC mounter is still missing. Read the TOC, validate offsets and expose the archive as
    a read-only filesystem view; do not scan the whole archive for every lookup.
@@ -103,9 +105,48 @@ playable:
 
 ### VORTEX
 
-- **Cache identity is real.** `VXCacheIdentity` hashes the title build, runtime executable, host,
-  D3DMetal version and profile; `VXCacheLayout` places the cache outside the Wine prefix and keeps
-  saves in the prefix. Quarantine moves an old identity aside rather than deleting it.
+- **Cache identity and manifests are real.** The Rust `elvora-vortex` crate hashes the title
+  build, runtime executable, host, D3DMetal version and profile, and derives the cache digest
+  and driver identity; `VXCacheLayout` places the cache outside the Wine prefix and keeps saves
+  in the prefix. Rust quarantine (`vx-cache-quarantine`) moves an old identity aside rather than
+  deleting it. Manifest key normalization, the first-pass cap and the SHA-256 fingerprint live
+  in `elvora-vortex::manifest` behind `vx-manifest-build` and `vx-manifest-verify`. A
+  persistent `vx-evidence-serve` helper answers manifest and frame-summary requests over one
+  pipe, and Swift keeps only the sidecar model and file store. Host-library seal verification and the verified
+  prebuild backup copies (size caps, symlink and overwrite refusal, copy, double SHA-256
+  check) live in `elvora-vortex::prebuild` behind `vx-prebuild-library-verify` and
+  `vx-prebuild-backup`. Pack archive discovery (canonical folder and symlink checks) and
+  manifest/pack validation live there too, behind `vx-prebuild-pack-root` and
+  `vx-prebuild-validate`. Warm preflight shares the same manifest checks through
+  `vx-warm-validate`, and a missing backend for pack discovery is an error, not "no pack
+  root". Runtime prebuild ledger parsing (streaming lines, CRLF, strict UTF-8 and the
+  `selection`/`pipelines` summary grammar, with counts bounded to Swift `Int`) lives in
+  `elvora-vortex::prebuild_log` behind `vx-prebuild-parse`. The partial-prebuild marker is
+  written, cleared and read in Rust behind `vx-prebuild-marker`; parser and marker failures
+  are reported as errors, not as missing data. Frame report parsing and nearest-rank summaries
+  live in `elvora-vortex::frame_log` behind `vx-frame-log`; repeated summaries reuse the
+  shared evidence helper (`vx-frame-summarize`), and the live overlay sends one batch of
+  candidate report lines instead of one parser call per line. Frame parsing and summary calls
+  throw when the backend fails, and the live overlay records that failure instead of showing
+  an empty graph. Runtime log evidence (pipeline counters, the last `pipeline ahead summary`,
+  RFC 3339 `frame presented` timestamps for startup, and the out-of-memory, thread-crash and
+  GPU-failure signals) lives in `elvora-vortex::runtime_log` behind `vx-log-evidence`; callers
+  that only need the failure flags use `vx-run-signals`. The app and CLI parse each finished log
+  once for all of it; ANSI colour, field order, malformed values and GPU-cause precedence follow
+  the old parser, and a backend failure is recorded as a limitation instead of hidden. An
+  unreadable log sets `logUnreadable` on the run signals and stays out of clean history without
+  claiming a crash. `VXPlay.Status` (build, console, host, title DLLs, missing DLLs, title exit,
+  GPU failure and tail) is parsed in Rust behind the shared helper command `vx-play-status`;
+  Swift keeps the status model and display only. File requests read the bounded head and tail
+  window; live polls send the memoized head and incremental tail in one request. The bounded `prebuilt-pipelines.txt` index parser and the scoped
+  warm done/bad ledger parser live in `elvora-vortex::evidence` behind `vx-prebuild-index`
+  and `vx-warm-ledger`; both reject symlinked files and oversized inputs, and Swift keeps
+  only the models and the UI. Cache reporting now runs in `elvora-vortex::report` behind
+  `vx-cache-report`, `vx-cache-report-prefix` and `vx-library-mapped`: one bounded directory
+  walk covers the shader and pipeline totals, the warm ledger, the prebuilt index and partial
+  marker, the shared driver cache and the optional runtime log tail in one process; cancellation
+  stops the scan, and a reporter failure is shown as an explicit report error instead of an
+  empty cold cache.
 - **Preparation is bounded.** `VXWarmPolicy` caps warm preparation at two workers (one after
   memory pressure) and a 4,096 MB resident budget. The selected prebuild path is capped to one
   verified shader archive and a 1 GiB scope; `--pack-root` exists in the runtime CLI.
@@ -153,10 +194,11 @@ performance claim.
    `cacheIdentity`, `peakResidentMB` and lever switches; the startup record should carry the
    preparation facts that explain the number.
 
-4. **Normalize failure reasons in the panel.** `VXPlay.Status` currently reads build, console,
-   host, title DLLs, missing DLLs and the title exit. Add explicit fields for an out-of-memory
-   stop, a stopped host queue and a runtime refusal, so the panel does not require the user to
-   infer them from the tail. Never turn a missing field into a successful run.
+4. **Normalize failure reasons in the panel.** `VXPlay.Status` reads build, console,
+   host, title DLLs, missing DLLs and the title exit in Rust. It already carries an explicit
+   out-of-memory or stopped-host-queue GPU failure; add a runtime refusal field so the panel
+   does not require the user to infer it from the tail. Never turn a missing field into a
+   successful run.
 
 5. **Poll faster only where it matters.** `AppModel.pollVX` sleeps two seconds per tick, and
    samples the process tree every third tick. A 0.5 s poll for the first few seconds, then a
@@ -263,14 +305,11 @@ guide. This document is the current naming reference.
   — VIctory's loader, HLE, graphics, shader and licensing boundary.
 - [`docs/xbox-architecture-alignment-2026-12-03.md`](xbox-architecture-alignment-2026-12-03.md)
   — the native/VIctory execution comparison and the decision to keep ARCANE native.
-- [`elvora-launcher/docs/victory-owned-runtime.md`](../elvora-launcher/docs/victory-owned-runtime.md)
-  — the Elvora-owned build record and the process boundary.
 - Code references: `elvora-launcher/Sources/ElvoraCore/ConsoleEngine.swift`, `VXPlay.swift`,
-  `VXCacheIdentity.swift`, `VXWarm.swift`, `VXStartupEvidence.swift`, `VXPerformance.swift`,
-  `VXPrepareRunner.swift`; `elvora-launcher/Sources/Elvora/PerformancePanel.swift`,
-  `AppModel.swift`; and the vendored runtime's `apps/victory/src/warm.rs`,
-  `apps/victory/src/prebuild.rs`, `crates/victory-gpu/src/pipeline/known.rs` and
-  `crates/victory-core/src/logging.rs`.
+  `VXRuntimeManager.swift`, `VXCacheIdentity.swift`, `elvora-launcher/rust/vortex/src/cache.rs`,
+  `VXWarm.swift`, `VXStartupEvidence.swift`,
+  `VXPerformance.swift`, `VXPrepareRunner.swift`; `elvora-launcher/Sources/Elvora/PerformancePanel.swift`
+  and `AppModel.swift`.
 
 ## 9. Non-claims
 

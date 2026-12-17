@@ -18,13 +18,15 @@ use arcane_hle::Hle;
 use arcane_loader::{load, LoadError, LoadedImage};
 use arcane_mem::MemoryStats;
 use arcane_platform::fs::{FsError, GameRoot};
-use arcane_platform::gpu::{Framebuffer, GpuBackend, GpuError, Rgba8, SoftwareGpu};
+use arcane_platform::gpu::{Framebuffer, GpuBackend, GpuError, Rgba8, SoftwareGpu, Vec2};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PF_W: u32 = 2;
+
+type FrameSink<'a> = &'a mut dyn FnMut(&Framebuffer) -> Result<(), String>;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -64,6 +66,7 @@ pub enum EngineError {
     Hash(String),
     Container(String),
     Profile(String),
+    FrameSink(String),
 }
 
 impl fmt::Display for EngineError {
@@ -77,7 +80,8 @@ impl fmt::Display for EngineError {
             | Self::Cpu(message)
             | Self::Hash(message)
             | Self::Container(message)
-            | Self::Profile(message) => f.write_str(message),
+            | Self::Profile(message)
+            | Self::FrameSink(message) => f.write_str(message),
         }
     }
 }
@@ -188,29 +192,45 @@ impl Engine {
     /// Binds every relocation import through the HLE registry, then executes the guest.
     ///
     /// An image with an import the registry does not implement fails before execution, with the
-    /// exact NID/library identity. The bring-up guest is one-shot, so the runtime then presents
-    /// `max_frames` deterministic frames; a real CPU/render loop will replace that pairing.
+    /// exact NID/library identity. The bring-up guest is one-shot, so the runtime then renders
+    /// `max_frames` deterministic software bring-up frames (clear plus a moving triangle); a real
+    /// CPU/render loop will replace that pairing.
     ///
     /// This default path does not start a timer or allocate a per-frame sample buffer.
     pub fn run(&mut self, hle: &mut Hle) -> Result<EngineRun, EngineError> {
-        Ok(self.run_internal(hle, false)?.0)
+        Ok(self.run_internal(hle, false, None)?.0)
     }
 
     /// The same execution as [`Self::run`], with per-software-frame timing enabled. These frames
     /// are deterministic bring-up frames, not presented game frames; the returned basis is
     /// [`FrameBasis::SoftwareFrame`].
     pub fn run_with_profile(&mut self, hle: &mut Hle) -> Result<ProfiledEngineRun, EngineError> {
-        let (run, stats) = self.run_internal(hle, true)?;
+        let (run, stats) = self.run_internal(hle, true, None)?;
         Ok(ProfiledEngineRun {
             run,
             stats: stats.expect("profiled runs always produce a non-empty frame series"),
         })
     }
 
+    /// Runs the same bring-up path and hands every software frame to `sink` before the next
+    /// frame. A window presenter uses this boundary to display runtime frames. These remain
+    /// deterministic software bring-up frames, not guest-rendered game frames.
+    pub fn run_with_frame_sink<F>(
+        &mut self,
+        hle: &mut Hle,
+        mut sink: F,
+    ) -> Result<EngineRun, EngineError>
+    where
+        F: FnMut(&Framebuffer) -> Result<(), String>,
+    {
+        Ok(self.run_internal(hle, false, Some(&mut sink))?.0)
+    }
+
     fn run_internal(
         &mut self,
         hle: &mut Hle,
         profile: bool,
+        mut frame_sink: Option<FrameSink<'_>>,
     ) -> Result<(EngineRun, Option<FrameStats>), EngineError> {
         let stack_top = stack_top(&self.image).unwrap_or(self.image.entry);
         let mut interpreter =
@@ -231,11 +251,15 @@ impl Engine {
 
         // The bring-up program is a one-shot guest, but the runtime still owns the frame
         // count. A future CPU/render loop will replace this with guest-driven frames.
-        for _ in 0..self.config.max_frames.max(1) {
+        for frame_index in 0..self.config.max_frames.max(1) {
             let started = frame_times.as_ref().map(|_| Instant::now());
             self.gpu.clear(Rgba8::BLACK);
+            draw_bring_up_frame(&mut self.gpu, frame_index);
             self.gpu.present()?;
             self.frames += 1;
+            if let Some(sink) = frame_sink.as_deref_mut() {
+                sink(self.gpu.framebuffer()).map_err(EngineError::FrameSink)?;
+            }
             if let (Some(series), Some(started)) = (frame_times.as_mut(), started) {
                 let frame_ms = started.elapsed().as_secs_f64() * 1_000.0;
                 series
@@ -269,6 +293,28 @@ pub struct EngineRun {
     pub bound_imports: usize,
     pub memory: MemoryStats,
     pub frame: Framebuffer,
+}
+
+/// Draw the deterministic software bring-up triangle, shifting it across the frame as the
+/// runtime advances. This is not a guest-rendered frame; it gives the software and presenter
+/// paths a visible, testable frame until guest command lists exist.
+fn draw_bring_up_frame(gpu: &mut SoftwareGpu, frame_index: u32) {
+    let width = gpu.framebuffer().width() as f32;
+    let height = gpu.framebuffer().height() as f32;
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let phase = (frame_index % 60) as f32 / 60.0;
+    let center_x = width * (0.3 + 0.4 * phase);
+    let half = (height * 0.22).max(1.0);
+    gpu.draw_triangle(
+        [
+            Vec2::new(center_x, height * 0.22),
+            Vec2::new(center_x - half, height * 0.75),
+            Vec2::new(center_x + half, height * 0.75),
+        ],
+        Rgba8::rgb(58, 196, 255),
+    );
 }
 
 /// The highest writable segment is a conservative initial stack. The real loader will allocate
@@ -440,6 +486,13 @@ mod tests {
         assert_eq!(run.bound_imports, 0);
         assert_eq!(run.frame.width(), 1280);
         assert_eq!(engine.frames(), 3);
+        assert!(run
+            .frame
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| *pixel != [0, 0, 0, 255]));
         assert_eq!(run.memory.reserved_bytes, engine.image().arena.len());
         assert!(run.memory.committed_bytes > 0);
         assert!(run.memory.writable_bytes > 0);
@@ -466,6 +519,45 @@ mod tests {
             .reliability_notes
             .iter()
             .any(|note| note.contains("software")));
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn frame_sink_receives_each_software_frame() {
+        let (mut config, folder) = fixture();
+        config.max_frames = 3;
+        config.width = 64;
+        config.height = 36;
+        let mut engine = Engine::open(config).expect("open");
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let run = engine
+            .run_with_frame_sink(&mut Hle::new(), |frame| {
+                frames.push(frame.pixels().to_vec());
+                Ok(())
+            })
+            .expect("presenting run");
+        assert_eq!(frames.len(), 3);
+        assert_eq!(engine.frames(), 3);
+        assert_eq!(frames[0].len(), 64 * 36 * 4);
+        assert!(frames.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!(frames.last().expect("last frame"), run.frame.pixels());
+        let mut failing = Engine::open(EngineConfig {
+            width: 64,
+            height: 36,
+            max_frames: 2,
+            ..EngineConfig::new(folder.join("game/eboot.elf"), folder.join("game"))
+        })
+        .expect("open failing sink");
+        let mut seen = 0_u32;
+        let error = failing
+            .run_with_frame_sink(&mut Hle::new(), |_| {
+                seen += 1;
+                Err("window closed".to_owned())
+            })
+            .err()
+            .expect("sink error");
+        assert_eq!(seen, 1);
+        assert!(matches!(error, EngineError::FrameSink(_)));
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
 

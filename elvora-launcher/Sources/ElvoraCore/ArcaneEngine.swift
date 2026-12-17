@@ -10,6 +10,8 @@ public enum ArcaneEngine {
     public struct GraphicsInfo: Decodable, Equatable {
         public let available: Bool
         public let backend: String
+        /// True when the engine has the windowed Metal frame presenter (`gpu-present`).
+        public let presenter: Bool?
         public let device: String?
         public let error: String?
         public let unifiedMemory: Bool?
@@ -20,7 +22,7 @@ public enum ArcaneEngine {
         public let recommendedMaxWorkingSetSize: UInt64?
 
         enum CodingKeys: String, CodingKey {
-            case available, backend, device, error
+            case available, backend, presenter, device, error
             case unifiedMemory = "unified_memory"
             case lowPower = "low_power"
             case removable, headless
@@ -29,7 +31,7 @@ public enum ArcaneEngine {
         }
 
         static func unavailable(_ error: String) -> GraphicsInfo {
-            GraphicsInfo(available: false, backend: "metal", device: nil, error: error,
+            GraphicsInfo(available: false, backend: "metal", presenter: nil, device: nil, error: error,
                          unifiedMemory: nil, lowPower: nil, removable: nil, headless: nil,
                          maxBufferLength: nil, recommendedMaxWorkingSetSize: nil)
         }

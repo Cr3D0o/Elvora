@@ -21,26 +21,39 @@ public struct VXLiveStats: Equatable, Sendable {
     public private(set) var residentMB: Double?
     /// Host physical footprint for the tree, in MiB, when the kernel reports it.
     public private(set) var footprintMB: Double?
+    /// The last live frame parse failure, so the overlay can show an error instead of an empty
+    /// graph when the Rust helper cannot run.
+    public private(set) var parseError: String?
 
     public init(startedAt: Date = Date()) {
         self.startedAt = startedAt
         self.samples = []
+        self.parseError = nil
     }
 
     /// Parses frame report lines and appends only the ones the runtime actually measured. Returns
     /// how many report windows were appended. The oldest windows are dropped at the retention cap.
     @discardableResult
     public mutating func append(_ lines: [String]) -> Int {
-        var appended = 0
-        for line in lines {
-            guard let sample = VXFrameSample.parse(line) else { continue }
-            samples.append(sample)
-            appended += 1
+        // Only candidate report lines cross the backend boundary; one process parses the batch.
+        let candidates = lines.filter {
+            $0.contains("ms/frame") || ($0.contains(" fps,") && $0.contains("draws/frame"))
         }
+        guard !candidates.isEmpty else { return 0 }
+        let parsed: [VXFrameSample]
+        do {
+            parsed = try VXFrameLog.samples(in: candidates.joined(separator: "\n"))
+        } catch {
+            parseError = "Live frame reports could not be parsed: \(error.localizedDescription)"
+            return 0
+        }
+        parseError = nil
+        guard !parsed.isEmpty else { return 0 }
+        samples.append(contentsOf: parsed)
         if samples.count > Self.maximumSamples {
             samples.removeFirst(samples.count - Self.maximumSamples)
         }
-        return appended
+        return parsed.count
     }
 
     /// The convenience form for a block of new log text. Only complete measured lines parse.

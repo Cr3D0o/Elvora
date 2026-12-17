@@ -35,7 +35,7 @@ listed below.
 | CPU | x86-64 decode, native arm64 translation, TSO/barriers, faults, TLS, threads | `arcane-cpu` | interpreter + tested JIT, optimizer, cache, interpreter fallback and opt-in adaptive profile-guided levels; not wired into `Engine::run` |
 | HLE core | libkernel/libc, time, sync, threads, APR/AMM, error contracts | `arcane-hle` | registry + one host-call spine; libraries not started |
 | HLE services | VideoOut, AudioOut, Pad, SaveData, Net, NP, dialogs, decoders | not yet | not started |
-| Graphics | AGC packet builders, PM4 processor, RDNA shader translation, Metal/Vulkan resources | `arcane-platform::gpu` and `shader_cache` reference only | software clear/triangle; real Metal offscreen probe and reusable frame path (Part 9); shader identity/cache and translated-MSL persistence (Part 10); AGC/PM4, general RDNA translation, presenter and command-list lowering not started |
+| Graphics | AGC packet builders, PM4 processor, RDNA shader translation, Metal/Vulkan resources | `arcane-platform::gpu`, `presenter` and `shader_cache` reference only | software clear/triangle; real Metal offscreen probe and reusable frame path (Part 9); shader identity/cache and translated-MSL persistence (Part 10); resizable `NSWindow`/`CAMetalLayer` presenter with reusable textures and `presentDrawable`; runtime software frames delivered through `run_with_frame_sink` and `arcane run --present`; AGC/PM4, general RDNA translation, guest command-list lowering and guest-rendered game frames not started |
 | Audio | CoreAudio callback, mixing, resampling, ATRAC9 | `arcane-platform::audio` reference only | bounded mixer; device backend not started |
 | Input | DualSense/HID, keyboard mapping, remote pad merge | `arcane-platform::input` reference only | deterministic state/merge; HID not started |
 | Filesystem | FIOS2/PFS, mounts, overlays, read-only game root, saves | `arcane-platform::fs` | contained read-only root; game filesystem shims not started |
@@ -107,6 +107,6 @@ source in `docs/ARCHITECTURE.md`; unknown behaviors are marked unknown, not gues
 | M1 | relocation + HLE spine | Fixture calls a host import and returns through guest code |
 | M2 | module graph | Real `sce_module` graph loads and initializes (container input is in place) |
 | M3 | CPU backend | Native arm64 executes a homebrew fixture without Rosetta |
-| M4 | first frame | Metal presenter + minimal AGC/PM4 + simple shader |
+| M4 | first guest frame | Metal presenter (exists) + minimal AGC/PM4 + simple shader |
 | M5 | first bootable title | Menu and one playable frame with tracked HLE coverage |
 | M6 | playable release | Named title matrix, crash/cancel/perf gates, launcher switch |

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// Rank 4's host-library prebuild policy. The runtime's selection path is the only operation
@@ -6,117 +5,32 @@ import Foundation
 public enum VXPrebuildPolicy {
     public static let maximumWorkers = 2
     public static let workersAfterPressure = 1
-    /// The selected scope is exactly one shader archive. The runtime enforces the same value and
-    /// refuses a directory or a larger file before reading it.
-    public static let maximumPackBytes: Int64 = 1 << 30
     public static let maximumResidentMB = 4_096
     public static let defaultTimeout: TimeInterval = 30 * 60
 
     /// The original dump's shader archive, never the symlink-only stage. A dump may put the
     /// executable at its root with the archive in `Game/` (GTA VI), or both together; only a
     /// regular, non-symlink archive in one of those two locations is accepted here.
-    public static func packRoot(for plan: VXPlay.Plan, fileManager: FileManager = .default) -> URL? {
+    public static func packRoot(for plan: VXPlay.Plan) throws -> URL? {
         guard let source = plan.source else { return nil }
-        return packRoot(source: source, fileManager: fileManager)
+        return try packRoot(source: source)
     }
 
-    static func packRoot(source: URL, fileManager: FileManager = .default) -> URL? {
-        let folder = source.deletingLastPathComponent()
-        guard !isSymbolicLink(folder, fileManager: fileManager),
-              !isSymbolicLink(source, fileManager: fileManager) else { return nil }
-        let game = folder.appendingPathComponent("Game", isDirectory: true)
-        guard !isSymbolicLink(game, fileManager: fileManager) else { return nil }
-        let resolvedSource = folder.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedGame = game.resolvingSymlinksInPath().standardizedFileURL
-        for archive in [folder.appendingPathComponent("shaders.rpf"),
-                        game.appendingPathComponent("shaders.rpf")] {
-            guard let values = try? archive.resourceValues(forKeys: [.isRegularFileKey,
-                                                                      .isSymbolicLinkKey,
-                                                                      .fileSizeKey]),
-                  values.isRegularFile == true,
-                  values.isSymbolicLink != true,
-                  (values.fileSize ?? 0) > 0,
-                  Int64(values.fileSize ?? 0) <= maximumPackBytes else { continue }
-            // A symlinked ancestor must not make an archive look as if it were inside the dump.
-            // Compare the canonical folders, not only the lexical path components.
-            let resolvedArchive = archive.deletingLastPathComponent()
-                .resolvingSymlinksInPath().standardizedFileURL
-            guard resolvedArchive == resolvedSource || resolvedArchive == resolvedGame else { continue }
-            return archive
-        }
-        return nil
+    static func packRoot(source: URL) throws -> URL? {
+        try RustBackend.prebuildPackRoot(source: source)
     }
 
-    /// Validate the pack and the exact manifest before a runtime process is launched.
+    /// Validate the pack and the exact manifest before a runtime process is launched. The
+    /// symlink, canonical-path and size checks live in `elvora-vortex::prebuild`.
     @discardableResult
     public static func validate(packRoot: URL,
                                 source: URL,
                                 manifest: VXManifest,
                                 manifestURL: URL,
                                 cache: VXCacheState,
-                                mode: String,
-                                fileManager: FileManager = .default) throws -> Int64 {
-        guard manifest.version == VXManifest.schemaVersion else {
-            throw VXPrebuildError.manifestVersionUnsupported(manifest.version)
-        }
-        guard !manifest.truncated else {
-            throw VXPrebuildError.manifestTruncated
-        }
-        guard manifest.identity == cache.identity.digest else {
-            throw VXPrebuildError.manifestIdentityMismatch
-        }
-        guard manifest.titleID == cache.identity.titleID else {
-            throw VXPrebuildError.manifestIdentityMismatch
-        }
-        guard manifest.mode == mode else {
-            throw VXPrebuildError.manifestModeMismatch(manifest.mode, mode)
-        }
-        if !manifest.build.isEmpty, manifest.build != cache.identity.build {
-            throw VXPrebuildError.manifestBuildMismatch(manifest.build, cache.identity.build)
-        }
-        guard let manifestValues = try? manifestURL.resourceValues(forKeys: [.fileSizeKey]),
-              let size = manifestValues.fileSize,
-              size <= VXManifestStore.maximumTextBytes else {
-            throw VXManifestError.textMismatch
-        }
-        guard let text = try? String(contentsOf: manifestURL, encoding: .utf8),
-              text == manifest.text else {
-            throw VXManifestError.textMismatch
-        }
-        guard !manifest.keys.isEmpty else { throw VXManifestError.empty }
-        guard let values = try? packRoot.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey,
-                                                                  .fileSizeKey]),
-              values.isRegularFile == true else {
-            throw VXPrebuildError.packNotRegular(packRoot.path)
-        }
-        guard values.isSymbolicLink != true else {
-            throw VXPrebuildError.packIsSymbolicLink(packRoot.path)
-        }
-        let bytes = Int64(values.fileSize ?? 0)
-        guard bytes > 0 else { throw VXPrebuildError.packEmpty(packRoot.path) }
-        guard bytes <= maximumPackBytes else {
-            throw VXPrebuildError.packTooLarge(bytes, maximumPackBytes)
-        }
-        let sourceFolder = source.deletingLastPathComponent().standardizedFileURL
-        let archiveFolder = packRoot.deletingLastPathComponent().standardizedFileURL
-        let gameFolder = sourceFolder.appendingPathComponent("Game", isDirectory: true)
-        guard !isSymbolicLink(source, fileManager: fileManager),
-              !isSymbolicLink(sourceFolder, fileManager: fileManager),
-              !isSymbolicLink(archiveFolder, fileManager: fileManager),
-              !isSymbolicLink(gameFolder, fileManager: fileManager) else {
-            throw VXPrebuildError.packSymlinkDirectory(packRoot.path)
-        }
-        let resolvedSource = sourceFolder.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedArchive = archiveFolder.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedGame = gameFolder.resolvingSymlinksInPath().standardizedFileURL
-        guard resolvedArchive == resolvedSource || resolvedArchive == resolvedGame else {
-            throw VXPrebuildError.packOutsideSource(packRoot.path)
-        }
-        return bytes
-    }
-
-    private static func isSymbolicLink(_ url: URL, fileManager: FileManager) -> Bool {
-        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                                mode: String) throws -> Int64 {
+        try RustBackend.prebuildValidate(packRoot: packRoot, source: source, manifest: manifest,
+                                         manifestURL: manifestURL, cache: cache, mode: mode)
     }
 
     public static func workers(pressureLevel: Int) -> Int {
@@ -159,6 +73,7 @@ public enum VXPrebuildError: LocalizedError, Equatable, Sendable {
     case backupVerificationFailed(String)
     case backupFailed(String)
     case pendingLibraryInvalid(String)
+    case libraryVerificationUnavailable(String)
     case noOutput(String)
     case noMatchedPipelines
 
@@ -191,6 +106,8 @@ public enum VXPrebuildError: LocalizedError, Equatable, Sendable {
             return "The host-library backup could not be made; prebuild did not start: \(reason)"
         case .pendingLibraryInvalid(let path):
             return "The runtime's pending host library failed verification; it was not promoted: \(path)"
+        case .libraryVerificationUnavailable(let reason):
+            return "The host pipeline library could not be checked; the pending library was left in place: \(reason)"
         case .noOutput(let log):
             return "The runtime did not print a complete prebuild summary; see \(log)."
         case .noMatchedPipelines:
@@ -373,7 +290,7 @@ public struct VXPrebuildResult: Codable, Equatable, Sendable, Identifiable {
 /// The runtime's two prebuild summary forms:
 /// `selection    N requested keys, M matched keys, U unmatched keys`
 /// `pipelines    R records, D s: ...; A already prebuilt, L loaded, N newly built, F refused`
-public struct VXPrebuildOutput: Equatable, Sendable {
+public struct VXPrebuildOutput: Codable, Equatable, Sendable {
     public var ledgerVersion: Int?
     public var requested: Int?
     public var matched: Int?
@@ -391,134 +308,14 @@ public struct VXPrebuildOutput: Equatable, Sendable {
 }
 
 public enum VXPrebuildParser {
-    // These patterns are fixed. Compile them once instead of once per log line: a long runtime log
-    // used to pay for three NSRegularExpression compilations on every unrelated line.
-    private static let ledgerRegex = try? NSRegularExpression(pattern: #"^prebuild-ledger v(\d+)$"#)
-    private static let selectionRegex = try? NSRegularExpression(pattern: #"^selection\s+(\d+) requested keys, (\d+) matched keys, (\d+) unmatched keys$"#)
-    private static let pipelinesRegex = try? NSRegularExpression(pattern: #"^pipelines\s+(\d+) records, ([0-9.]+) s: (\d+) excluded, (\d+) duplicates, (\d+) without a key; (\d+) already prebuilt, (\d+) loaded, (\d+) newly built, (\d+) refused$"#)
-
-    public static func parse(_ text: String) -> VXPrebuildOutput? {
-        var output = VXPrebuildOutput()
-        for line in text.split(whereSeparator: \.isNewline) {
-            consume(line, into: &output)
-        }
-        return output.completed ? output : nil
+    public static func parse(_ text: String) throws -> VXPrebuildOutput? {
+        try RustBackend.prebuildParse(text: text)
     }
 
-    /// Streams a runtime log instead of materialising the whole file as a String and a temporary
-    /// array of line Strings. The summary is near the end, so this keeps peak memory bounded by
-    /// the read buffer plus the longest line.
-    public static func parse(file: URL) -> VXPrebuildOutput? {
-        var output = VXPrebuildOutput()
-        var invalidUTF8 = false
-        let result = VXPrebuildLineReader.forEachLine(at: file) { line in
-            guard isSummaryLine(line) else {
-                // Most runtime lines cannot contribute to the summary. Keep validating the file,
-                // but avoid allocating a String for ordinary ASCII lines.
-                if !line.allSatisfy({ $0 < 0x80 }),
-                   String(bytes: line, encoding: .utf8) == nil {
-                    invalidUTF8 = true
-                    return true
-                }
-                return false
-            }
-            guard let text = String(bytes: line, encoding: .utf8) else {
-                invalidUTF8 = true
-                return true
-            }
-            consume(text[...], into: &output)
-            return false
-        }
-        guard !invalidUTF8, result != .failed else { return nil }
-        return output.completed ? output : nil
-    }
-
-    private static func isSummaryLine(_ line: Data.SubSequence) -> Bool {
-        line.starts(with: "prebuild-ledger ".utf8)
-            || line.starts(with: "selection ".utf8)
-            || line.starts(with: "pipelines ".utf8)
-    }
-
-    private static func consume(_ line: Substring, into output: inout VXPrebuildOutput) {
-        if line.hasPrefix("prebuild-ledger ") {
-            if let values = captures(ledgerRegex, in: line) {
-                output.ledgerVersion = Int(values[0])
-            }
-        } else if line.hasPrefix("selection ") {
-            if let values = captures(selectionRegex, in: line) {
-                output.requested = Int(values[0])
-                output.matched = Int(values[1])
-                output.unmatched = Int(values[2])
-            }
-        } else if line.hasPrefix("pipelines ") {
-            if let values = captures(pipelinesRegex, in: line) {
-                output.records = Int(values[0])
-                output.durationSeconds = Double(values[1])
-                output.excluded = Int(values[2])
-                output.duplicates = Int(values[3])
-                output.unkeyable = Int(values[4])
-                output.alreadyPrebuilt = Int(values[5])
-                output.loaded = Int(values[6])
-                output.newlyBuilt = Int(values[7])
-                output.refused = Int(values[8])
-            }
-        }
-    }
-
-    private static func captures(_ regex: NSRegularExpression?, in line: Substring) -> [String]? {
-        guard let regex else { return nil }
-        let string = String(line)
-        let range = NSRange(string.startIndex..<string.endIndex, in: string)
-        guard let match = regex.firstMatch(in: string, range: range), match.numberOfRanges > 1 else {
-            return nil
-        }
-        return (1..<match.numberOfRanges).compactMap { index in
-            guard let range = Range(match.range(at: index), in: string) else { return nil }
-            return String(string[range])
-        }
-    }
-}
-
-/// Streams UTF-8 text files one line at a time. A CR before LF is stripped so CRLF logs behave
-/// the same as LF logs; the body receives the line without its terminator.
-private enum VXPrebuildLineReader {
-    enum Result: Equatable {
-        case completed, stopped, failed
-    }
-
-    static func forEachLine(at url: URL, strictUTF8: Bool = false,
-                            _ body: (Data.SubSequence) -> Bool) -> Result {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return .failed }
-        defer { try? handle.close() }
-        var buffer = Data()
-        while true {
-            let chunk: Data
-            do {
-                guard let read = try handle.read(upToCount: 1 << 20), !read.isEmpty else { break }
-                chunk = read
-            } catch {
-                return .failed
-            }
-            buffer.append(chunk)
-            var start = buffer.startIndex
-            while let newline = buffer[start...].firstIndex(of: 0x0A) {
-                var line = buffer[start..<newline]
-                start = buffer.index(after: newline)
-                if line.last == 0x0D { line.removeLast() }
-                if strictUTF8, String(bytes: line, encoding: .utf8) == nil { return .failed }
-                if body(line) { return .stopped }
-            }
-            if start > buffer.startIndex {
-                buffer.removeSubrange(buffer.startIndex..<start)
-            }
-        }
-        if !buffer.isEmpty {
-            var tail = buffer[...]
-            if tail.last == 0x0D { tail.removeLast() }
-            if strictUTF8, String(bytes: tail, encoding: .utf8) == nil { return .failed }
-            if body(tail) { return .stopped }
-        }
-        return .completed
+    /// Streams the log in Rust line by line. Peak memory stays at the read buffer plus the
+    /// longest line, and invalid UTF-8 makes the whole log unreadable.
+    public static func parse(file: URL) throws -> VXPrebuildOutput? {
+        try RustBackend.prebuildParse(file: file)
     }
 }
 
@@ -527,48 +324,13 @@ private enum VXPrebuildLineReader {
 /// runtime exits, but only after checking its seal and checksum; a failed or cancelled run leaves
 /// it aside for the backup, never as the next run's library.
 public enum VXPrebuildLibrary {
-    public static let maximumBytes: Int64 = 4 << 30
-
     public static func verify(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url),
-              let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let fileSize = values.fileSize, fileSize > 0,
-              Int64(fileSize) <= maximumBytes else { return false }
-        defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: 16), header.count >= 12 else { return false }
-        let magic = header.prefix(4)
-        let dataStart: Int
-        let stored: UInt64
-        if magic == Data("VPL2".utf8), header.count >= 16 {
-            dataStart = 16
-            stored = littleEndian(header[8..<16])
-        } else if magic == Data("VPL1".utf8) {
-            dataStart = 12
-            stored = littleEndian(header[4..<12])
-        } else {
-            return false
-        }
-        if dataStart < header.count {
-            // The header read may have consumed part of the payload.
-            try? handle.seek(toOffset: UInt64(dataStart))
-        }
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        var remaining = Int64(fileSize - dataStart)
-        while remaining > 0 {
-            let count = Int(min(remaining, 1 << 20))
-            guard let chunk = try? handle.read(upToCount: count), !chunk.isEmpty else { return false }
-            for byte in chunk {
-                hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3
-            }
-            remaining -= Int64(chunk.count)
-        }
-        return hash == stored
+        (try? verifyThrowing(url)) ?? false
     }
 
-    private static func littleEndian<C: Collection>(_ bytes: C) -> UInt64 where C.Element == UInt8 {
-        bytes.enumerated().reduce(0) { value, pair in
-            value | (UInt64(pair.element) << UInt64(pair.offset * 8))
-        }
+    /// Distinguishes an invalid library from a backend that could not run the check.
+    static func verifyThrowing(_ url: URL) throws -> Bool {
+        try RustBackend.prebuildLibraryVerify(url)
     }
 }
 
@@ -576,64 +338,21 @@ public enum VXPrebuildLibrary {
 /// following non-empty line is one successfully stored key. It does not infer a key from a
 /// count; a missing or malformed file is unverified rather than guessed.
 public enum VXPrebuildIndex {
-    /// The index is a tag plus one key per prebuilt pipeline; a larger app-owned file is refused
-    /// before it is read into memory.
-    public static let maximumBytes = 16 << 20
-
     public static func keys(at url: URL) -> [String] {
-        guard isIndex(at: url) else { return [] }
-        var keys: [String] = []
-        var first = true
-        guard VXPrebuildLineReader.forEachLine(at: url, strictUTF8: true, { line in
-            if line.isEmpty { return false }
-            if first { first = false; return false }
-            if let key = key(from: line) { keys.append(key) }
-            return false
-        }) != .failed else { return [] }
-        return keys
+        (try? RustBackend.prebuildIndex(url))?.keys ?? []
     }
 
     /// Reads only the keys selected by one manifest. The runtime index can describe the whole
     /// host library; building its complete key array only to filter it wastes memory.
     public static func keys(at url: URL, matching selected: Set<String>) -> [String] {
-        guard isIndex(at: url) else { return [] }
-        var keys: [String] = []
-        var first = true
-        guard VXPrebuildLineReader.forEachLine(at: url, strictUTF8: true, { line in
-            if line.isEmpty { return false }
-            if first { first = false; return false }
-            if let key = key(from: line), selected.contains(key) { keys.append(key) }
-            return false
-        }) != .failed else { return [] }
-        return keys
+        (try? RustBackend.prebuildIndex(url, matching: selected))?.keys ?? []
     }
 
     /// The gate and cache report need to know that the whole index is valid and at least one key
-    /// follows the tag. Validate every line, but do not allocate a key array.
+    /// follows the tag.
     public static func hasVerifiedKey(at url: URL) -> Bool {
-        guard isIndex(at: url) else { return false }
-        var first = true
-        var found = false
-        let result = VXPrebuildLineReader.forEachLine(at: url, strictUTF8: true) { line in
-            if line.isEmpty { return false }
-            if first { first = false; return false }
-            if key(from: line) != nil { found = true }
-            return false
-        }
-        return result == .completed && found
-    }
-
-    private static func isIndex(at url: URL) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              let size = values.fileSize, size <= maximumBytes else { return false }
-        return true
-    }
-
-    private static func key(from line: Data.SubSequence) -> String? {
-        let key = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-        guard key.count == 32, key.allSatisfy(\.isHexDigit) else { return nil }
-        return key.lowercased()
+        // An empty matching set validates every line without building a key array.
+        (try? RustBackend.prebuildIndex(url, matching: []))?.verified ?? false
     }
 }
 
@@ -651,35 +370,24 @@ public enum VXPrebuildPartialMarker {
             .appendingPathComponent(fileName, isDirectory: false)
     }
 
-    public static func isPresent(cache: URL, fileManager: FileManager = .default) -> Bool {
-        fileManager.fileExists(atPath: url(cache: cache).path)
+    public static func isPresent(cache: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url(cache: cache).path)
     }
 
     /// Writes the exact manifest fingerprint that failed. The fingerprint is diagnostic; the
     /// marker's presence is the safety gate, so a malformed marker still blocks a complete claim.
-    public static func write(cache: URL, fingerprint: String,
-                             fileManager: FileManager = .default) throws {
-        let marker = url(cache: cache)
-        try fileManager.createDirectory(at: marker.deletingLastPathComponent(),
-                                        withIntermediateDirectories: true)
-        try Data((fingerprint + "\n").utf8).write(to: marker, options: .atomic)
+    public static func write(cache: URL, fingerprint: String) throws {
+        try RustBackend.prebuildMarkerWrite(cache: cache, fingerprint: fingerprint)
     }
 
-    public static func clear(cache: URL, fileManager: FileManager = .default) throws {
-        let marker = url(cache: cache)
-        if fileManager.fileExists(atPath: marker.path) {
-            try fileManager.removeItem(at: marker)
-        }
+    public static func clear(cache: URL) throws {
+        try RustBackend.prebuildMarkerClear(cache: cache)
     }
 
-    public static func fingerprint(cache: URL, fileManager: FileManager = .default) -> String? {
-        let marker = url(cache: cache)
-        guard let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              let size = values.fileSize, size <= maximumBytes,
-              let text = try? String(contentsOf: marker, encoding: .utf8) else { return nil }
-        let fingerprint = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return fingerprint.isEmpty ? nil : fingerprint
+    /// Reads the marker in Rust. A missing, symlinked, oversized or empty marker returns nil;
+    /// a backend failure throws instead of looking like "no marker".
+    public static func fingerprint(cache: URL) throws -> String? {
+        try RustBackend.prebuildMarkerRead(cache: cache)
     }
 }
 
@@ -714,7 +422,13 @@ public enum VXPrebuildPendingLibrary {
         let pipelines = cache.appendingPathComponent("pipelines", isDirectory: true)
         let pending = pipelines.appendingPathComponent("host-pipelines.next")
         guard fileManager.fileExists(atPath: pending.path) else { return false }
-        guard VXPrebuildLibrary.verify(pending) else {
+        let valid: Bool
+        do {
+            valid = try VXPrebuildLibrary.verifyThrowing(pending)
+        } catch {
+            throw VXPrebuildError.libraryVerificationUnavailable(error.localizedDescription)
+        }
+        guard valid else {
             let rejected = backupFolder.appendingPathComponent("host-pipelines.next.rejected")
             try? fileManager.moveItem(at: pending, to: rejected)
             throw VXPrebuildError.pendingLibraryInvalid(pending.path)
@@ -732,65 +446,28 @@ public enum VXPrebuildPendingLibrary {
 
 public enum VXPrebuildBackupStore {
     public static func make(cache: URL, manifest: VXManifest,
-                            now: Date = Date(),
-                            fileManager: FileManager = .default) throws -> VXPrebuildBackup {
+                            now: Date = Date()) throws -> VXPrebuildBackup {
         let stamp = ISO8601DateFormatter().string(from: now)
             .replacingOccurrences(of: ":", with: "-")
         let folder = cache.appendingPathComponent("pipelines/backups/rank4-\(stamp)-\(manifest.shortFingerprint)",
                                                   isDirectory: true)
         do {
-            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-            var backup = VXPrebuildBackup(folder: folder.path, hostLibrary: nil,
-                                          prebuiltIndex: nil, pendingNext: nil, earlyPipelines: nil,
-                                          hostLibraryBytes: nil, prebuiltIndexBytes: nil,
-                                          pendingNextBytes: nil, earlyPipelinesBytes: nil,
-                                          hostLibrarySHA256: nil, prebuiltIndexSHA256: nil,
-                                          pendingNextSHA256: nil, earlyPipelinesSHA256: nil,
-                                          createdAt: now)
-            let names = ["host-pipelines.bin", "prebuilt-pipelines.txt", "host-pipelines.next",
-                         "early-pipelines.txt"]
-            for name in names {
-                let source = cache.appendingPathComponent("pipelines").appendingPathComponent(name)
-                guard fileManager.fileExists(atPath: source.path) else { continue }
-                // Refuse an oversized or non-regular app-owned file before copying it. The live
-                // host library is capped at 4 GiB by its seal reader; the small indexes get the
-                // same 16 MiB evidence bound as the launcher's JSON stores.
-                let cap: Int64 = name == "host-pipelines.bin" ? VXPrebuildLibrary.maximumBytes : 16 << 20
-                guard let sourceValues = try? source.resourceValues(forKeys: [.isRegularFileKey,
-                                                                            .fileSizeKey]),
-                      sourceValues.isRegularFile == true,
-                      let sourceSize = sourceValues.fileSize,
-                      Int64(sourceSize) <= cap,
-                      name != "host-pipelines.bin" || sourceSize > 0 else {
-                    throw VXPrebuildError.backupFailed("\(name) is not a regular file within \(cap) bytes")
-                }
-                let destination = folder.appendingPathComponent(name)
-                try fileManager.copyItem(at: source, to: destination)
-                let bytes = try fileSize(destination, fileManager: fileManager)
-                let digest = try sha256(destination)
-                guard try fileSize(destination, fileManager: fileManager) == bytes,
-                      try sha256(destination) == digest else {
-                    throw VXPrebuildError.backupVerificationFailed(destination.path)
-                }
-                switch name {
-                case "host-pipelines.bin":
-                    backup.hostLibrary = destination.path
-                    backup.hostLibraryBytes = bytes
-                    backup.hostLibrarySHA256 = digest
-                case "prebuilt-pipelines.txt":
-                    backup.prebuiltIndex = destination.path
-                    backup.prebuiltIndexBytes = bytes
-                    backup.prebuiltIndexSHA256 = digest
-                case "early-pipelines.txt":
-                    backup.earlyPipelines = destination.path
-                    backup.earlyPipelinesBytes = bytes
-                    backup.earlyPipelinesSHA256 = digest
-                default:
-                    backup.pendingNext = destination.path
-                    backup.pendingNextBytes = bytes
-                    backup.pendingNextSHA256 = digest
-                }
-            }
+            let read = try RustBackend.prebuildBackup(cache: cache, folder: folder)
+            let backup = VXPrebuildBackup(
+                folder: folder.path,
+                hostLibrary: read.hostLibrary?.path,
+                prebuiltIndex: read.prebuiltIndex?.path,
+                pendingNext: read.pendingNext?.path,
+                earlyPipelines: read.earlyPipelines?.path,
+                hostLibraryBytes: read.hostLibrary?.bytes,
+                prebuiltIndexBytes: read.prebuiltIndex?.bytes,
+                pendingNextBytes: read.pendingNext?.bytes,
+                earlyPipelinesBytes: read.earlyPipelines?.bytes,
+                hostLibrarySHA256: read.hostLibrary?.sha256,
+                prebuiltIndexSHA256: read.prebuiltIndex?.sha256,
+                pendingNextSHA256: read.pendingNext?.sha256,
+                earlyPipelinesSHA256: read.earlyPipelines?.sha256,
+                createdAt: now)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .secondsSince1970
             encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
@@ -801,28 +478,6 @@ public enum VXPrebuildBackupStore {
         } catch {
             throw VXPrebuildError.backupFailed(error.localizedDescription)
         }
-    }
-
-    private static func fileSize(_ url: URL, fileManager: FileManager) throws -> Int64 {
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize else {
-            throw VXPrebuildError.backupFailed("cannot read size of \(url.path)")
-        }
-        return Int64(size)
-    }
-
-    private static func sha256(_ url: URL) throws -> String {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            throw VXPrebuildError.backupFailed("cannot read \(url.path)")
-        }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let data = try handle.read(upToCount: 1 << 20) ?? Data()
-            if data.isEmpty { break }
-            hasher.update(data: data)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 

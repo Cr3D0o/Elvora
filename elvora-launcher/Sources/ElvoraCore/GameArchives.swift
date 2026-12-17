@@ -1,4 +1,3 @@
-import CArchive
 import Foundation
 
 /// A zip a game was dropped into the games folder as, and the folder beside it that it unpacks
@@ -230,72 +229,6 @@ public enum GameArchives {
         } catch {
             try? fileManager.removeItem(at: partial)
             throw error
-        }
-    }
-}
-
-/// A zip read through macOS's libarchive. The launcher's own signed toolkit release is unpacked
-/// with it, its files checked against the signed list as they are written; game dumps go through
-/// the Rust backend instead.
-final class ZipReader {
-    enum Kind { case file, directory, link, other }
-
-    struct Entry {
-        /// The name as the zip has it; empty when it could not be read as text.
-        let name: String
-        let kind: Kind
-        let size: Int64
-        /// The name could be read, and the entry is not encrypted.
-        let readable: Bool
-    }
-
-    private let handle: OpaquePointer
-
-    init(_ url: URL) throws {
-        guard let handle = archive_read_new() else { throw ArchiveError("libarchive could not start") }
-        self.handle = handle
-        archive_read_support_format_zip_seekable(handle)
-        guard archive_read_open_filename(handle, url.path, 1 << 16) == ARCHIVE_OK else {
-            let message = archive_error_string(handle).map { String(cString: $0) } ?? "not a zip"
-            // deinit frees the handle: a class whose properties are all set runs it on a throw.
-            throw ArchiveError("\(url.lastPathComponent) cannot be read as a zip: \(message)")
-        }
-    }
-
-    deinit { archive_read_free(handle) }
-
-    private var error: String { archive_error_string(handle).map { String(cString: $0) } ?? "unreadable" }
-
-    func next() throws -> Entry? {
-        var entry: OpaquePointer?
-        let status = archive_read_next_header(handle, &entry)
-        if status == ARCHIVE_EOF { return nil }
-        guard status == ARCHIVE_OK || status == ARCHIVE_WARN, let entry else { throw ArchiveError("the zip's list of files cannot be read: \(error)") }
-        let raw = archive_entry_pathname_utf8(entry).map { String(cString: $0) }
-            ?? archive_entry_pathname(entry).flatMap { String(validatingUTF8: $0) }
-        let type = archive_entry_filetype(entry) & AE_IFMT
-        var kind: Kind
-        switch type {
-        case AE_IFREG: kind = .file
-        case AE_IFDIR: kind = .directory
-        case AE_IFLNK: kind = .link
-        case 0: kind = .file
-        default: kind = .other
-        }
-        if let raw, raw.hasSuffix("/"), kind == .file { kind = .directory }
-        let size = archive_entry_size_is_set(entry) != 0 ? archive_entry_size(entry) : 0
-        return Entry(name: raw ?? "", kind: kind, size: max(0, size), readable: raw != nil && archive_entry_is_encrypted(entry) == 0)
-    }
-
-    /// The current entry's bytes, a chunk at a time.
-    func readData(_ body: (UnsafeRawBufferPointer) throws -> Void) throws {
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: 1 << 20, alignment: 16)
-        defer { buffer.deallocate() }
-        while true {
-            let count = archive_read_data(handle, buffer, 1 << 20)
-            if count == 0 { return }
-            guard count > 0 else { throw ArchiveError("the zip's data cannot be read: \(error)") }
-            try body(UnsafeRawBufferPointer(start: buffer, count: count))
         }
     }
 }

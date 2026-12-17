@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Native platform services for the Elvora engine: sandboxed files, graphics, audio and input"
+build = "build.rs"
 
 [dependencies]
 sha2.workspace = true
@@ -12,3 +13,4 @@ sha2.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 block = "0.1"
 metal = "0.29"
+objc = "0.2.7"

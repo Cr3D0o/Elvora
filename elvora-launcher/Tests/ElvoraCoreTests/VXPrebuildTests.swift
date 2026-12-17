@@ -13,7 +13,8 @@ final class VXPrebuildTests: XCTestCase {
     private func identity() -> VXCacheIdentity {
         VXCacheIdentity(titleID: "XBXF944C", build: "1.0", gameBytes: 1, gameHash: "game",
                         runtimeHash: "runtime", host: "d3d12", d3dMetalVersion: "4.0",
-                        profileHash: "profile", executableName: "victory.exe", digest: "identity")
+                        profileHash: "profile", executableName: "victory.exe",
+                        driverIdentity: String(repeating: "b", count: 64), digest: "identity")
     }
 
     private func sealedLibrary(_ payload: Data) -> Data {
@@ -29,33 +30,33 @@ final class VXPrebuildTests: XCTestCase {
     }
 
     private func makeManifest(identity: String = "identity", mode: String = "checkout",
-                          build: String = "1.0") -> VXManifest {
-        VXManifest(titleID: "XBXF944C", build: build, identity: identity, mode: mode,
+                          build: String = "1.0") throws -> VXManifest {
+        try VXManifest(titleID: "XBXF944C", build: build, identity: identity, mode: mode,
                    sourceRunToken: "run", keys: [String(repeating: "a", count: 32),
                                                  String(repeating: "b", count: 32)])
     }
 
-    func testParserReadsOnlyRuntimeCountsAndRejectsAnIncompleteSummary() {
+    func testParserReadsOnlyRuntimeCountsAndRejectsAnIncompleteSummary() throws {
         let text = """
         prebuild-ledger v2
         selection    962 requested keys, 849 matched keys, 113 unmatched keys
         pipelines    28164 records, 6.8 s: 27140 excluded, 0 duplicates, 1019 without a key; 0 already prebuilt, 0 loaded, 849 newly built, 0 refused
         """
-        let parsed = try? XCTUnwrap(VXPrebuildParser.parse(text))
-        XCTAssertEqual(parsed?.ledgerVersion, 2)
-        XCTAssertEqual(parsed?.requested, 962)
-        XCTAssertEqual(parsed?.matched, 849)
-        XCTAssertEqual(parsed?.unmatched, 113)
-        XCTAssertEqual(parsed?.alreadyPrebuilt, 0)
-        XCTAssertEqual(parsed?.newlyBuilt, 849)
-        XCTAssertEqual(parsed?.refused, 0)
-        XCTAssertEqual(parsed?.durationSeconds ?? 0, 6.8, accuracy: 0.001)
-        XCTAssertNil(VXPrebuildParser.parse("""
+        let parsed = try XCTUnwrap(try VXPrebuildParser.parse(text))
+        XCTAssertEqual(parsed.ledgerVersion, 2)
+        XCTAssertEqual(parsed.requested, 962)
+        XCTAssertEqual(parsed.matched, 849)
+        XCTAssertEqual(parsed.unmatched, 113)
+        XCTAssertEqual(parsed.alreadyPrebuilt, 0)
+        XCTAssertEqual(parsed.newlyBuilt, 849)
+        XCTAssertEqual(parsed.refused, 0)
+        XCTAssertEqual(parsed.durationSeconds ?? 0, 6.8, accuracy: 0.001)
+        XCTAssertNil(try VXPrebuildParser.parse("""
         selection 1 requested keys, 1 matched keys, 0 unmatched keys
         pipelines 1 records, 1.0 s: 0 excluded, 0 duplicates, 0 without a key; 0 already prebuilt, 0 loaded, 1 newly built, 0 refused
         """)?.ledgerVersion)
-        XCTAssertNil(VXPrebuildParser.parse("selection 1 requested keys, 1 matched keys, 0 unmatched keys"))
-        XCTAssertNil(VXPrebuildParser.parse("pipelines 1 records, 1.0 s: 0 excluded"))
+        XCTAssertNil(try VXPrebuildParser.parse("selection 1 requested keys, 1 matched keys, 0 unmatched keys"))
+        XCTAssertNil(try VXPrebuildParser.parse("pipelines 1 records, 1.0 s: 0 excluded"))
     }
 
     func testParserStreamsFilesWithCRLFAndNoFinalNewline() throws {
@@ -66,8 +67,8 @@ final class VXPrebuildTests: XCTestCase {
             + "pipelines    4 records, 1.5 s: 2 excluded, 0 duplicates, 0 without a key; 0 already prebuilt, 0 loaded, 1 newly built, 0 refused"
         try Data(text.utf8).write(to: log)
 
-        let streamed = try XCTUnwrap(VXPrebuildParser.parse(file: log))
-        let inMemory = try XCTUnwrap(VXPrebuildParser.parse(text))
+        let streamed = try XCTUnwrap(try VXPrebuildParser.parse(file: log))
+        let inMemory = try XCTUnwrap(try VXPrebuildParser.parse(text))
         XCTAssertEqual(streamed.ledgerVersion, inMemory.ledgerVersion)
         XCTAssertEqual(streamed.requested, inMemory.requested)
         XCTAssertEqual(streamed.matched, inMemory.matched)
@@ -78,7 +79,7 @@ final class VXPrebuildTests: XCTestCase {
         XCTAssertEqual(streamed.refused, inMemory.refused)
         let invalid = folder.appendingPathComponent("invalid.log")
         try (Data([0xFF, 0x0A]) + Data(text.utf8)).write(to: invalid)
-        XCTAssertNil(VXPrebuildParser.parse(file: invalid))
+        XCTAssertNil(try VXPrebuildParser.parse(file: invalid))
     }
 
     func testArgumentsAlwaysUseTheSelectionAndOnePackRoot() {
@@ -101,7 +102,7 @@ final class VXPrebuildTests: XCTestCase {
         let pack = folder.appendingPathComponent("shaders.rpf")
         try Data("exe".utf8).write(to: source)
         try Data("PS\0\u{09}".utf8).write(to: pack)
-        let manifest = makeManifest()
+        let manifest = try makeManifest()
         let manifestURL = folder.appendingPathComponent("manifest.txt")
         try Data(manifest.text.utf8).write(to: manifestURL)
         let identity = identity()
@@ -123,14 +124,14 @@ final class VXPrebuildTests: XCTestCase {
                                                            manifest: manifest, manifestURL: manifestURL,
                                                            cache: cache, mode: "checkout"))
         XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: source,
-                                                           manifest: makeManifest(identity: "other"),
+                                                           manifest: try makeManifest(identity: "other"),
                                                            manifestURL: manifestURL,
                                                            cache: cache, mode: "checkout"))
         XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: source,
-                                                           manifest: makeManifest(mode: "optimised"),
+                                                           manifest: try makeManifest(mode: "optimised"),
                                                            manifestURL: manifestURL,
                                                            cache: cache, mode: "checkout"))
-        let truncated = VXManifest(titleID: "XBXF944C", build: "1.0", identity: "identity",
+        let truncated = try VXManifest(titleID: "XBXF944C", build: "1.0", identity: "identity",
                                    mode: "checkout", sourceRunToken: "run",
                                    keys: [String(repeating: "a", count: 32),
                                           String(repeating: "b", count: 32),
@@ -141,7 +142,7 @@ final class VXPrebuildTests: XCTestCase {
                                                            cache: cache, mode: "checkout")) { error in
             XCTAssertEqual(error as? VXPrebuildError, .manifestTruncated)
         }
-        let future = VXManifest(version: 99, titleID: "XBXF944C", build: "1.0", identity: "identity",
+        let future = try VXManifest(version: 99, titleID: "XBXF944C", build: "1.0", identity: "identity",
                                 mode: "checkout", sourceRunToken: "run",
                                 keys: [String(repeating: "a", count: 32),
                                        String(repeating: "b", count: 32)])
@@ -150,6 +151,93 @@ final class VXPrebuildTests: XCTestCase {
                                                            manifestURL: manifestURL,
                                                            cache: cache, mode: "checkout")) { error in
             XCTAssertEqual(error as? VXPrebuildError, .manifestVersionUnsupported(99))
+        }
+    }
+
+    func testValidationMapsTheStructuredRustErrors() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appendingPathComponent("game.exe")
+        let pack = folder.appendingPathComponent("shaders.rpf")
+        let manifestURL = folder.appendingPathComponent("manifest.txt")
+        try Data("exe".utf8).write(to: source)
+        try Data("PS\0\u{09}".utf8).write(to: pack)
+        let identity = identity()
+        let cache = VXCacheState(identity: identity,
+                                 layout: VXCacheLayout(home: folder, titleID: "XBXF944C",
+                                                       identity: identity))
+        let manifest = try makeManifest()
+        try Data(manifest.text.utf8).write(to: manifestURL)
+
+        try Data("different\n".utf8).write(to: manifestURL)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: source,
+                                                           manifest: manifest, manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) {
+            XCTAssertEqual($0 as? VXManifestError, .textMismatch)
+        }
+        try Data(manifest.text.utf8).write(to: manifestURL)
+
+        let empty = try VXManifest(titleID: "XBXF944C", build: "1.0", identity: "identity",
+                                   mode: "checkout", sourceRunToken: "run", keys: [])
+        let emptyURL = folder.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyURL)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: source,
+                                                           manifest: empty, manifestURL: emptyURL,
+                                                           cache: cache, mode: "checkout")) {
+            XCTAssertEqual($0 as? VXManifestError, .empty)
+        }
+        let wrongBuild = try makeManifest(build: "2")
+        try Data(wrongBuild.text.utf8).write(to: manifestURL)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: source,
+                                                           manifest: wrongBuild, manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) {
+            XCTAssertEqual($0 as? VXPrebuildError, .manifestBuildMismatch("2", "1.0"))
+        }
+        try Data(manifest.text.utf8).write(to: manifestURL)
+
+        let emptyPack = folder.appendingPathComponent("empty.rpf")
+        try Data().write(to: emptyPack)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: emptyPack, source: source,
+                                                           manifest: manifest, manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) {
+            XCTAssertEqual($0 as? VXPrebuildError, .packEmpty(emptyPack.path))
+        }
+        let hugePack = folder.appendingPathComponent("huge.rpf")
+        FileManager.default.createFile(atPath: hugePack.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: hugePack)
+        try handle.truncate(atOffset: UInt64(1 << 30) + 1)
+        try handle.close()
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: hugePack, source: source,
+                                                           manifest: manifest, manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) {
+            guard case VXPrebuildError.packTooLarge(let bytes, let cap) = $0 else {
+                return XCTFail("wrong error: \($0)")
+            }
+            XCTAssertEqual(bytes, Int64(1 << 30) + 1)
+            XCTAssertEqual(cap, Int64(1 << 30))
+        }
+        let outside = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let outsidePack = outside.appendingPathComponent("shaders.rpf")
+        try Data("PS\0\u{09}".utf8).write(to: outsidePack)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: outsidePack, source: source,
+                                                           manifest: manifest, manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) {
+            XCTAssertEqual($0 as? VXPrebuildError, .packOutsideSource(outsidePack.path))
+        }
+        let link = folder.appendingPathComponent("link.rpf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: pack)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: link, source: source,
+                                                           manifest: manifest, manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) {
+            XCTAssertEqual($0 as? VXPrebuildError, .packNotRegular(link.path))
+        }
+        let sourceLink = folder.appendingPathComponent("source-link.exe")
+        try FileManager.default.createSymbolicLink(at: sourceLink, withDestinationURL: source)
+        XCTAssertThrowsError(try VXPrebuildPolicy.validate(packRoot: pack, source: sourceLink,
+                                                           manifest: manifest, manifestURL: manifestURL,
+                                                           cache: cache, mode: "checkout")) {
+            XCTAssertEqual($0 as? VXPrebuildError, .packSymlinkDirectory(pack.path))
         }
     }
 
@@ -164,10 +252,10 @@ final class VXPrebuildTests: XCTestCase {
         try Data("PS\0\u{09}".utf8).write(to: real)
         let stage = folder.appendingPathComponent("shaders.rpf")
         try FileManager.default.createSymbolicLink(at: stage, withDestinationURL: real)
-        XCTAssertEqual(VXPrebuildPolicy.packRoot(source: source), real)
+        XCTAssertEqual(try VXPrebuildPolicy.packRoot(source: source), real)
         try FileManager.default.removeItem(at: stage)
         try Data("PS\0\u{09}".utf8).write(to: stage)
-        XCTAssertEqual(VXPrebuildPolicy.packRoot(source: source), stage)
+        XCTAssertEqual(try VXPrebuildPolicy.packRoot(source: source), stage)
         try FileManager.default.removeItem(at: stage)
 
         // A symlinked Game directory is a stage, not the original dump, even when the archive
@@ -178,14 +266,14 @@ final class VXPrebuildTests: XCTestCase {
         try Data("PS\0\u{09}".utf8).write(to: outsidePack)
         try FileManager.default.removeItem(at: game)
         try FileManager.default.createSymbolicLink(at: game, withDestinationURL: outside)
-        XCTAssertNil(VXPrebuildPolicy.packRoot(source: source))
+        XCTAssertNil(try VXPrebuildPolicy.packRoot(source: source))
 
         // A symlinked Game/shaders.rpf is rejected as well.
         try FileManager.default.removeItem(at: game)
         try FileManager.default.createDirectory(at: game, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: game.appendingPathComponent("shaders.rpf"),
                                                    withDestinationURL: outsidePack)
-        XCTAssertNil(VXPrebuildPolicy.packRoot(source: source))
+        XCTAssertNil(try VXPrebuildPolicy.packRoot(source: source))
     }
 
     func testPendingLibrarySealAndChecksumAreVerifiedBeforePromotion() throws {
@@ -297,7 +385,7 @@ final class VXPrebuildTests: XCTestCase {
         try Data("index".utf8).write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"))
         try Data("pending".utf8).write(to: pipelines.appendingPathComponent("host-pipelines.next"))
         try Data("early-selection".utf8).write(to: pipelines.appendingPathComponent("early-pipelines.txt"))
-        let manifest = makeManifest()
+        let manifest = try makeManifest()
         let backup = try VXPrebuildBackupStore.make(cache: cache, manifest: manifest)
         XCTAssertEqual(backup.hostLibraryBytes, 12)
         XCTAssertEqual(backup.prebuiltIndexBytes, 5)
@@ -312,10 +400,39 @@ final class VXPrebuildTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: pipelines.appendingPathComponent("early-pipelines.txt").path))
     }
 
+    func testPrebuildIndexRejectsASymlink() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let real = folder.appendingPathComponent("real-index.txt")
+        let link = folder.appendingPathComponent("prebuilt-pipelines.txt")
+        let key = String(repeating: "a", count: 32)
+        try "tag\n\(key)\n".write(to: real, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        XCTAssertFalse(VXPrebuildIndex.hasVerifiedKey(at: link))
+        XCTAssertEqual(VXPrebuildIndex.keys(at: link), [])
+    }
+
+    func testBackupRefusesAnEmptyHostLibraryThroughTheRustBackend() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cache = folder.appendingPathComponent("cache", isDirectory: true)
+        let pipelines = cache.appendingPathComponent("pipelines", isDirectory: true)
+        try FileManager.default.createDirectory(at: pipelines, withIntermediateDirectories: true)
+        try Data().write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
+        let manifest = try makeManifest()
+        XCTAssertThrowsError(try VXPrebuildBackupStore.make(cache: cache, manifest: manifest)) { error in
+            guard case .backupFailed(let reason) = error as? VXPrebuildError else {
+                XCTFail("expected backupFailed, got \(error)")
+                return
+            }
+            XCTAssertTrue(reason.contains("host-pipelines.bin"))
+        }
+    }
+
     func testPersistedEvidenceKeepsAFullCountFailedPrebuildIncomplete() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let manifest = makeManifest()
+        let manifest = try makeManifest()
         let result = VXPrebuildResult(
             manifestFingerprint: manifest.fingerprint, mode: manifest.mode,
             titleID: manifest.titleID, cacheIdentity: manifest.identity,
@@ -343,7 +460,7 @@ final class VXPrebuildTests: XCTestCase {
     func testLegacyPrebuildWithoutStatusFallsBackConservatively() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let manifest = makeManifest()
+        let manifest = try makeManifest()
         let legacy = VXPrebuildResult(
             manifestFingerprint: manifest.fingerprint, mode: manifest.mode,
             titleID: manifest.titleID, cacheIdentity: manifest.identity,
@@ -371,7 +488,7 @@ final class VXPrebuildTests: XCTestCase {
     func testStoreNormalizesALegacyPartialResultBeforeWriting() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let manifest = makeManifest()
+        let manifest = try makeManifest()
         let partial = VXPrebuildResult(
             manifestFingerprint: manifest.fingerprint, mode: manifest.mode,
             titleID: manifest.titleID, cacheIdentity: manifest.identity,

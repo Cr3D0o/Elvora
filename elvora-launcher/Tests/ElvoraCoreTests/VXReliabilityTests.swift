@@ -24,7 +24,8 @@ final class VXReliabilityTests: XCTestCase {
     private func identity(digest: String = String(repeating: "a", count: 64)) -> VXCacheIdentity {
         VXCacheIdentity(titleID: "TITLE", build: "1", gameBytes: 1, gameHash: "game",
                         runtimeHash: "runtime", host: "host", d3dMetalVersion: "3.0",
-                        profileHash: "profile", executableName: "victory.exe", digest: digest)
+                        profileHash: "profile", executableName: "victory.exe",
+                        driverIdentity: String(repeating: "b", count: 64), digest: digest)
     }
 
     private func cache(_ identity: VXCacheIdentity? = nil) -> VXCacheState {
@@ -36,8 +37,8 @@ final class VXReliabilityTests: XCTestCase {
 
     private func manifest(cache: VXCacheState, count: Int = 200, version: Int = VXManifest.schemaVersion,
                           identity: String? = nil, mode: String = "optimised",
-                          build: String = "1") -> VXManifest {
-        VXManifest(version: version, titleID: cache.identity.titleID, build: build,
+                          build: String = "1") throws -> VXManifest {
+        try VXManifest(version: version, titleID: cache.identity.titleID, build: build,
                    identity: identity ?? cache.identity.digest, mode: mode,
                    sourceRunToken: "run", keys: (0..<count).map(key))
     }
@@ -57,7 +58,7 @@ final class VXReliabilityTests: XCTestCase {
         otherfingerprint \(key(2))
         """.write(to: pipelines.appendingPathComponent("warm-done.txt"), atomically: true, encoding: .utf8)
 
-        let ledger = VXWarmLedger.read(cache: root, fingerprint: fingerprint, fileManager: manager)
+        let ledger = VXWarmLedger.read(cache: root, fingerprint: fingerprint)
         XCTAssertEqual(ledger.currentDone, 1)
         XCTAssertEqual(ledger.currentBad, 1)
         XCTAssertEqual(ledger.foreign, 3)
@@ -76,8 +77,7 @@ final class VXReliabilityTests: XCTestCase {
         try "\(fingerprint) \(key(3)) hung\nlegacy \(key(4)) old\n"
             .write(to: pipelines.appendingPathComponent("warm-bad.txt"), atomically: true, encoding: .utf8)
 
-        let partial = VXCache.report(cache: state.layout.cacheURL, runtimeFingerprint: fingerprint,
-                                     fileManager: manager)
+        let partial = VXCache.report(cache: state.layout.cacheURL, runtimeFingerprint: fingerprint)
         XCTAssertEqual(partial.warmCurrentDoneCount, 1)
         XCTAssertEqual(partial.warmCurrentBadCount, 1)
         XCTAssertEqual(partial.warmForeignCount, 2)
@@ -87,8 +87,7 @@ final class VXReliabilityTests: XCTestCase {
             .write(to: pipelines.appendingPathComponent("warm-done.txt"), atomically: true, encoding: .utf8)
         try "old \(key(4)) old\n"
             .write(to: pipelines.appendingPathComponent("warm-bad.txt"), atomically: true, encoding: .utf8)
-        let warm = VXCache.report(cache: state.layout.cacheURL, runtimeFingerprint: fingerprint,
-                                  fileManager: manager)
+        let warm = VXCache.report(cache: state.layout.cacheURL, runtimeFingerprint: fingerprint)
         XCTAssertEqual(warm.warmCurrentBadCount, 0)
         XCTAssertEqual(warm.cacheState, .warm)
 
@@ -96,10 +95,21 @@ final class VXReliabilityTests: XCTestCase {
         try manager.removeItem(at: pipelines.appendingPathComponent("warm-done.txt"))
         try manager.createDirectory(at: pipelines.appendingPathComponent("warm-done.txt"),
                                   withIntermediateDirectories: false)
-        let corrupt = VXCache.report(cache: state.layout.cacheURL, runtimeFingerprint: fingerprint,
-                                     fileManager: manager)
+        let corrupt = VXCache.report(cache: state.layout.cacheURL, runtimeFingerprint: fingerprint)
         XCTAssertTrue(corrupt.warmLedgerUnreadable)
         XCTAssertEqual(corrupt.cacheState, .stale)
+    }
+
+    func testSymlinkedLedgerIsUnreadable() throws {
+        let pipelines = root.appendingPathComponent("pipelines", isDirectory: true)
+        try manager.createDirectory(at: pipelines, withIntermediateDirectories: true)
+        let real = root.appendingPathComponent("real-done.txt")
+        try "fp \(key(1))\n".write(to: real, atomically: true, encoding: .utf8)
+        try manager.createSymbolicLink(at: pipelines.appendingPathComponent("warm-done.txt"),
+                                       withDestinationURL: real)
+        let ledger = VXWarmLedger.read(cache: root, fingerprint: "fp")
+        XCTAssertTrue(ledger.unreadable)
+        XCTAssertEqual(ledger.currentDone, 0)
     }
 
     func testCorruptAndFutureWarmStoresAreRejected() throws {
@@ -117,9 +127,9 @@ final class VXReliabilityTests: XCTestCase {
         }
     }
 
-    func testScopedBadCountCannotBecomeAWarmState() {
+    func testScopedBadCountCannotBecomeAWarmState() throws {
         let cache = cache()
-        let manifest = manifest(cache: cache)
+        let manifest = try manifest(cache: cache)
         let result = VXWarmResult(manifestFingerprint: manifest.fingerprint,
                                   runtimeFingerprint: "runtime", requestedKeys: 200,
                                   made: 200, bad: 0, durationSeconds: 1,
@@ -135,19 +145,19 @@ final class VXReliabilityTests: XCTestCase {
     func testWarmPolicyRejectsFutureIdentityModeBuildAndTextMismatch() throws {
         let cache = cache()
         let manifestURL = root.appendingPathComponent("selection.txt")
-        let valid = manifest(cache: cache)
+        let valid = try manifest(cache: cache)
         try valid.text.write(to: manifestURL, atomically: true, encoding: .utf8)
         XCTAssertNoThrow(try VXWarmPolicy.validate(valid, cache: cache,
                                                    manifestURL: manifestURL, mode: "optimised"))
 
-        let future = manifest(cache: cache, version: 2)
+        let future = try manifest(cache: cache, version: 2)
         try future.text.write(to: manifestURL, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try VXWarmPolicy.validate(future, cache: cache,
                                                        manifestURL: manifestURL, mode: "optimised")) {
             XCTAssertEqual($0 as? VXManifestError, .unsupportedVersion(2))
         }
 
-        let wrongIdentity = manifest(cache: cache, identity: String(repeating: "b", count: 64))
+        let wrongIdentity = try manifest(cache: cache, identity: String(repeating: "b", count: 64))
         try wrongIdentity.text.write(to: manifestURL, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try VXWarmPolicy.validate(wrongIdentity, cache: cache,
                                                        manifestURL: manifestURL, mode: "optimised")) {
@@ -162,7 +172,7 @@ final class VXReliabilityTests: XCTestCase {
             }
         }
 
-        let wrongBuild = manifest(cache: cache, build: "2")
+        let wrongBuild = try manifest(cache: cache, build: "2")
         try wrongBuild.text.write(to: manifestURL, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try VXWarmPolicy.validate(wrongBuild, cache: cache,
                                                        manifestURL: manifestURL, mode: "optimised")) {
@@ -181,7 +191,7 @@ final class VXReliabilityTests: XCTestCase {
     func testWarmPolicyAllowsATruncatedFirstPassManifest() throws {
         let cache = cache()
         let manifestURL = root.appendingPathComponent("selection.txt")
-        let truncated = manifest(cache: cache, count: VXManifest.firstPassLimit + 1)
+        let truncated = try manifest(cache: cache, count: VXManifest.firstPassLimit + 1)
         XCTAssertTrue(truncated.truncated)
         XCTAssertEqual(truncated.keys.count, VXManifest.firstPassLimit)
         try truncated.text.write(to: manifestURL, atomically: true, encoding: .utf8)
@@ -201,15 +211,14 @@ final class VXReliabilityTests: XCTestCase {
         let handle = try FileHandle(forWritingTo: ledgerURL)
         try handle.truncate(atOffset: UInt64(VXWarmLedger.maximumBytes + 1))
         try handle.close()
-        let ledger = VXWarmLedger.read(cache: root, fingerprint: "0123456789abcdef",
-                                       fileManager: manager)
+        let ledger = VXWarmLedger.read(cache: root, fingerprint: "0123456789abcdef")
         XCTAssertTrue(ledger.unreadable)
         XCTAssertEqual(ledger.currentDone, 0)
     }
 
     func testManifestStoreRejectsFutureSchema() throws {
         let store = VXManifestStore(root: root, fileManager: manager)
-        let value = manifest(cache: cache())
+        let value = try manifest(cache: cache())
         try store.save(value)
         let json = store.jsonURL(titleID: value.titleID, identity: value.identity, mode: value.mode)
         var text = try String(contentsOf: json, encoding: .utf8)
@@ -250,7 +259,7 @@ final class VXReliabilityTests: XCTestCase {
 
     func testManifestTextIsRepairedFromAuthoritativeJSONAfterAnInterruptedSave() throws {
         let store = VXManifestStore(root: root, fileManager: manager)
-        let value = manifest(cache: cache())
+        let value = try manifest(cache: cache())
         try store.save(value)
         let textURL = store.textURL(titleID: value.titleID, identity: value.identity,
                                     mode: value.mode)

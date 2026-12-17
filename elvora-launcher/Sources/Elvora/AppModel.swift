@@ -851,8 +851,8 @@ final class AppModel: ObservableObject {
                 report = await Task.detached(priority: .utility) {
                     VXCache.report(cache: cacheURL, driver: driverURL,
                                    limit: VXCacheRetention.identityBudgetFiles,
-                                   libraryMapped: VXCache.libraryMapped(log: log),
                                    runtimeFingerprint: runtimeFingerprint,
+                                   log: log,
                                    isCancelled: { cancellation.isCancelled })
                 }.value
             }
@@ -4575,14 +4575,21 @@ final class AppModel: ObservableObject {
                 let fresh = self.vxTail?.poll(session.plan.log) ?? []
                 self.vxLiveStats.append(fresh)
                 self.updateVXPerformanceOverlay()
-                let status = VXPlay.status(head: self.vxTail?.head ?? "", tail: self.vxTail?.tail ?? [])
+                let status: VXPlay.Status
+                var statusFailure: String?
+                do {
+                    status = try VXPlay.status(head: self.vxTail?.head ?? "", tail: self.vxTail?.tail ?? [])
+                } catch {
+                    status = VXPlay.Status(tail: self.vxTail?.tail ?? [])
+                    statusFailure = "Runtime status could not be read: \(error.localizedDescription)"
+                }
                 // A process-tree sample forks `ps`; every third poll (about six seconds) is
                 // enough for host CPU and resident memory, and leaves the title alone.
                 if self.vxPollTick % 3 == 1 {
                     self.sampleVXCapture(processIdentifier: session.process.processIdentifier)
                 }
-                self.xboxVX?.status = status.summary
-                self.xboxVX?.output = status.tail.suffix(12).joined(separator: "\n")
+                self.xboxVX?.status = statusFailure ?? status.summary
+                self.xboxVX?.output = statusFailure ?? status.tail.suffix(12).joined(separator: "\n")
                 if !session.process.isRunning {
                     self.finishVX(id: id, status: status, session: session)
                     return
@@ -4674,19 +4681,54 @@ final class AppModel: ObservableObject {
         let captureCPUSamples = vxCaptureCPUSamples
         let baseline = vxEvidenceBaseline
         Task.detached(priority: .utility) { [weak self] in
-            let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            let text: String
+            var logReadFailure: String?
+            do {
+                text = try String(contentsOf: log, encoding: .utf8)
+            } catch {
+                text = ""
+                logReadFailure = "Runtime log could not be read: \(error.localizedDescription)"
+            }
             // One parse of the runtime's frame report, reused by the summary and the governor.
-            let parsedFrames = VXFrameLog.parse(in: text)
+            var parsedFrames: (samples: [VXFrameSample], unparsed: Int) = (samples: [], unparsed: 0)
+            var summary: VXFrameSummary?
+            var frameParseFailure: String?
+            do {
+                parsedFrames = try VXFrameLog.parse(in: text)
+                summary = try VXFrameLog.summarize(parsedFrames.samples,
+                                                    warmupFrames: plan.warmupFrames,
+                                                    unparsedFrameLines: parsedFrames.unparsed)
+            } catch {
+                summary = nil
+                frameParseFailure = "Frame report evidence could not be summarized: \(error.localizedDescription)"
+            }
             let samples = parsedFrames.samples
-            let summary = VXFrameLog.summarize(samples, warmupFrames: plan.warmupFrames,
-                                                unparsedFrameLines: parsedFrames.unparsed)
             // Rank 5 evidence is parsed from the runtime's own summary line, never inferred from
-            // the switch being on: a missing line means the runtime did no ahead work.
-            let pipelineAhead = VXPipelineAheadEvidence.read(logText: text)
-            let signals = VXRunSignals(logText: text, titleExit: status.titleExit)
+            // the switch being on: a missing line means the runtime did no ahead work. One Rust
+            // parse covers the ahead summary, pipeline counters, startup timestamps and signals.
+            var logEvidence = VXLogEvidence()
+            var signals = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false,
+                                       titleExit: status.titleExit)
+            var logParseFailure: String?
+            do {
+                logEvidence = try VXLogEvidence.read(logText: text, createdAt: created,
+                                                     titleExit: status.titleExit)
+                signals = logEvidence.signals
+            } catch {
+                // Without the Rust log parse, do not treat the run as clean evidence or archive
+                // a manifest for it. Keep the cause separate from a title crash.
+                signals = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false,
+                                       titleExit: status.titleExit, logUnreadable: true)
+                logParseFailure = "Runtime log evidence could not be read: \(error.localizedDescription)"
+            }
+            if let logReadFailure {
+                signals.logUnreadable = true
+                logParseFailure = logReadFailure
+            }
+            let pipelineAhead = logEvidence.pipelineAhead
             // Pipeline counters are the runtime's own lines. Warm and prebuild job evidence is
             // attached only when its manifest fingerprint is exactly the manifest this run used.
-            var pipeline = VXPipelineEvidence.read(logText: text) ?? VXPipelineEvidence()
+            var pipeline = logEvidence.pipeline ?? VXPipelineEvidence()
             let exactManifest = baseline?.manifest?.fingerprint
             let warm = baseline?.warm.flatMap { result in
                 result.manifestFingerprint == exactManifest ? result : nil
@@ -4695,7 +4737,7 @@ final class AppModel: ObservableObject {
                 result.manifestFingerprint == exactManifest ? result : nil
             }
             pipeline.attach(warm: warm, prebuild: prebuild)
-            let startup = VXStartupEvidence.read(log: log, logCreatedAt: created)
+            let startup = logEvidence.startup
             let system = VXSystemEvidence(
                 peakResidentMB: captureMemorySamples > 0 ? capturePeakResidentMB : nil,
                 peakFootprintMB: captureMemorySamples > 0 ? capturePeakFootprintMB : nil,
@@ -4712,13 +4754,19 @@ final class AppModel: ObservableObject {
                 medianTexturesMBPerFrame: summary?.medianTexturesMBPerFrame,
                 medianCopyBackMBPerFrame: summary?.medianCopiesBackMBPerFrame)
             var limitations: [String] = []
+            if let frameParseFailure {
+                limitations.append(frameParseFailure)
+            }
+            if let logParseFailure {
+                limitations.append(logParseFailure)
+            }
             if duration < VXABPolicy.minimumRunSeconds {
                 limitations.append(String(format: "Run was %.0f s, below the protocol's 600 s; it is history, not a five-run A/B sample.", duration))
             }
             if plan.scene == .unknown {
                 limitations.append("Scene was not recorded; comparisons that need a scene remain invalid.")
             }
-            if !signals.isClean {
+            if !signals.isClean && !signals.logUnreadable {
                 limitations.append("Run was not clean (out-of-memory, stopped queue, crash or a non-zero title exit); it is archived as evidence but excluded from the A/B history.")
             }
             let versions = VXEvidenceCollector.versions(
@@ -4765,6 +4813,8 @@ final class AppModel: ObservableObject {
                     recordingMessage = "The recording run was clean but the manifest could not be saved: \(recordingFailure). The previous manifest was kept."
                 } else if clean {
                     recordingMessage = "The recording run was clean but produced no early-pipeline list; the previous manifest was kept."
+                } else if signals.logUnreadable {
+                    recordingMessage = "The recording run's log could not be read, so no manifest was archived; the previous manifest was kept."
                 } else {
                     recordingMessage = "The recording run was not clean (exit must be 0 and no forced stop), so no manifest was archived; the previous manifest was kept."
                 }
@@ -4777,7 +4827,7 @@ final class AppModel: ObservableObject {
             var preparedFailure: String?
             let prepared: VXWarmResult?
             do {
-                prepared = try VXManifestRecorder.attachStartup(plan: plan, log: log,
+                prepared = try VXManifestRecorder.attachStartup(plan: plan, startup: startup,
                                                                 runToken: token, clean: cleanRun)
             } catch {
                 prepared = nil
@@ -4937,7 +4987,7 @@ final class AppModel: ObservableObject {
             guard self.xboxVXSession?.plan.runToken == token else { return }
             if outcome.forced { self.vxForcedStopToken = token }
             if outcome.exited {
-                self.finishVX(id: id, status: VXPlay.status(for: session), session: session)
+                self.finishVX(id: id, status: (try? VXPlay.status(for: session)) ?? VXPlay.Status(), session: session)
                 self.show(T.text(.xboxPlayStopped), symbol: "stop.circle")
             } else {
                 self.xboxVX?.phase = .running

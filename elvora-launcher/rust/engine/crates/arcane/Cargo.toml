@@ -19,7 +19,6 @@ arcane-runtime = { path = "../arcane-runtime" }
 arcane-platform = { path = "../arcane-platform" }
 elvora-self = { path = "../elvora-self" }
 arcane-xbox = { path = "../arcane-xbox" }
-arcane-victory = { path = "../arcane-victory" }
 serde.workspace = true
 serde_json.workspace = true
 

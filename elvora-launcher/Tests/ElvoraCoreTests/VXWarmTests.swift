@@ -20,8 +20,8 @@ final class VXWarmTests: XCTestCase {
         return String(repeating: "0", count: max(0, 32 - hex.count)) + hex
     }
 
-    private func manifest(count: Int = 200) -> VXManifest {
-        VXManifest(titleID: "PPSA01234", build: "01.002.000", identity: "identity",
+    private func manifest(count: Int = 200) throws -> VXManifest {
+        try VXManifest(titleID: "PPSA01234", build: "01.002.000", identity: "identity",
                    mode: "optimised", sourceRunToken: "run", keys: (0..<count).map(key))
     }
 
@@ -34,15 +34,15 @@ final class VXWarmTests: XCTestCase {
                      durationSeconds: 10, succeeded: succeeded, completed: completed)
     }
 
-    func testPolicyCapsTheFirstWarmAndOneWorkerAfterPressure() {
-        XCTAssertEqual(VXWarmPolicy.limit(for: manifest(count: 2_500)), 2_000)
-        XCTAssertEqual(VXWarmPolicy.limit(for: manifest(count: 961)), 961)
+    func testPolicyCapsTheFirstWarmAndOneWorkerAfterPressure() throws {
+        XCTAssertEqual(VXWarmPolicy.limit(for: try manifest(count: 2_500)), 2_000)
+        XCTAssertEqual(VXWarmPolicy.limit(for: try manifest(count: 961)), 961)
         XCTAssertEqual(VXWarmPolicy.workers(memoryPressure: false), 2)
         XCTAssertEqual(VXWarmPolicy.workers(memoryPressure: true), 1)
     }
 
     func testWarmResultKeepsBoundedMemoryEvidenceAndDecodesOlderRecords() throws {
-        let current = manifest()
+        let current = try manifest()
         let measured = VXWarmResult(manifestFingerprint: current.fingerprint,
                                     runtimeFingerprint: "driver-fingerprint", requestedKeys: 200,
                                     made: 200, durationSeconds: 8, succeeded: true,
@@ -64,19 +64,19 @@ final class VXWarmTests: XCTestCase {
         XCTAssertNil(old.peakResidentMB)
     }
 
-    func testPolicyRefusesATinyOrEmptyManifestWithoutWarmingEverything() {
-        XCTAssertThrowsError(try VXWarmPolicy.validate(manifest(count: 0))) {
+    func testPolicyRefusesATinyOrEmptyManifestWithoutWarmingEverything() throws {
+        XCTAssertThrowsError(try VXWarmPolicy.validate(try manifest(count: 0))) {
             XCTAssertEqual($0 as? VXManifestError, .empty)
         }
-        XCTAssertThrowsError(try VXWarmPolicy.validate(manifest(count: 199))) {
+        XCTAssertThrowsError(try VXWarmPolicy.validate(try manifest(count: 199))) {
             XCTAssertEqual($0 as? VXManifestError, .tooFewKeys(199))
         }
-        XCTAssertNoThrow(try VXWarmPolicy.validate(manifest(count: 200)))
+        XCTAssertNoThrow(try VXWarmPolicy.validate(try manifest(count: 200)))
     }
 
-    func testStateRequiresTheExactManifestFingerprintAndACompleteCleanWarm() {
-        let current = manifest()
-        let other = manifest(count: 201)
+    func testStateRequiresTheExactManifestFingerprintAndACompleteCleanWarm() throws {
+        let current = try manifest()
+        let other = try manifest(count: 201)
         XCTAssertEqual(result(current).state(for: current), .warm)
         XCTAssertEqual(result(current, manifestFingerprint: other.fingerprint).state(for: current), .stale)
         XCTAssertEqual(result(current).state(for: nil), .cold)
@@ -88,7 +88,7 @@ final class VXWarmTests: XCTestCase {
     }
 
     func testStoreKeepsResultsByManifestAndAttachesStartupEvidence() throws {
-        let current = manifest()
+        let current = try manifest()
         let store = VXWarmStore(folder: root, fileManager: manager)
         try store.record(result(current))
         XCTAssertEqual(try store.load().result(for: current)?.made, 12)
@@ -101,16 +101,16 @@ final class VXWarmTests: XCTestCase {
         XCTAssertEqual(loaded.manifestFingerprint, current.fingerprint)
     }
 
-    func testOlderRecordDisplaysSelectedKnownCountFromRequestedAndSkipped() {
-        var old = result(manifest())
+    func testOlderRecordDisplaysSelectedKnownCountFromRequestedAndSkipped() throws {
+        var old = result(try manifest())
         old.knownKeys = 0
         old.requestedKeys = 962
         old.skippedKeys = 191
         XCTAssertEqual(old.selectedKnownKeys, 771)
     }
 
-    func testResultSeparatesDriverGrowthFromTheHostLibrary() {
-        let value = result(manifest())
+    func testResultSeparatesDriverGrowthFromTheHostLibrary() throws {
+        let value = result(try manifest())
         XCTAssertEqual(value.hostPipelineBuilt, false)
         XCTAssertNil(value.driverCacheGrowthBytes)
         var copied = value

@@ -30,7 +30,7 @@ public enum VXManifestRecorder {
     /// previous result alone.
     @discardableResult
     public static func attachStartup(plan: VXPlay.Plan,
-                                     log: URL,
+                                     startup: VXStartupEvidence?,
                                      runToken: String,
                                      clean: Bool,
                                      manifestStore: VXManifestStore = VXManifestStore(),
@@ -43,7 +43,7 @@ public enum VXManifestRecorder {
         guard let result = try warmStore.load().result(for: manifest),
               result.state(for: manifest).isPrepared else { return nil }
         guard result.preparedRunToken == nil else { return result }
-        guard let evidence = VXStartupEvidence.read(log: log) else { return result }
+        guard let evidence = startup else { return result }
         try warmStore.attachStartup(manifest: manifest,
                                     timeToFirstFrameSeconds: evidence.timeToFirstFrameSeconds,
                                     firstFrameTimesMS: evidence.firstFrameTimesMS,

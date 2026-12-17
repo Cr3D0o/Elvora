@@ -31,11 +31,12 @@ each says what it would prove and how it would be measured.
   queue table writes `PresentX` at `0x100`, with the frame-token submission at `0x118` for newer
   titles. Console titles render into committed resources and present them as planes; the title
   never creates an `IDXGISwapChain` (VIctory's own presenter keeps a hidden host swap chain).
-- **ARCANE is further behind than "add a swap chain".** It has no presenter of any kind
-  (`SoftwareGpu::present` is a no-op and the Metal backend has no drawable), its queue table is the
-  19-slot desktop layout where the newer console queue shifts every slot from 14 on by two, its
-  device refuses slots 78/79, its command lists refuse every recorded command, and its interpreter
-  measures 2.1–4.8 million instructions per second.
+- **ARCANE is further behind than "add a swap chain".** It had no presenter of any kind at the
+  time of this note; a reusable Metal window presenter now exists for ARCANE's own
+  software/synthetic frames (`arcane gpu-present`, `arcane run --present`), but no guest frame
+  reaches it. Its queue table is the 19-slot desktop layout where the newer console queue shifts
+  every slot from 14 on by two, its device refuses slots 78/79, its command lists refuse every
+  recorded command, and its interpreter measures 2.1–4.8 million instructions per second.
 
 ## Recommended order
 
@@ -44,8 +45,9 @@ each says what it would prove and how it would be measured.
 2. **B1–B3 — quantify the two startup frames, find what they spend their time on, then remove it.**
    This is the improvement that is certainly available in the scene that runs today, and it is what
    "steady" should mean.
-3. **C1 — ARCANE's own first frame.** Small, honest, and it replaces "no presenter" with a counted
-   frame.
+3. **C1 — ARCANE's own first frame.** Partly landed: the reusable Metal presenter, drawable,
+   frame accounting and runtime software-frame delivery exist; a guest-rendered frame in that
+   window remains.
 4. **C2–C4 — the title's console present path as a diagnostic milestone**, if the project still
    values ARCANE's diagnostic path over VX work.
 5. **Not C5–C6.** They are where the cost stops being proportional to the value.
@@ -107,7 +109,7 @@ months. It can still reach an honest "one frame" milestone, and each rung is use
 
 | Rung | What it adds | What it proves | Cost |
 | --- | --- | --- | --- |
-| C1. ARCANE's own presenter | A `CAMetalLayer` drawable and a Metal render pipeline; the bring-up triangle is drawn and counted as a frame | The layer/window/present plumbing and frame accounting, with no title involved | 1–2 days |
+| C1. ARCANE's own presenter (partly landed) | A `CAMetalLayer` drawable and a Metal render pipeline; the bring-up triangle is drawn and counted as a frame. Presenter and runtime software-frame delivery now exist; guest frame delivery remains. | The layer/window/present plumbing and frame accounting, with no title involved | 1–2 days |
 | C2. Console queue layout | Grow the queue table from the desktop 19 slots to the 38-slot console layout (newer variant): `PresentX` at `0x100`, the frame-token submission at `0x118`, suspend/resume at `0xb8`/`0xc0` | That the title's submission and present calls are accepted instead of hitting desktop-shaped slots | 3–5 days |
 | C3. Device frame clock | Slots 78–81: `SetFrameIntervalX`, `ScheduleFrameEventX`, `WaitFrameEventX`, `GetFrameStatisticsX`, with a real monotonic clock and frame tokens; the title's interval honoured exactly, no override | That the title's frame loop can run without a substituted cadence | 2–3 days |
 | C4. Present a title resource | Copy the plane's committed resource into the drawable (the title has no swap chain; the host presenter does); the existing image-copy lowering already handles one title command group | A presented frame whose content came from the title, even if it is a clear or a single image | ~1 week |

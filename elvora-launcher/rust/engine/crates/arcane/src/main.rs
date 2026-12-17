@@ -7,13 +7,15 @@
 mod coverage;
 mod metrics;
 mod profile;
-mod victory;
 
 use arcane_cpu::{CpuError, GuestState, Interpreter};
 use arcane_elf::ElfInfo;
 use arcane_hle::Hle;
 #[cfg(target_os = "macos")]
-use arcane_platform::gpu::{MetalBackend, MetalComputePipeline, MetalFrameRenderer, Rgba8};
+use arcane_platform::gpu::{
+    MetalBackend, MetalComputePipeline, MetalFrameRenderer, MetalPresenter, MetalPresenterConfig,
+    Rgba8,
+};
 #[cfg(target_os = "macos")]
 use arcane_platform::shader_cache::{
     ShaderCacheConfig, ShaderCacheStats, ShaderDeviceIdentity, ShaderIdentity, ShaderStage,
@@ -40,6 +42,7 @@ fn main() -> ExitCode {
         [command] if command == "selftest" => selftest(),
         [command] if command == "gpu-info" => gpu_info(),
         [command] if command == "gpu-triangle" => gpu_triangle(),
+        [command, rest @ ..] if command == "gpu-present" => gpu_present(rest),
         [command, rest @ ..] if command == "gpu-bench" => gpu_bench(rest),
         [command, rest @ ..] if command == "gpu-shader-bench" => gpu_shader_bench(rest),
         [command, rest @ ..] if command == "profile" => profile::run(rest),
@@ -53,7 +56,6 @@ fn main() -> ExitCode {
         [command, path, rest @ ..] if command == "xbox-stages" => {
             xbox_stages(Path::new(path), rest)
         }
-        [command, rest @ ..] if command == "victory" => victory::run(rest),
         [command, path, rest @ ..] if command == "run" => run(Path::new(path), rest),
         [command, rest @ ..] if command == "session" => session(rest),
         _ => usage(),
@@ -66,6 +68,8 @@ fn usage() -> ExitCode {
          arcane selftest\n       \
          arcane gpu-info   (initialise ARCANE's Metal device and report it)\n       \
          arcane gpu-triangle   (render one offscreen triangle through Metal and read it back)\n       \
+         arcane gpu-present [--frames <n>] [--width <n>] [--height <n>] [--no-vsync] [--title <text>]\n       \
+         (windowed Metal presenter with synthetic test frames; 0 frames runs until closed)\n       \
          arcane gpu-bench [--frames <n>] [--width <n>] [--height <n>] [--no-compare]\n       \
          (offscreen Metal frame-loop timing; optional unchanged one-shot baseline)\n       \
          arcane gpu-shader-bench [--iterations <n>] [--cache-dir <path>]\n       \
@@ -79,14 +83,13 @@ fn usage() -> ExitCode {
          arcane xbox <dump-folder-or-image>\n       \
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
          arcane xbox-load <dump-folder-or-image> [--execute <n>] [--allow-unsupported-relocations]\n       \
-         [--base <hex>] [--probe-unresolved] [--support-tls] [--victory]\n       \
+         [--base <hex>] [--probe-unresolved] [--support-tls]\n       \
          arcane xbox-start <dump-folder-or-image> [--execute <n>]   (bounded native start)\n       \
          arcane xbox-apis <dump-folder-or-image> [--probe-unresolved] [--support-dir <dir>]\n       \
          [--no-support-dlls]   (read-only TSV import inventory)\n       \
          arcane xbox-stages <dump-folder-or-image>\n       \
-         arcane victory info | pe|implib|shader|runtime <file> [--json] [--check-providers]\n       \
-         [--bridge <path>] [--timeout <seconds>]\n       \
-         arcane run <elf> [--root <game-root>] [--frames <n>]\n       \
+         arcane run <elf> [--root <game-root>] [--frames <n>] [--present]\n       \
+         (bring-up run; --present shows its software frames in a Metal window)\n       \
          arcane session   (reads Initialize from stdin; paths come from it)"
     );
     ExitCode::from(2)
@@ -113,6 +116,7 @@ fn gpu_info() -> ExitCode {
                 serde_json::json!({
                     "available": true,
                     "backend": "metal",
+                    "presenter": true,
                     "device": info.name,
                     "unified_memory": info.unified_memory,
                     "low_power": info.low_power,
@@ -233,6 +237,265 @@ fn gpu_triangle() -> ExitCode {
         serde_json::json!({
             "available": false,
             "backend": "metal",
+            "frames": 0,
+            "error": "Metal is only available on macOS",
+        })
+    );
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GpuPresentOptions {
+    frames: u64,
+    width: u32,
+    height: u32,
+    vsync: bool,
+    title: String,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for GpuPresentOptions {
+    fn default() -> Self {
+        Self {
+            frames: 0,
+            width: 640,
+            height: 360,
+            vsync: true,
+            title: "ARCANE - Metal Frame Presenter (synthetic test frames)".to_owned(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn parse_gpu_present_options(arguments: &[String]) -> Result<GpuPresentOptions, String> {
+    let mut options = GpuPresentOptions::default();
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--frames" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    return Err("--frames needs an integer in 0..=1000000".to_owned());
+                };
+                match raw.parse::<u64>() {
+                    Ok(value) if value <= 1_000_000 => options.frames = value,
+                    _ => return Err("--frames needs an integer in 0..=1000000".to_owned()),
+                }
+            }
+            "--width" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    return Err("--width needs an integer in 1..=4096".to_owned());
+                };
+                match raw.parse::<u32>() {
+                    Ok(value) if (1..=4096).contains(&value) => options.width = value,
+                    _ => return Err("--width needs an integer in 1..=4096".to_owned()),
+                }
+            }
+            "--height" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    return Err("--height needs an integer in 1..=4096".to_owned());
+                };
+                match raw.parse::<u32>() {
+                    Ok(value) if (1..=4096).contains(&value) => options.height = value,
+                    _ => return Err("--height needs an integer in 1..=4096".to_owned()),
+                }
+            }
+            "--no-vsync" => options.vsync = false,
+            "--title" => {
+                index += 1;
+                let Some(raw) = arguments.get(index) else {
+                    return Err("--title needs text".to_owned());
+                };
+                if raw.is_empty() {
+                    return Err("--title needs text".to_owned());
+                }
+                options.title = raw.clone();
+            }
+            other => return Err(format!("gpu-present does not take {other}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+/// Open a real AppKit window with a `CAMetalLayer` and present ARCANE's synthetic animated test
+/// pattern through Metal. These are real presented test frames, not guest/game frames; the JSON
+/// labels them synthetic and reports CPU timings only.
+#[cfg(target_os = "macos")]
+fn gpu_present(arguments: &[String]) -> ExitCode {
+    let options = match parse_gpu_present_options(arguments) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("ARCANE: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let backend = match arcane_platform::gpu::MetalBackend::initialize() {
+        Ok(backend) => Arc::new(backend),
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": false,
+                    "backend": "metal",
+                    "mode": "synthetic-test-frames",
+                    "game_frames": false,
+                    "frames": 0,
+                    "error": error.to_string(),
+                })
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let device = backend.info().name.clone();
+    match run_gpu_present(&backend, &options) {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": true,
+                    "backend": "metal",
+                    "device": device,
+                    "mode": "synthetic-test-frames",
+                    "game_frames": false,
+                    "width": options.width,
+                    "height": options.height,
+                    "error": error,
+                })
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_gpu_present(
+    backend: &Arc<arcane_platform::gpu::MetalBackend>,
+    options: &GpuPresentOptions,
+) -> Result<serde_json::Value, String> {
+    use arcane_platform::gpu::{
+        fill_synthetic_frame, rgba8_byte_len, MetalPresenter, MetalPresenterConfig,
+    };
+
+    let started = Instant::now();
+    let config = MetalPresenterConfig {
+        width: options.width,
+        height: options.height,
+        title: options.title.clone(),
+        vsync: options.vsync,
+        activate_application: true,
+    };
+    let mut presenter =
+        MetalPresenter::new(Arc::clone(backend), &config).map_err(|error| error.to_string())?;
+    let mut pixels = vec![
+        0_u8;
+        rgba8_byte_len(options.width, options.height)
+            .map_err(|error| error.to_string())?
+    ];
+    let max_attempts = if options.frames == 0 {
+        u64::MAX
+    } else {
+        options.frames.saturating_mul(20).max(60)
+    };
+    let mut attempts = 0_u64;
+    let mut frame_index = 0_u64;
+    let mut window_closed = false;
+    let mut next_frame = Instant::now();
+    let interval = std::time::Duration::from_micros(16_667);
+
+    while options.frames == 0 || presenter.stats().presented < options.frames {
+        if !presenter.pump_events() {
+            window_closed = true;
+            break;
+        }
+        if attempts >= max_attempts {
+            break;
+        }
+        fill_synthetic_frame(&mut pixels, options.width, options.height, frame_index)
+            .map_err(|error| error.to_string())?;
+        frame_index = frame_index.wrapping_add(1);
+        let outcome = presenter
+            .present(&pixels)
+            .map_err(|error| error.to_string())?;
+        attempts = attempts.saturating_add(1);
+        if !outcome.presented {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        next_frame += interval;
+        let now = Instant::now();
+        if next_frame > now {
+            std::thread::sleep(next_frame - now);
+        } else if now.duration_since(next_frame) > interval * 4 {
+            next_frame = now;
+        }
+    }
+
+    presenter.wait_all().map_err(|error| error.to_string())?;
+    let stats = presenter.stats();
+    let presented_enough = options.frames == 0 || stats.presented >= options.frames;
+    let stopped_early = options.frames > 0 && !presented_enough && !window_closed;
+    let total_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let report = serde_json::json!({
+        "available": true,
+        "backend": "metal",
+        "mode": "synthetic-test-frames",
+        "game_frames": false,
+        "synthetic_frames": true,
+        "device": backend.info().name,
+        "width": options.width,
+        "height": options.height,
+        "window_width": stats.window_width,
+        "window_height": stats.window_height,
+        "drawable_width": stats.drawable_width,
+        "drawable_height": stats.drawable_height,
+        "vsync": options.vsync,
+        "target_frames": if options.frames == 0 {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(options.frames)
+        },
+        "attempts": attempts,
+        "submitted": stats.submitted,
+        "presented": stats.presented,
+        "dropped": stats.dropped,
+        "drawable_misses": stats.drawable_misses,
+        "resizes": stats.resizes,
+        "waits": stats.waits,
+        "texture_allocations": stats.texture_allocations,
+        "pipeline_compiles": stats.pipeline_compiles,
+        "frames_in_flight": presenter.frames_in_flight(),
+        "upload_ns": stats.upload_ns,
+        "encode_ns": stats.encode_ns,
+        "wait_ns": stats.wait_ns,
+        "total_ns": total_ns,
+        "window_closed": window_closed,
+        "stopped_early": stopped_early,
+    });
+    if stopped_early {
+        return Err(format!(
+            "presented {} of {} requested frames",
+            stats.presented, options.frames
+        ));
+    }
+    Ok(report)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_present(_arguments: &[String]) -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({
+            "available": false,
+            "backend": "metal",
+            "mode": "synthetic-test-frames",
+            "game_frames": false,
             "frames": 0,
             "error": "Metal is only available on macOS",
         })
@@ -1301,7 +1564,6 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     let mut trace_range: Option<(u64, u64)> = None;
     let mut load_options = arcane_xbox::loader::LoadOptions::default();
     let mut support_dlls = true;
-    let mut victory = false;
     let mut index = 0;
     while index < options.len() {
         match options[index].as_str() {
@@ -1324,7 +1586,6 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                 load_options.support_search.push(PathBuf::from(directory));
             }
             "--no-support-dlls" => support_dlls = false,
-            "--victory" => victory = true,
             "--support-tls" => load_options.support_tls = true,
             "--trace-range" => {
                 index += 1;
@@ -1425,41 +1686,6 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             diagnostics.fragmentation_basis_points / 100,
             diagnostics.fragmentation_basis_points % 100
         );
-    }
-    if victory {
-        let report = match crate::victory::load_runtime(&image_path) {
-            Ok(report) => report,
-            Err(error) => {
-                eprintln!("ARCANE: victory: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        match crate::victory::apply_runtime(&loaded, &report, &image_path) {
-            Ok(application) => {
-                println!(
-                    "victory: build \"{}\"; {}/{} watchdog patch(es) applied; startup archive {} {}",
-                    application.label,
-                    application.applied,
-                    application.total,
-                    application.startup_archive,
-                    if application.startup_archive_present {
-                        "present"
-                    } else {
-                        "MISSING"
-                    }
-                );
-                if !application.startup_archive_present {
-                    eprintln!(
-                        "ARCANE: victory: the recognised build's startup archive is missing; refusing to execute"
-                    );
-                    return ExitCode::FAILURE;
-                }
-            }
-            Err(message) => {
-                eprintln!("ARCANE: victory: {message}");
-                return ExitCode::FAILURE;
-            }
-        }
     }
     if limit == 0 {
         println!("execute: not requested (pass --execute <n> to run the interpreter)");
@@ -2958,6 +3184,7 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let mut frames = 1_u32;
+    let mut present = false;
     let mut index = 0;
     while index < options.len() {
         match options[index].as_str() {
@@ -2977,6 +3204,7 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
                 };
                 frames = value;
             }
+            "--present" => present = true,
             other => {
                 eprintln!("ARCANE: unknown option {other}");
                 return ExitCode::from(2);
@@ -2989,6 +3217,8 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
         max_frames: frames,
         ..EngineConfig::new(path, root)
     };
+    let width = config.width;
+    let height = config.height;
     let mut engine = match Engine::open(config) {
         Ok(engine) => engine,
         Err(error) => {
@@ -2996,7 +3226,50 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match engine.run(&mut Hle::new()) {
+    #[cfg(not(target_os = "macos"))]
+    if present {
+        eprintln!("ARCANE: --present needs macOS Metal");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(target_os = "macos")]
+    let mut presenter = if present {
+        match open_runtime_presenter(width, height) {
+            Ok(presenter) => Some(presenter),
+            Err(error) => {
+                eprintln!("ARCANE: cannot open the presenter window: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let mut hle = Hle::new();
+    #[cfg(target_os = "macos")]
+    let mut window_closed = false;
+    #[cfg(target_os = "macos")]
+    let run_result = match presenter.as_mut() {
+        Some(presenter) => engine.run_with_frame_sink(&mut hle, |frame| {
+            if !presenter.pump_events() {
+                window_closed = true;
+                return Ok(());
+            }
+            presenter
+                .present(frame.pixels())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }),
+        None => engine.run(&mut hle),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let run_result = engine.run(&mut hle);
+    #[cfg(target_os = "macos")]
+    if let Some(presenter) = presenter.as_mut() {
+        if let Err(error) = presenter.wait_all() {
+            eprintln!("ARCANE: presenter failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    match run_result {
         Ok(run) => {
             let memory = engine.memory_stats();
             println!("entry: 0x{:x}", engine.image().entry);
@@ -3016,6 +3289,13 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
                 memory.committed_host_pages
             );
             println!("frame: {}x{}", run.frame.width(), run.frame.height());
+            #[cfg(target_os = "macos")]
+            if let Some(presenter) = &presenter {
+                let stats = presenter.stats();
+                println!("presented frames: {}", stats.presented);
+                println!("dropped frames: {}", stats.dropped);
+                println!("window closed early: {window_closed}");
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -3023,6 +3303,19 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn open_runtime_presenter(width: u32, height: u32) -> Result<MetalPresenter, String> {
+    let backend = MetalBackend::initialize().map_err(|error| error.to_string())?;
+    let config = MetalPresenterConfig {
+        width,
+        height,
+        title: "ARCANE - runtime software frame".to_owned(),
+        vsync: true,
+        activate_application: true,
+    };
+    MetalPresenter::new(Arc::new(backend), &config).map_err(|error| error.to_string())
 }
 
 /// Builds a tiny bare ELF in memory and runs it through the same runtime. This proves the
@@ -3301,5 +3594,60 @@ mod package_scan_tests {
         assert_eq!(scan.pe, 2);
         assert!(!scan.truncated);
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod gpu_present_tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn presenter_options_parse_defaults_and_overrides() {
+        let defaults = parse_gpu_present_options(&[]).expect("defaults");
+        assert_eq!(defaults.frames, 0);
+        assert_eq!(defaults.width, 640);
+        assert_eq!(defaults.height, 360);
+        assert!(defaults.vsync);
+
+        let parsed = parse_gpu_present_options(&strings(&[
+            "--frames",
+            "5",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--no-vsync",
+            "--title",
+            "Test Window",
+        ]))
+        .expect("overrides");
+        assert_eq!(parsed.frames, 5);
+        assert_eq!(parsed.width, 320);
+        assert_eq!(parsed.height, 180);
+        assert!(!parsed.vsync);
+        assert_eq!(parsed.title, "Test Window");
+    }
+
+    #[test]
+    fn presenter_options_reject_bad_values() {
+        for arguments in [
+            strings(&["--frames"]),
+            strings(&["--frames", "-1"]),
+            strings(&["--frames", "1000001"]),
+            strings(&["--width", "0"]),
+            strings(&["--height", "4097"]),
+            strings(&["--title"]),
+            strings(&["--title", ""]),
+            strings(&["--unknown"]),
+        ] {
+            assert!(
+                parse_gpu_present_options(&arguments).is_err(),
+                "{arguments:?} must be rejected"
+            );
+        }
     }
 }

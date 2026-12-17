@@ -95,56 +95,6 @@ final class VXPlayTests: XCTestCase {
                              warmStore: warmStore)
     }
 
-    /// A normal external-first plan, without an explicit script, for the vendored-overlay tests.
-    private func autoPlan(_ executable: URL? = nil,
-                          externalCheckout: URL,
-                          runtimeSource: URL,
-                          environment: [String: String] = [:],
-                          memory: UInt64 = 8 << 30) throws -> VXPlay.Plan {
-        try VXPlay.plan(executable: executable ?? game,
-                        environment: environment,
-                        log: log,
-                        lock: lock,
-                        quit: quit,
-                        physicalMemory: memory,
-                        home: root,
-                        fileManager: manager,
-                        externalCheckout: externalCheckout,
-                        runtimeSource: runtimeSource)
-    }
-
-    /// A vendored source that advertises the mouse implementation, plus a verified d3d12 target.
-    @discardableResult
-    private func makeVendoredRuntime(at vendor: URL) throws -> URL {
-        let source = vendor.appendingPathComponent("crates/victory-hle/src/modules", isDirectory: true)
-        try manager.createDirectory(at: source, withIntermediateDirectories: true)
-        try "// VICTORY_MOUSE fallback\nfn merge_mouse() {}\n".write(to: source.appendingPathComponent("gameinput.rs"),
-                                         atomically: true, encoding: .utf8)
-        let target = vendor.appendingPathComponent("target", isDirectory: true)
-        let executable = target.appendingPathComponent("x86_64-pc-windows-gnullvm/release/victory.exe")
-        try manager.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = Data("MZ vendored mouse runtime".utf8)
-        try data.write(to: executable)
-        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let manifest = VXRuntimeManifest(targetDir: target.path,
-                                         executable: "x86_64-pc-windows-gnullvm/release/victory.exe",
-                                         executableBytes: Int64(data.count),
-                                         executableSHA256: digest,
-                                         executableModifiedAt: 0,
-                                         sourceHead: "unknown", worktreeSHA256: "unknown",
-                                         worktreeStamp: "unknown",
-                                         builtAt: "2026-12-07T00:00:00Z")
-        try JSONEncoder().encode(manifest).write(to: VXRuntimeManager.manifestURL(root: vendor))
-        return target
-    }
-
-    private func markScriptAsTargetCapable() throws {
-        try "#!/bin/sh\n# VICTORY_RUNTIME_TARGET_DIR is supported\nexit 0\n"
-            .write(to: script, atomically: true, encoding: .utf8)
-        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-    }
-
     /// A minimal library with the runtime's VPL2 seal, so the gate's integrity check can pass.
     private func sealedLibrary(_ payload: Data) -> Data {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
@@ -165,7 +115,7 @@ final class VXPlayTests: XCTestCase {
         try sealedLibrary(Data("library".utf8)).write(to: pipelines.appendingPathComponent("host-pipelines.bin"))
         try "tag\n\(String(repeating: "a", count: 32))\n".write(to: pipelines.appendingPathComponent("prebuilt-pipelines.txt"),
                                                           atomically: true, encoding: .utf8)
-        let manifest = VXManifest(titleID: cache.identity.titleID, build: "",
+        let manifest = try VXManifest(titleID: cache.identity.titleID, build: "",
                                   identity: cache.identity.digest, mode: "optimised",
                                   sourceRunToken: "run",
                                   keys: [String(repeating: "a", count: 32)])
@@ -182,8 +132,8 @@ final class VXPlayTests: XCTestCase {
     func testWarmReturnsAFailedResultWhenTheScriptCannotLaunch() throws {
         let base = try plan(profile: "16gb")
         let cache = try XCTUnwrap(base.cache)
-        let manifest = VXManifest(titleID: cache.identity.titleID,
-                                  build: cache.identity.build,
+        let manifest = try VXManifest(titleID: cache.identity.titleID,
+                                      build: cache.identity.build,
                                   identity: cache.identity.digest,
                                   mode: VXPrepareRunner.mode(base),
                                   sourceRunToken: "run",
@@ -208,8 +158,8 @@ final class VXPlayTests: XCTestCase {
     func testWarmCapabilityGateAcceptsV2AndRejectsLegacyOutput() throws {
         let base = try plan(profile: "16gb")
         let cache = try XCTUnwrap(base.cache)
-        let manifest = VXManifest(titleID: cache.identity.titleID,
-                                  build: cache.identity.build,
+        let manifest = try VXManifest(titleID: cache.identity.titleID,
+                                      build: cache.identity.build,
                                   identity: cache.identity.digest,
                                   mode: VXPrepareRunner.mode(base),
                                   sourceRunToken: "run",
@@ -440,6 +390,21 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(plan.source, game)
     }
 
+    /// Elvora no longer carries a runtime checkout inside the repository: without the user's
+    /// checkout or VICTORY_ROOT, planning fails instead of finding a bundled fallback.
+    func testNoBundledRuntimeFallbackIsAssumed() throws {
+        let absent = root.appendingPathComponent("no-checkout", isDirectory: true)
+        try manager.createDirectory(at: absent, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try VXPlay.plan(executable: game,
+                                             environment: [:],
+                                             log: log, lock: lock, quit: quit,
+                                             physicalMemory: 8 << 30,
+                                             home: root, fileManager: manager,
+                                             externalCheckout: absent)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("VIctory runtime is not set up"), error.localizedDescription)
+        }
+    }
+
     func testVICTORYROOTSelectsTheOwnedRuntimeInsteadOfTheExternalCheckout() throws {
         let plan = try VXPlay.plan(executable: game,
                                    environment: ["VICTORY_ROOT": checkout.path],
@@ -465,160 +430,6 @@ final class VXPlayTests: XCTestCase {
                                               home: root, fileManager: manager)
         XCTAssertEqual(prepared.root, checkout)
         XCTAssertEqual(prepared.script, script)
-    }
-
-    func testNormalExternalLaunchOverlaysAVerifiedVendoredMouseRuntime() throws {
-        try markScriptAsTargetCapable()
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        let vendorTarget = try makeVendoredRuntime(at: vendor)
-        XCTAssertTrue(manager.isExecutableFile(atPath: vendor.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe").path))
-        let externalScriptBefore = try Data(contentsOf: script)
-        let externalVictory = checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
-        let externalVictoryBefore = try Data(contentsOf: externalVictory)
-
-        let plan = try autoPlan(externalCheckout: checkout, runtimeSource: vendor)
-
-        XCTAssertEqual(plan.root, checkout, "the external checkout must remain the launch root")
-        XCTAssertEqual(plan.runtimeRoot, vendor, "the verified vendored target must supply the runtime")
-        XCTAssertEqual(plan.script, script)
-        XCTAssertEqual(plan.workingDirectory, checkout)
-        XCTAssertEqual(plan.wine, wine)
-        XCTAssertEqual(plan.environment["WINEPREFIX"], checkout.appendingPathComponent("target/wineprefix-play").path)
-        XCTAssertEqual(plan.environment["VICTORY_SKIP_BUILD"], "1")
-        XCTAssertEqual(plan.environment["VICTORY_RUNTIME_TARGET_DIR"], vendorTarget.path)
-        XCTAssertEqual(plan.environment["VICTORY_RUNTIME_MANIFEST"],
-                       VXRuntimeManager.manifestURL(root: vendor).path)
-        XCTAssertTrue(plan.runtimePrebuilt)
-        XCTAssertEqual(plan.cache?.identity.runtimeHash,
-                       VXRuntimeManager.recordedManifest(root: vendor)?.executableSHA256,
-                       "the verified runtime hash must feed the cache identity")
-        XCTAssertTrue(plan.runtimeDetail.contains("verified vendored mouse runtime"), plan.runtimeDetail)
-        XCTAssertEqual(try Data(contentsOf: script), externalScriptBefore,
-                       "the external script must not be rewritten")
-        XCTAssertEqual(try Data(contentsOf: externalVictory), externalVictoryBefore,
-                       "the external victory.exe must not be overwritten")
-        XCTAssertFalse(manager.fileExists(atPath: VXRuntimeManager.manifestURL(root: checkout).path),
-                       "the external checkout must not receive a build record")
-
-        let prepared = try VXPlay.preparePlay(executable: game, environment: [:],
-                                               log: log, lock: lock, quit: quit,
-                                               physicalMemory: 8 << 30, home: root,
-                                               fileManager: manager,
-                                               externalCheckout: checkout, runtimeSource: vendor)
-        XCTAssertEqual(prepared.runtimeRoot, vendor, "the app's preparePlay path must forward the overlay")
-        let evidence = VXEvidenceCollector.versions(plan: plan, statusBuild: nil)
-        XCTAssertEqual(evidence.runtimeExecutableSHA256,
-                       VXRuntimeManager.recordedManifest(root: vendor)?.executableSHA256,
-                       "evidence must describe the executable that actually ran")
-    }
-
-    func testAnExplicitRuntimeSelectionDoesNotOverlayTheVendoredTarget() throws {
-        try markScriptAsTargetCapable()
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        _ = try makeVendoredRuntime(at: vendor)
-
-        let plan = try autoPlan(externalCheckout: checkout, runtimeSource: vendor,
-                                environment: ["VICTORY_ROOT": checkout.path])
-
-        XCTAssertEqual(plan.root, checkout)
-        XCTAssertEqual(plan.runtimeRoot, checkout)
-        XCTAssertNil(plan.environment["VICTORY_SKIP_BUILD"])
-        XCTAssertNil(plan.environment["VICTORY_RUNTIME_TARGET_DIR"])
-    }
-
-    func testELVORAVictoryRootAlsoRemainsAnExplicitRuntime() throws {
-        try markScriptAsTargetCapable()
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        _ = try makeVendoredRuntime(at: vendor)
-
-        let plan = try autoPlan(externalCheckout: checkout, runtimeSource: vendor,
-                                environment: ["ELVORA_VICTORY_ROOT": checkout.path])
-
-        XCTAssertEqual(plan.runtimeRoot, checkout)
-        XCTAssertNil(plan.environment["VICTORY_RUNTIME_TARGET_DIR"])
-    }
-
-    func testELVORAVictoryScriptAlsoRemainsAnExplicitRuntime() throws {
-        try markScriptAsTargetCapable()
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        _ = try makeVendoredRuntime(at: vendor)
-
-        let plan = try autoPlan(externalCheckout: checkout, runtimeSource: vendor,
-                                environment: ["ELVORA_VICTORY_SCRIPT": script.path])
-
-        XCTAssertEqual(plan.runtimeRoot, checkout)
-        XCTAssertNil(plan.environment["VICTORY_RUNTIME_TARGET_DIR"])
-    }
-
-    func testAnExternalRuntimeWithMouseSupportRemainsAuthoritative() throws {
-        try markScriptAsTargetCapable()
-        let source = checkout.appendingPathComponent("crates/victory-hle/src/modules", isDirectory: true)
-        try manager.createDirectory(at: source, withIntermediateDirectories: true)
-        try "// VICTORY_MOUSE fallback\nfn merge_mouse() {}\n".write(to: source.appendingPathComponent("gameinput.rs"),
-                                                 atomically: true, encoding: .utf8)
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        _ = try makeVendoredRuntime(at: vendor)
-
-        let plan = try autoPlan(externalCheckout: checkout, runtimeSource: vendor)
-
-        XCTAssertEqual(plan.runtimeRoot, checkout)
-        XCTAssertNil(plan.environment["VICTORY_RUNTIME_TARGET_DIR"])
-    }
-
-    func testAnUnverifiedVendoredTargetDoesNotReplaceTheExternalRuntime() throws {
-        try markScriptAsTargetCapable()
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        let source = vendor.appendingPathComponent("crates/victory-hle/src/modules", isDirectory: true)
-        try manager.createDirectory(at: source, withIntermediateDirectories: true)
-        try "// VICTORY_MOUSE fallback\nfn merge_mouse() {}\n".write(to: source.appendingPathComponent("gameinput.rs"),
-                                                 atomically: true, encoding: .utf8)
-
-        let plan = try autoPlan(externalCheckout: checkout, runtimeSource: vendor)
-
-        XCTAssertEqual(plan.root, checkout)
-        XCTAssertEqual(plan.runtimeRoot, checkout)
-        XCTAssertNil(plan.environment["VICTORY_RUNTIME_TARGET_DIR"])
-        XCTAssertTrue(plan.runtimeDetail.contains("no verified vendored target"), plan.runtimeDetail)
-
-        let readiness = VXPlay.readiness(executable: game, environment: [:],
-                                         physicalMemory: 8 << 30, home: root,
-                                         fileManager: manager,
-                                         externalCheckout: checkout, runtimeSource: vendor)
-        XCTAssertTrue(readiness.isReady, readiness.summary)
-        XCTAssertTrue(readiness.warning?.contains("no verified vendored target") == true,
-                      readiness.warning ?? "missing warning")
-    }
-
-    func testAnOldExternalScriptWithoutTheTargetProtocolFallsBackCleanly() throws {
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        _ = try makeVendoredRuntime(at: vendor)
-
-        let plan = try autoPlan(externalCheckout: checkout, runtimeSource: vendor)
-
-        XCTAssertEqual(plan.runtimeRoot, checkout)
-        XCTAssertNil(plan.environment["VICTORY_RUNTIME_TARGET_DIR"])
-        XCTAssertTrue(plan.runtimeDetail.contains("cannot use a separate runtime target"), plan.runtimeDetail)
-    }
-
-    func testReadinessUsesTheSameVendoredRuntimeAsPlan() throws {
-        try markScriptAsTargetCapable()
-        let vendor = root.appendingPathComponent("vendor", isDirectory: true)
-        _ = try makeVendoredRuntime(at: vendor)
-
-        let readiness = VXPlay.readiness(executable: game,
-                                         environment: [:],
-                                         physicalMemory: 8 << 30,
-                                         home: root, fileManager: manager,
-                                         externalCheckout: checkout,
-                                         runtimeSource: vendor)
-        XCTAssertTrue(readiness.isReady, readiness.summary)
-        XCTAssertNil(readiness.warning, "a successful overlay must not warn")
-        XCTAssertEqual(readiness.cache?.identity.runtimeHash,
-                       VXRuntimeManager.recordedManifest(root: vendor)?.executableSHA256,
-                       "readiness must reuse the verified runtime digest")
-        XCTAssertTrue(readiness.items.first { $0.requirement == .victory }?.detail.contains("vendored mouse runtime") == true)
-        XCTAssertEqual(readiness.cache?.identity.digest,
-                       (try autoPlan(externalCheckout: checkout, runtimeSource: vendor)).cache?.identity.digest)
     }
 
     func testAMissingOrInvalidRuntimeManifestLeavesTheSkipSwitchesUnset() throws {
@@ -1176,7 +987,7 @@ final class VXPlayTests: XCTestCase {
         """
         try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VXPlay.status(log: log)
+        let status = try VXPlay.status(log: log)
         XCTAssertEqual(status.build, "Series 1.0.2.1 (abc)")
         XCTAssertEqual(status.console, "series-s")
         XCTAssertEqual(status.host, "d3d12")
@@ -1196,7 +1007,7 @@ final class VXPlayTests: XCTestCase {
         """
         try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VXPlay.status(log: log)
+        let status = try VXPlay.status(log: log)
         XCTAssertEqual(status.titleExit, "0")
         XCTAssertEqual(status.summary, "The title exited (0). GPU d3d12.")
     }
@@ -1209,7 +1020,7 @@ final class VXPlayTests: XCTestCase {
         """
         try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VXPlay.status(log: log)
+        let status = try VXPlay.status(log: log)
         XCTAssertEqual(status.gpuFailure, .outOfMemory)
         XCTAssertNil(status.titleExit)
         XCTAssertEqual(status.summary, "The GPU ran out of memory.")
@@ -1222,7 +1033,7 @@ final class VXPlayTests: XCTestCase {
         """
         try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VXPlay.status(log: log)
+        let status = try VXPlay.status(log: log)
         XCTAssertEqual(status.gpuFailure, .stoppedQueue)
         XCTAssertEqual(status.summary, "The GPU stopped running the title.")
     }
@@ -1234,7 +1045,7 @@ final class VXPlayTests: XCTestCase {
         """
         try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VXPlay.status(log: log)
+        let status = try VXPlay.status(log: log)
         XCTAssertNil(status.gpuFailure)
         XCTAssertEqual(status.titleExit, "0")
     }
@@ -1252,7 +1063,7 @@ final class VXPlayTests: XCTestCase {
         """
         try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VXPlay.status(log: log)
+        let status = try VXPlay.status(log: log)
         XCTAssertEqual(status.host, "d3d12")
         XCTAssertTrue(status.summary.contains("GPU d3d12"), status.summary)
     }
@@ -1313,7 +1124,7 @@ final class VXPlayTests: XCTestCase {
         text += String(repeating: "noise\n", count: 80_000)
         text += "title exited with 0\n"
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VXPlay.status(log: log)
+        let status = try VXPlay.status(log: log)
         XCTAssertEqual(status.build, "Series 1.0.2.1 (abc)")
         XCTAssertEqual(status.console, "series-s")
         XCTAssertEqual(status.titleExit, "0")

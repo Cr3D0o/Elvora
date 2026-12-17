@@ -1,3 +1,5 @@
+#![allow(unexpected_cfgs)]
+
 //! Platform services owned by the Elvora engine.
 //!
 //! The launcher supplies a game root and a window; it does not provide these implementations.
@@ -12,3 +14,5 @@ pub mod shader_cache;
 
 #[cfg(target_os = "macos")]
 mod metal_backend;
+#[cfg(target_os = "macos")]
+pub mod presenter;

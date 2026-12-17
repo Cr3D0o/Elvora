@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Compares the launcher's SelfUnwrap with upstream's tools/unwrap_self.py on every SELF container
+# Compares the launcher's Rust-backed SelfUnwrap with upstream's tools/unwrap_self.py on every SELF container
 # (eboot.bin, *.prx, *.sprx, *.self) under a games folder, byte for byte. The games folder is
 # only read; each pair of outputs goes to a scratch folder and is deleted at once.
 #

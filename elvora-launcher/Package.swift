@@ -21,13 +21,9 @@ let package = Package(
         .package(url: "https://github.com/livekit/client-sdk-swift.git", exact: "2.18.0"),
     ],
     targets: [
-        // The ATRAC9 decoder for games' theme songs (vendored LibAtrac9, see its README).
-        .target(name: "CAtrac9", path: "Sources/CAtrac9", exclude: ["LICENSE", "README.md"],
-                cSettings: [.unsafeFlags(["-w"])]),
-        // macOS's own libarchive (/usr/lib), for games dumped as a zip (GameArchives.swift).
-        .systemLibrary(name: "CArchive", path: "Sources/CArchive"),
         // Game folders, SELF unwrapping, patches and the conversion into a Mac bundle: no UI.
-        .target(name: "ElvoraCore", dependencies: ["CAtrac9", "CArchive"], path: "Sources/ElvoraCore"),
+        // Archive, SELF and theme-song byte work lives in the Rust backend (`elvora-backend`).
+        .target(name: "ElvoraCore", path: "Sources/ElvoraCore"),
         // ASTRIX Vision: an independent, host-side Metal frame-generation engine. It consumes
         // real captured frames and has no dependency on ARCANE's guest CPU or graphics backend.
         .target(name: "AstrixVision", dependencies: ["ElvoraCore"], path: "Sources/AstrixVision",

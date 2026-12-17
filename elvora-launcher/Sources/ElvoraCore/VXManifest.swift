@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// One reproducible selection of pipeline keys recorded from a clean VORTEX run.
@@ -34,25 +33,29 @@ public struct VXManifest: Codable, Equatable, Sendable {
                 sourceRunToken: String,
                 recordedAt: Date = Date(),
                 keys: [String],
-                limit: Int = VXManifest.firstPassLimit) {
-        let normalized = VXManifest.normalize(keys)
-        let limited = Array(normalized.keys.prefix(max(0, limit)))
+                limit: Int = VXManifest.firstPassLimit) throws {
+        // The sidecar stores seconds since 1970. Quantize to milliseconds so a save/load round
+        // trip and the Rust fingerprint describe exactly the same instant.
+        let millis = Int64((recordedAt.timeIntervalSince1970 * 1_000).rounded())
+        let normalizedDate = Date(timeIntervalSince1970: Double(millis) / 1_000)
+        let built = try RustBackend.manifestBuild(titleID: titleID,
+                                                  build: build,
+                                                  identity: identity,
+                                                  mode: mode,
+                                                  sourceRunToken: sourceRunToken,
+                                                  recordedAtMillis: millis,
+                                                  keys: keys,
+                                                  limit: limit)
         self.version = version
         self.titleID = titleID
         self.build = build
         self.identity = identity
         self.mode = mode
         self.sourceRunToken = sourceRunToken
-        // The sidecar stores seconds since 1970. Quantize here so a save/load round trip and
-        // the fingerprint describe exactly the same instant.
-        let normalizedDate = Date(timeIntervalSince1970: (recordedAt.timeIntervalSince1970 * 1_000).rounded() / 1_000)
         self.recordedAt = normalizedDate
-        self.keys = limited
-        self.truncated = normalized.keys.count > limit
-        self.fingerprint = VXManifest.fingerprint(titleID: titleID, build: build, identity: identity,
-                                                  mode: mode, sourceRunToken: sourceRunToken,
-                                                  recordedAt: normalizedDate, keys: limited,
-                                                  truncated: self.truncated)
+        self.keys = built.keys
+        self.truncated = built.truncated
+        self.fingerprint = built.fingerprint
     }
 
     /// A manifest from an `early-pipelines.txt` source. Only 32-hex lines are keys; order is
@@ -64,13 +67,12 @@ public struct VXManifest: Codable, Equatable, Sendable {
                  mode: String,
                  sourceRunToken: String,
                  recordedAt: Date = Date(),
-                 limit: Int = VXManifest.firstPassLimit,
-                 fileManager: FileManager = .default) {
+                 limit: Int = VXManifest.firstPassLimit) throws {
         guard let data = try? Data(contentsOf: url),
               let text = String(data: data, encoding: .utf8) else { return nil }
         let raw = text.split(whereSeparator: \.isNewline).map(String.init)
-        self.init(titleID: titleID, build: build, identity: identity, mode: mode,
-                  sourceRunToken: sourceRunToken, recordedAt: recordedAt, keys: raw, limit: limit)
+        try self.init(titleID: titleID, build: build, identity: identity, mode: mode,
+                      sourceRunToken: sourceRunToken, recordedAt: recordedAt, keys: raw, limit: limit)
     }
 
     /// The selection file the runtime's `warm --selection` reads.
@@ -80,48 +82,6 @@ public struct VXManifest: Codable, Equatable, Sendable {
 
     /// A display-safe short fingerprint; the full value remains in `fingerprint`.
     public var shortFingerprint: String { String(fingerprint.prefix(16)) }
-
-    /// The source list may have duplicates and non-key lines; this keeps the first valid
-    /// occurrence of each key and remembers that something was dropped.
-    private static func normalize(_ raw: [String]) -> (keys: [String], hadDuplicatesOrInvalid: Bool) {
-        var seen = Set<String>()
-        var keys: [String] = []
-        var dropped = false
-        for line in raw {
-            let value = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard value.count == 32, value.allSatisfy({ $0.isHexDigit }) else {
-                if !value.isEmpty { dropped = true }
-                continue
-            }
-            if seen.insert(value).inserted {
-                keys.append(value)
-            } else {
-                dropped = true
-            }
-        }
-        return (keys, dropped)
-    }
-
-    /// Canonical, deterministic bytes for the manifest fingerprint. The timestamp is
-    /// quantized to milliseconds so an encode/decode round trip does not change it.
-    private static func canonical(titleID: String, build: String, identity: String, mode: String,
-                                  sourceRunToken: String, recordedAt: Date, keys: [String],
-                                  truncated: Bool) -> Data {
-        var text = "vx-manifest\u{0}1\u{0}\(titleID)\u{0}\(build)\u{0}\(identity)\u{0}\(mode)"
-        text += "\u{0}\(sourceRunToken)\u{0}\(Int64((recordedAt.timeIntervalSince1970 * 1_000).rounded()))"
-        text += "\u{0}\(truncated ? 1 : 0)\u{0}\(keys.count)"
-        for key in keys { text += "\u{0}\(key)" }
-        return Data(text.utf8)
-    }
-
-    private static func fingerprint(titleID: String, build: String, identity: String, mode: String,
-                                    sourceRunToken: String, recordedAt: Date, keys: [String],
-                                    truncated: Bool) -> String {
-        SHA256.hash(data: canonical(titleID: titleID, build: build, identity: identity, mode: mode,
-                                    sourceRunToken: sourceRunToken, recordedAt: recordedAt,
-                                    keys: keys, truncated: truncated))
-            .map { String(format: "%02x", $0) }.joined()
-    }
 
     private enum CodingKeys: String, CodingKey {
         case version, titleID, build, identity, mode, sourceRunToken, recordedAt, keys, truncated,
@@ -143,16 +103,19 @@ public struct VXManifest: Codable, Equatable, Sendable {
         guard version == VXManifest.schemaVersion else {
             throw VXManifestError.unsupportedVersion(version)
         }
-        let normalized = VXManifest.normalize(keys)
+        let millis = Int64((recordedAt.timeIntervalSince1970 * 1_000).rounded())
+        let verified = try RustBackend.manifestVerify(titleID: titleID,
+                                                      build: build,
+                                                      identity: identity,
+                                                      mode: mode,
+                                                      sourceRunToken: sourceRunToken,
+                                                      recordedAtMillis: millis,
+                                                      keys: keys,
+                                                      truncated: truncated,
+                                                      fingerprint: storedFingerprint)
         // A sidecar with a duplicate/invalid key is not a manifest this build wrote.
-        guard normalized.keys == keys, !normalized.hadDuplicatesOrInvalid else {
-            throw VXManifestError.invalidKeys
-        }
-        let expected = VXManifest.fingerprint(titleID: titleID, build: build, identity: identity,
-                                               mode: mode, sourceRunToken: sourceRunToken,
-                                               recordedAt: recordedAt, keys: keys,
-                                               truncated: truncated)
-        guard expected == storedFingerprint else { throw VXManifestError.fingerprintMismatch }
+        guard verified.keysValid else { throw VXManifestError.invalidKeys }
+        guard verified.fingerprintValid else { throw VXManifestError.fingerprintMismatch }
         self.version = version
         self.titleID = titleID
         self.build = build
@@ -198,6 +161,34 @@ public struct VXManifestStore: @unchecked Sendable {
     public static let firstPassLimit = VXManifest.firstPassLimit
     public static let maximumSidecarBytes = 8 << 20
     public static let maximumTextBytes = 8 << 20
+    private final class VerifiedCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [Data: VXManifest] = [:]
+        private var totalBytes = 0
+        private let maximumEntries = 16
+        private let maximumBytes = 8 << 20
+
+        func manifest(for data: Data) -> VXManifest? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[data]
+        }
+
+        func insert(_ manifest: VXManifest, for data: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[data] == nil {
+                if entries.count >= maximumEntries || totalBytes + data.count > maximumBytes {
+                    entries.removeAll(keepingCapacity: true)
+                    totalBytes = 0
+                }
+                totalBytes += data.count
+            }
+            entries[data] = manifest
+        }
+    }
+
+    private static let verifiedCache = VerifiedCache()
     public let root: URL
     public let fileManager: FileManager
 
@@ -240,10 +231,10 @@ public struct VXManifestStore: @unchecked Sendable {
                         recordedAt: Date = Date(),
                         limit: Int = VXManifest.firstPassLimit) throws -> VXManifest? {
         guard clean else { return nil }
-        guard let manifest = VXManifest(earlyPipelines: earlyPipelines, titleID: titleID, build: build,
-                                        identity: identity, mode: mode,
-                                        sourceRunToken: sourceRunToken, recordedAt: recordedAt,
-                                        limit: limit, fileManager: fileManager) else {
+        guard let manifest = try VXManifest(earlyPipelines: earlyPipelines, titleID: titleID, build: build,
+                                            identity: identity, mode: mode,
+                                            sourceRunToken: sourceRunToken, recordedAt: recordedAt,
+                                            limit: limit) else {
             throw VXManifestError.cleanRunRequired
         }
         try save(manifest)
@@ -295,9 +286,16 @@ public struct VXManifestStore: @unchecked Sendable {
         guard let data = try? Data(contentsOf: url) else {
             throw VXManifestError.invalidKeys
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        let manifest = try decoder.decode(VXManifest.self, from: data)
+        let manifest: VXManifest
+        if let cached = Self.verifiedCache.manifest(for: data) {
+            manifest = cached
+        } else {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .secondsSince1970
+            let decoded = try decoder.decode(VXManifest.self, from: data)
+            Self.verifiedCache.insert(decoded, for: data)
+            manifest = decoded
+        }
         guard manifest.version == VXManifest.schemaVersion else {
             throw VXManifestError.unsupportedVersion(manifest.version)
         }

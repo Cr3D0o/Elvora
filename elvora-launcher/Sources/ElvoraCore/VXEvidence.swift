@@ -116,8 +116,8 @@ public enum VXEvidenceCollector {
         // Otherwise a foreign or legacy ledger could make the pre-launch cache state look warm.
         let cacheReport = VXCache.report(cache: cache.layout.cacheURL,
                                         driver: cache.layout.driverCacheURL,
-                                        libraryMapped: VXCache.libraryMapped(log: plan.log),
-                                        runtimeFingerprint: warm?.runtimeFingerprint)
+                                        runtimeFingerprint: warm?.runtimeFingerprint,
+                                        log: plan.log)
         let prebuild = manifest.flatMap { VXPrebuildStore().result(for: $0) }
         return VXEvidenceBaseline(cache: VXCacheEvidence(report: cacheReport, capturedAt: date),
                                   manifest: manifestEvidence, warm: warm, prebuild: prebuild)
@@ -131,9 +131,9 @@ public enum VXEvidenceCollector {
                                 osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
                                 machine: String = ProcessInfo.processInfo.hostName) -> VXRunVersions {
         let identity = plan.cache?.identity
-        // The runtime may be a verified vendored target overlaid on an older external
+        // The runtime may be a verified prebuilt target overlaid on an older external
         // checkout; provenance must name the executable that actually ran.
-        let runtime = VXRuntimeManager.recordedManifest(root: plan.runtimeRoot)
+        let runtime = VXRuntimeManager.recordedManifest(root: plan.root)
         let trimmedGameBuild = gameBuild?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitGameBuild = (trimmedGameBuild?.isEmpty == false) ? trimmedGameBuild : nil
         return VXRunVersions(elvoraVersion: appVersion, elvoraBuild: appBuild,
@@ -218,6 +218,37 @@ public struct VXManifestEvidence: Codable, Equatable, Sendable {
     }
 
     public var shortFingerprint: String { String(fingerprint.prefix(16)) }
+}
+
+/// One Rust parse of the runtime log, shared by pipeline counters, the ahead summary and startup.
+/// Each part stays nil when the log carries no matching line or timestamp.
+public struct VXLogEvidence: Sendable {
+    public let pipeline: VXPipelineEvidence?
+    public let pipelineAhead: VXPipelineAheadEvidence?
+    public let startup: VXStartupEvidence?
+    public let signals: VXRunSignals
+
+    public init(pipeline: VXPipelineEvidence? = nil, pipelineAhead: VXPipelineAheadEvidence? = nil,
+                startup: VXStartupEvidence? = nil,
+                signals: VXRunSignals = VXRunSignals(outOfMemory: false, stoppedQueue: false,
+                                                     crashed: false, titleExit: nil)) {
+        self.pipeline = pipeline
+        self.pipelineAhead = pipelineAhead
+        self.startup = startup
+        self.signals = signals
+    }
+
+    public static func read(logText: String, createdAt: Date? = nil,
+                            titleExit: String? = nil) throws -> VXLogEvidence {
+        let read = try RustBackend.logEvidence(
+            text: logText, createdAtEpochSeconds: createdAt?.timeIntervalSince1970)
+        return VXLogEvidence(pipeline: read.pipeline, pipelineAhead: read.pipelineAhead,
+                             startup: read.startup,
+                             signals: VXRunSignals(outOfMemory: read.signals.outOfMemory,
+                                                    stoppedQueue: read.signals.stoppedQueue,
+                                                    crashed: read.signals.crashed,
+                                                    titleExit: titleExit))
+    }
 }
 
 /// Pipeline and cache work the runtime reported for one run, plus warm/prebuild job evidence when
@@ -321,68 +352,6 @@ public struct VXPipelineEvidence: Codable, Equatable, Sendable {
         if let warmJobSeconds { parts.append(String(format: "warm job %.1f s", warmJobSeconds)) }
         if let prebuildJobSeconds { parts.append(String(format: "prebuild job %.1f s", prebuildJobSeconds)) }
         return parts.isEmpty ? "no pipeline counters printed" : parts.joined(separator: " · ")
-    }
-
-    /// Reads the last occurrence of each runtime counter line. A line that is absent leaves its
-    /// fields nil. The log may carry ANSI colour, so the timestamp prefix is ignored.
-    public static func read(logText: String) -> VXPipelineEvidence? {
-        var evidence = VXPipelineEvidence()
-        var found = false
-        for rawLine in logText.split(whereSeparator: \.isNewline) {
-            let line = VXEvidenceLogFields.plain(String(rawLine))
-            if line.contains("host pipelines all made") {
-                let values = VXEvidenceLogFields.fields(after: "host pipelines all made", in: line)
-                evidence.hostPipelinesMade = VXEvidenceLogFields.integer(values["made"])
-                evidence.hostPipelinesLoaded = VXEvidenceLogFields.integer(values["loaded"])
-                evidence.hostPipelinesStartedEarly = VXEvidenceLogFields.integer(values["started_early"])
-                evidence.hostPipelinesStartedWhenSet = VXEvidenceLogFields.integer(values["started_when_set"])
-                evidence.hostPipelinesAdmittedWhenSet = VXEvidenceLogFields.integer(values["admitted_when_set"])
-                found = true
-            } else if line.contains("host pipeline library saved") {
-                let values = VXEvidenceLogFields.fields(after: "host pipeline library saved", in: line)
-                evidence.hostLibrarySavedBytes = VXEvidenceLogFields.int64(values["bytes"])
-                evidence.hostPipelinesMade = VXEvidenceLogFields.integer(values["made"]) ?? evidence.hostPipelinesMade
-                evidence.hostPipelinesLoaded = VXEvidenceLogFields.integer(values["loaded"]) ?? evidence.hostPipelinesLoaded
-                evidence.hostPipelinesStartedEarly = VXEvidenceLogFields.integer(values["started_early"]) ?? evidence.hostPipelinesStartedEarly
-                evidence.hostLibraryCreated = VXEvidenceLogFields.integer(values["created"])
-                evidence.hostLibraryDistinct = VXEvidenceLogFields.integer(values["distinct"])
-                evidence.shaderCacheHits = VXEvidenceLogFields.integer(values["shaders_cached"])
-                evidence.shaderCacheMisses = VXEvidenceLogFields.integer(values["shaders_translated"])
-                found = true
-            } else if line.contains("host pipeline library loaded") {
-                let values = VXEvidenceLogFields.fields(after: "host pipeline library loaded", in: line)
-                evidence.hostLibraryLoadedBytes = VXEvidenceLogFields.int64(values["bytes"])
-                evidence.hostLibraryLoadMS = VXEvidenceLogFields.number(values["ms"])
-                evidence.hostLibraryMapped = VXEvidenceLogFields.boolean(values["mapped"])
-                found = true
-            } else if line.contains("title pipelines known from earlier runs") {
-                let values = VXEvidenceLogFields.fields(after: "title pipelines known from earlier runs", in: line)
-                evidence.titlePipelinesKnown = VXEvidenceLogFields.integer(values["pipelines"])
-                evidence.titleShadersKnown = VXEvidenceLogFields.integer(values["shaders"])
-                found = true
-            } else if line.contains("shaders from the cache and translated so far") {
-                let values = VXEvidenceLogFields.fields(after: "shaders from the cache and translated so far", in: line)
-                evidence.shaderCacheHits = VXEvidenceLogFields.integer(values["hits"]) ?? evidence.shaderCacheHits
-                evidence.shaderCacheMisses = VXEvidenceLogFields.integer(values["misses"]) ?? evidence.shaderCacheMisses
-                found = true
-            }
-        }
-        if let ahead = VXPipelineAheadEvidence.read(logText: logText) {
-            evidence.aheadStarted = ahead.started
-            evidence.aheadCompleted = ahead.completed
-            evidence.aheadReused = ahead.reused
-            evidence.aheadSkipped = ahead.skipped
-            evidence.aheadPending = ahead.pending
-            evidence.aheadQueueLimit = ahead.queueLimit
-            evidence.firstUseCold = ahead.firstUseCold
-            evidence.firstUseWaits = ahead.firstUseWaits
-            evidence.firstUseWaitMS = ahead.firstUseWaitMS
-            evidence.aheadReadyFirstUse = ahead.aheadReadyFirstUse
-            evidence.aheadWaits = ahead.aheadWaits
-            evidence.aheadWaitMS = ahead.aheadWaitMS
-            found = true
-        }
-        return found ? evidence : nil
     }
 
     /// Adds job evidence only when the caller has checked that the warm/prebuild belongs to the
@@ -1022,58 +991,5 @@ public enum VXRunComparisonPolicy {
     private static func deltaPercent(_ before: Double?, _ after: Double?) -> Double? {
         guard let before, let after, before > 0 else { return nil }
         return (after - before) / before * 100
-    }
-}
-
-/// Small field parser shared by the pipeline counters. Values remain strings until their type is
-/// known; malformed or absent values become nil instead of a fabricated zero.
-enum VXEvidenceLogFields {
-    static func plain(_ line: String) -> String {
-        line.replacingOccurrences(of: "\u{001B}\\[[0-9;]*m", with: "",
-                                  options: .regularExpression)
-    }
-
-    static func fields(after marker: String, in line: String) -> [String: String] {
-        guard let range = line.range(of: marker) else { return [:] }
-        var values: [String: String] = [:]
-        for token in line[range.upperBound...].split(whereSeparator: \.isWhitespace) {
-            let parts = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2 else { continue }
-            let key = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: ",;()[]{}\u{001B}"))
-            guard !key.isEmpty, !value.isEmpty else { continue }
-            values[key] = value
-        }
-        return values
-    }
-
-    static func integer(_ raw: String?) -> Int? {
-        guard let raw else { return nil }
-        let cleaned = raw.replacingOccurrences(of: "_", with: "")
-            .replacingOccurrences(of: ",", with: "")
-        if let value = Int(cleaned) { return value }
-        if let value = Double(cleaned) { return Int(value.rounded()) }
-        return nil
-    }
-
-    static func int64(_ raw: String?) -> Int64? {
-        guard let raw else { return nil }
-        return Int64(raw.replacingOccurrences(of: "_", with: ""))
-    }
-
-    static func number(_ raw: String?) -> Double? {
-        guard let raw else { return nil }
-        let cleaned = raw.replacingOccurrences(of: "_", with: "")
-            .replacingOccurrences(of: ",", with: "")
-        return Double(cleaned)
-    }
-
-    static func boolean(_ raw: String?) -> Bool? {
-        guard let raw else { return nil }
-        switch raw.lowercased() {
-        case "true", "1", "yes": return true
-        case "false", "0", "no": return false
-        default: return nil
-        }
     }
 }

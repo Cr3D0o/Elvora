@@ -9,8 +9,8 @@ final class VXLiveStatsTests: XCTestCase {
                1_000 / frameTime, frameTime)
     }
 
-    private func manifest(keys: Int = 100, limit: Int = VXManifest.firstPassLimit) -> VXManifest {
-        VXManifest(titleID: "XBXF944C", build: "1.0", identity: "cache", mode: "checkout",
+    private func manifest(keys: Int = 100, limit: Int = VXManifest.firstPassLimit) throws -> VXManifest {
+        try VXManifest(titleID: "XBXF944C", build: "1.0", identity: "cache", mode: "checkout",
                    sourceRunToken: "run", recordedAt: Date(timeIntervalSince1970: 1_800_000_000),
                    keys: (0..<keys).map { String(format: "%032x", $0) }, limit: limit)
     }
@@ -118,8 +118,8 @@ final class VXLiveStatsTests: XCTestCase {
         XCTAssertEqual(recording.selectedShaders, 0)
     }
 
-    func testPartialWarmIsNeverReportedComplete() {
-        let manifest = manifest(keys: 100)
+    func testPartialWarmIsNeverReportedComplete() throws {
+        let manifest = try manifest(keys: 100)
         let partial = warm(manifest, known: 90, skipped: 10, succeeded: false)
         let progress = VXPreparationProgress.make(manifest: manifest, warm: partial,
                                                   prebuild: nil, activity: .idle)
@@ -135,7 +135,7 @@ final class VXLiveStatsTests: XCTestCase {
     }
 
     func testWarmWithNoMeasuredKnownKeysNeverClaimsEveryShaderWarmed() throws {
-        let manifest = manifest(keys: 100)
+        let manifest = try manifest(keys: 100)
         let noKnown = warm(manifest, known: 0, skipped: 100, succeeded: true)
         let progress = VXPreparationProgress.make(manifest: manifest, warm: noKnown,
                                                   prebuild: nil, activity: .idle)
@@ -149,7 +149,7 @@ final class VXLiveStatsTests: XCTestCase {
     }
 
     func testWarmCompleteStillNeedsTheExactHostPrebuild() throws {
-        let manifest = manifest(keys: 100)
+        let manifest = try manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
         let progress = VXPreparationProgress.make(manifest: manifest, warm: warmed,
                                                   prebuild: nil, activity: .idle)
@@ -162,8 +162,8 @@ final class VXLiveStatsTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(progress.fraction), 100.0 / 200.0, accuracy: 0.0001)
     }
 
-    func testExactPrebuildCountsOnlyMeasuredSuccessfulKeysAndSetsAsideUnavailableOnes() {
-        let manifest = manifest(keys: 100)
+    func testExactPrebuildCountsOnlyMeasuredSuccessfulKeysAndSetsAsideUnavailableOnes() throws {
+        let manifest = try manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
         let host = prebuild(manifest, requested: 100, matched: 95, refused: 0, successful: 95,
                             succeeded: true, status: .succeeded)
@@ -179,7 +179,7 @@ final class VXLiveStatsTests: XCTestCase {
     }
 
     func testPartialPrebuildKeepsOnlyItsSuccessfulKeysReady() throws {
-        let manifest = manifest(keys: 100)
+        let manifest = try manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
         let host = prebuild(manifest, requested: 100, matched: 95, refused: 3, successful: 80,
                             completed: true, status: .partial)
@@ -194,7 +194,7 @@ final class VXLiveStatsTests: XCTestCase {
     }
 
     func testFailedFullCountPrebuildIsNeverReady() throws {
-        let manifest = manifest(keys: 100)
+        let manifest = try manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
         let host = prebuild(manifest, requested: 100, matched: 100, refused: 0, successful: 100,
                             succeeded: false, completed: true,
@@ -209,7 +209,7 @@ final class VXLiveStatsTests: XCTestCase {
     }
 
     func testPartialStatusCannotReachReadyEvenWhenAllKeysArePresent() throws {
-        let manifest = manifest(keys: 100)
+        let manifest = try manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
         let host = prebuild(manifest, requested: 100, matched: 100, refused: 0, successful: 100,
                             completed: true, status: .partial)
@@ -222,7 +222,7 @@ final class VXLiveStatsTests: XCTestCase {
     }
 
     func testSucceededStatusIsReadyOnlyWithACompleteWarm() throws {
-        let manifest = manifest(keys: 100)
+        let manifest = try manifest(keys: 100)
         let warmed = warm(manifest, known: 100, skipped: 0, succeeded: true)
         let host = prebuild(manifest, requested: 100, matched: 100, refused: 0, successful: 100,
                             succeeded: true, completed: true, status: .succeeded)
@@ -234,8 +234,8 @@ final class VXLiveStatsTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(progress.fraction), 1)
     }
 
-    func testStaleFingerprintsContributeNothingAndAreFlagged() {
-        let manifest = manifest(keys: 100)
+    func testStaleFingerprintsContributeNothingAndAreFlagged() throws {
+        let manifest = try manifest(keys: 100)
         let staleWarm = warm(manifest, known: 100, skipped: 0, succeeded: true,
                              fingerprint: "another-manifest")
         let stalePrebuild = prebuild(manifest, requested: 100, matched: 100, refused: 0,
@@ -254,7 +254,7 @@ final class VXLiveStatsTests: XCTestCase {
     }
 
     func testTruncatedManifestIsCarriedAndFractionStaysBounded() throws {
-        let manifest = manifest(keys: 20, limit: 10)
+        let manifest = try manifest(keys: 20, limit: 10)
         XCTAssertTrue(manifest.truncated)
         let warmed = warm(manifest, known: 10, skipped: 0, succeeded: true)
         let progress = VXPreparationProgress.make(manifest: manifest, warm: warmed,

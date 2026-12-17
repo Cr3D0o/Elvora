@@ -8,8 +8,8 @@ import XCTest
 final class VXPreparationSnapshotTests: XCTestCase {
     private let key = String(repeating: "a", count: 32)
 
-    private func manifest(identity: String = "cache") -> VXManifest {
-        VXManifest(titleID: "PPSA00001", build: "01.000", identity: identity,
+    private func manifest(identity: String = "cache") throws -> VXManifest {
+        try VXManifest(titleID: "PPSA00001", build: "01.000", identity: identity,
                    mode: "checkout", sourceRunToken: "run-1", keys: [key])
     }
 
@@ -18,8 +18,8 @@ final class VXPreparationSnapshotTests: XCTestCase {
                      runtimeFingerprint: "runtime-a", requestedKeys: 1)
     }
 
-    func testCompleteLivePreparationIsUsedOnlyForItsCacheIdentity() {
-        let manifest = manifest()
+    func testCompleteLivePreparationIsUsedOnlyForItsCacheIdentity() throws {
+        let manifest = try manifest()
         let state = VXPreparationState(gameID: "g", phase: .idle, message: nil,
                                        manifest: manifest, result: warm(for: manifest))
 
@@ -30,9 +30,9 @@ final class VXPreparationSnapshotTests: XCTestCase {
         XCTAssertEqual(live?.result?.runtimeFingerprint, "runtime-a")
     }
 
-    func testALiveManifestFromAnotherIdentityIsRejected() {
+    func testALiveManifestFromAnotherIdentityIsRejected() throws {
         let state = VXPreparationState(gameID: "g", phase: .idle, message: nil,
-                                       manifest: manifest(identity: "old-cache"),
+                                       manifest: try manifest(identity: "old-cache"),
                                        result: nil)
 
         XCTAssertNil(VXPreparationSnapshot.validatedLive(state, cacheIdentity: "cache",
@@ -41,8 +41,8 @@ final class VXPreparationSnapshotTests: XCTestCase {
                                                          cacheTitleID: nil))
     }
 
-    func testAWarmFromAnotherManifestFingerprintIsDroppedForStoreFallback() {
-        let manifest = manifest()
+    func testAWarmFromAnotherManifestFingerprintIsDroppedForStoreFallback() throws {
+        let manifest = try manifest()
         let state = VXPreparationState(gameID: "g", phase: .idle, message: nil,
                                        manifest: manifest,
                                        result: warm(for: manifest, fingerprint: "other"))
@@ -54,8 +54,8 @@ final class VXPreparationSnapshotTests: XCTestCase {
         XCTAssertNil(live?.result)
     }
 
-    func testAPartialLivePreparationKeepsItsManifestAndPhaseButNeedsStoreFallback() {
-        let manifest = manifest()
+    func testAPartialLivePreparationKeepsItsManifestAndPhaseButNeedsStoreFallback() throws {
+        let manifest = try manifest()
         let state = VXPreparationState(gameID: "g", phase: .warming, message: "warming",
                                        manifest: manifest, result: nil)
 

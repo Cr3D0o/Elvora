@@ -36,7 +36,12 @@ public enum VXPrebuildRunner {
                            shouldCancel: @escaping () -> Bool = { false }) throws -> VXPrebuildResult {
         guard plan.cacheApplied, let cache = plan.cache else { throw VXPrebuildError.noCache }
         guard let source = plan.source else { throw VXPrebuildError.noPackRoot }
-        let packRoot = explicitPackRoot ?? VXPrebuildPolicy.packRoot(for: plan)
+        let packRoot: URL?
+        if let explicitPackRoot {
+            packRoot = explicitPackRoot
+        } else {
+            packRoot = try VXPrebuildPolicy.packRoot(for: plan)
+        }
         guard let packRoot else { throw VXPrebuildError.noPackRoot }
         let mode = VXPrepareRunner.mode(plan)
         let packBytes = try VXPrebuildPolicy.validate(packRoot: packRoot,
@@ -173,7 +178,15 @@ public enum VXPrebuildRunner {
 
         let finished = Date()
         try? handle.synchronize()
-        let parsed = VXPrebuildParser.parse(file: log)
+        let parsed: VXPrebuildOutput?
+        do {
+            parsed = try VXPrebuildParser.parse(file: log)
+        } catch {
+            parsed = nil
+            if failure == nil {
+                failure = "The prebuild log could not be read: \(error.localizedDescription)"
+            }
+        }
         let prebuiltIndex = cacheURL.appendingPathComponent("pipelines/prebuilt-pipelines.txt")
         let prebuiltIndexBytes = fileBytes(prebuiltIndex)
         // The runtime's index describes the whole host library, which may contain pipelines from
@@ -204,14 +217,26 @@ public enum VXPrebuildRunner {
         // file is moved into the verified backup folder so the next start cannot load it.
         let pending = cacheURL.appendingPathComponent("pipelines/host-pipelines.next")
         if FileManager.default.fileExists(atPath: pending.path) {
-            if failure == nil, status == 0, parsed != nil, successfulKeys > 0,
-               VXPrebuildLibrary.verify(pending) {
+            var verified = false
+            var verificationFailure: String?
+            if failure == nil, status == 0, parsed != nil, successfulKeys > 0 {
+                do {
+                    verified = try VXPrebuildLibrary.verifyThrowing(pending)
+                } catch {
+                    verificationFailure = "The pending host library could not be verified: \(error.localizedDescription)"
+                }
+            }
+            if verified {
                 do {
                     pendingLibraryPromoted = try VXPrebuildPendingLibrary.settle(
                         cache: cacheURL, backupFolder: URL(fileURLWithPath: backup.folder))
                 } catch {
                     failure = "The verified pending host library could not be promoted: \(error.localizedDescription)"
                 }
+            } else if let verificationFailure {
+                // The checker failed, not the file. Leave the pending library in place so a
+                // later run can verify and promote it instead of rejecting a valid library.
+                failure = verificationFailure
             } else {
                 if failure == nil {
                     failure = VXPrebuildError.pendingLibraryInvalid(pending.path).localizedDescription

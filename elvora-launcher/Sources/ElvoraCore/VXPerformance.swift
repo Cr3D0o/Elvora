@@ -963,19 +963,6 @@ public enum VXGPUFailure: Equatable, Sendable {
     case outOfMemory
     case stoppedQueue
 
-    public init?(logText: String) {
-        if logText.contains("kIOGPUCommandBufferCallbackErrorOutOfMemory")
-            || (logText.contains("MTL4CommandQueueErrorDomain")
-                && logText.contains("Insufficient Memory")) {
-            self = .outOfMemory
-        } else if logText.contains("host GPU failure")
-            || logText.contains("host queue stopped running work") {
-            self = .stoppedQueue
-        } else {
-            return nil
-        }
-    }
-
     public var summary: String {
         switch self {
         case .outOfMemory: return "The GPU ran out of memory."
@@ -991,28 +978,35 @@ public struct VXRunSignals: Equatable, Sendable {
     public var stoppedQueue: Bool
     public var crashed: Bool
     public var titleExit: String?
+    /// The Rust evidence helper could not read the log. The run is kept out of clean history,
+    /// without claiming a title crash or GPU stop that the log did not establish.
+    public var logUnreadable: Bool
 
-    public init(logText: String, titleExit: String?) {
-        let text = logText
-        let gpu = VXGPUFailure(logText: text)
-        outOfMemory = text.contains("OutOfMemory") || text.contains("out of memory")
-            || text.contains("out-of-memory") || gpu == .outOfMemory
-        stoppedQueue = text.contains("host queue stopped running work") || gpu == .stoppedQueue
-        // The runtime names `crashes.log` at start-up on a healthy run; only an actual unhandled
-        // exception (or a fatal report) marks the run as crashed.
-        crashed = text.contains("unhandled exception") || text.contains("fatal error")
-        self.titleExit = titleExit
+    /// Reads the runtime's own failure and crash markers from Rust in a signals-only request.
+    /// The runtime names `crashes.log` at start-up on a healthy run; only an actual unhandled
+    /// exception (or a fatal report) marks the run as crashed. The GPU cause stays separate from
+    /// a title allocator failure, and the later stopped-queue line does not hide the out-of-
+    /// memory cause.
+    public init(logText: String, titleExit: String?) throws {
+        let read = try RustBackend.runSignals(text: logText)
+        self.init(outOfMemory: read.outOfMemory,
+                  stoppedQueue: read.stoppedQueue,
+                  crashed: read.crashed,
+                  titleExit: titleExit)
     }
 
-    public init(outOfMemory: Bool, stoppedQueue: Bool, crashed: Bool, titleExit: String?) {
+    public init(outOfMemory: Bool, stoppedQueue: Bool, crashed: Bool, titleExit: String?,
+                logUnreadable: Bool = false) {
         self.outOfMemory = outOfMemory
         self.stoppedQueue = stoppedQueue
         self.crashed = crashed
         self.titleExit = titleExit
+        self.logUnreadable = logUnreadable
     }
 
     public var isClean: Bool {
-        !outOfMemory && !stoppedQueue && !crashed && (titleExit == nil || titleExit == "0")
+        !outOfMemory && !stoppedQueue && !crashed && !logUnreadable
+            && (titleExit == nil || titleExit == "0")
     }
 }
 
@@ -1576,6 +1570,8 @@ public struct VXCacheReport: Equatable, Sendable {
     /// From the runtime's own log: true/false when it said the host pipeline library loaded or was
     /// rejected, nil before any such run. This is evidence, not a speed claim.
     public var libraryMapped: Bool?
+    /// Set when the Rust reporter could not run. The report is unknown state, not an empty cache.
+    public var reportError: String?
 
     public init(bytes: Int64, files: Int,
                 reachedLimit: Bool = false,
@@ -1595,7 +1591,8 @@ public struct VXCacheReport: Equatable, Sendable {
                 prebuildPartial: Bool = false,
                 driverBytes: Int64? = nil,
                 driverModified: Date? = nil,
-                libraryMapped: Bool? = nil) {
+                libraryMapped: Bool? = nil,
+                reportError: String? = nil) {
         self.bytes = bytes
         self.files = files
         self.reachedLimit = reachedLimit
@@ -1616,15 +1613,17 @@ public struct VXCacheReport: Equatable, Sendable {
         self.driverBytes = driverBytes
         self.driverModified = driverModified
         self.libraryMapped = libraryMapped
+        self.reportError = reportError
     }
 
-    public var isCold: Bool { files == 0 }
+    public var isCold: Bool { reportError == nil && files == 0 }
 
     public var isOverRetentionBudget: Bool {
         bytes > VXCacheRetention.identityBudgetBytes || files >= VXCacheRetention.identityBudgetFiles
     }
 
     public var cacheState: VXCacheCondition {
+        if reportError != nil { return .stale }
         if isCold { return .cold }
         // A partial prebuild is not a complete prepared state, even when the warm counts exist.
         if prebuildPartial { return .partial }
@@ -1644,6 +1643,7 @@ public struct VXCacheReport: Equatable, Sendable {
     }
 
     public var summary: String {
+        if let reportError { return "shader cache report unavailable: \(reportError)" }
         if isCold { return "shader cache empty: the first run compiles pipelines" }
         let count = reachedLimit ? "at least \(files)" : "\(files)"
         return "shader cache \(bytes / (1 << 20)) MB in \(count) file(s)"
@@ -1713,170 +1713,63 @@ public final class VXCacheScanCancellation: @unchecked Sendable {
 public enum VXCache {
     public static let maximumFiles = VXCacheRetention.identityBudgetFiles
 
+    private static func report(from read: RustBackend.CacheReportRead) -> VXCacheReport {
+        VXCacheReport(bytes: read.bytes, files: read.files, reachedLimit: read.reachedLimit,
+                      shadersBytes: read.shadersBytes, pipelinesBytes: read.pipelinesBytes,
+                      libraryBytes: read.libraryBytes, earlyCount: read.earlyCount,
+                      warmDoneCount: read.warmDoneCount, warmBadCount: read.warmBadCount,
+                      warmFingerprint: read.warmFingerprint,
+                      warmCurrentDoneCount: read.warmCurrentDoneCount,
+                      warmCurrentBadCount: read.warmCurrentBadCount,
+                      warmForeignCount: read.warmForeignCount,
+                      warmMalformedCount: read.warmMalformedCount,
+                      warmLedgerUnreadable: read.warmLedgerUnreadable,
+                      prebuilt: read.prebuilt, prebuildPartial: read.prebuildPartial,
+                      driverBytes: read.driverBytes, driverModified: read.driverModified,
+                      libraryMapped: read.libraryMapped)
+    }
+
     /// Reads the app-owned identity cache. Nothing is created here, and the shared D3DMetal
-    /// cache is only measured when a driver URL is supplied.
+    /// cache is only measured when a driver URL is supplied. Passing `log` also reads the host
+    /// library mapping line in the same Rust process.
     public static func report(cache: URL, driver: URL? = nil, limit: Int = maximumFiles,
                               libraryMapped: Bool? = nil,
                               runtimeFingerprint: String? = nil,
-                              fileManager: FileManager = .default,
-                              isCancelled: @Sendable () -> Bool = { false }) -> VXCacheReport {
-        var report = VXCacheReport(bytes: 0, files: 0, libraryMapped: libraryMapped)
-        let root = cache.standardizedFileURL
-        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
-        var records: [String: URL] = [:]
-        if let enumerator = fileManager.enumerator(at: root,
-                                                   includingPropertiesForKeys: [.totalFileAllocatedSizeKey,
-                                                                                .fileSizeKey,
-                                                                                .isRegularFileKey],
-                                                   options: [.skipsHiddenFiles]) {
-            for case let file as URL in enumerator {
-                if isCancelled() { return report }
-                guard report.files < limit else {
-                    report.reachedLimit = true
-                    break
-                }
-                guard let values = try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey,
-                                                                     .fileSizeKey,
-                                                                     .isRegularFileKey]),
-                      values.isRegularFile == true else { continue }
-                let size = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-                report.bytes += size
-                report.files += 1
-
-                let path = file.standardizedFileURL.path
-                let relative = path.hasPrefix(rootPrefix) ? String(path.dropFirst(rootPrefix.count)) : file.lastPathComponent
-                if relative.hasPrefix("shaders/") { report.shadersBytes += size }
-                if relative.hasPrefix("pipelines/") {
-                    report.pipelinesBytes += size
-                    switch relative {
-                    case "pipelines/host-pipelines.bin": report.libraryBytes = size
-                    case "pipelines/early-pipelines.txt": records[relative] = file
-                    case "pipelines/warm-done.txt": records[relative] = file
-                    case "pipelines/warm-bad.txt": records[relative] = file
-                    case "pipelines/prebuilt-pipelines.txt": report.prebuilt = true
-                    case "pipelines/prebuild-partial.txt": report.prebuildPartial = true
-                    default: break
-                    }
-                }
-            }
+                              log: URL? = nil,
+                              isCancelled: @escaping @Sendable () -> Bool = { false }) -> VXCacheReport {
+        do {
+            let read = try RustBackend.cacheReport(cache: cache, driver: driver, limit: limit,
+                                                    libraryMapped: libraryMapped,
+                                                    runtimeFingerprint: runtimeFingerprint,
+                                                    log: log,
+                                                    initiallyCancelled: isCancelled(),
+                                                    cancelled: isCancelled)
+            return report(from: read)
+        } catch {
+            return VXCacheReport(bytes: 0, files: 0, libraryMapped: libraryMapped,
+                                 reportError: error.localizedDescription)
         }
-        report.earlyCount = lineCount(records["pipelines/early-pipelines.txt"], fileManager: fileManager)
-        report.warmDoneCount = lineCount(records["pipelines/warm-done.txt"], fileManager: fileManager)
-        report.warmBadCount = lineCount(records["pipelines/warm-bad.txt"], fileManager: fileManager)
-        if let runtimeFingerprint, !runtimeFingerprint.isEmpty {
-            let ledger = VXWarmLedger.read(cache: root, fingerprint: runtimeFingerprint,
-                                           fileManager: fileManager)
-            report.warmFingerprint = runtimeFingerprint
-            report.warmCurrentDoneCount = ledger.currentDone
-            report.warmCurrentBadCount = ledger.currentBad
-            report.warmForeignCount = ledger.foreign
-            report.warmMalformedCount = ledger.malformed
-            report.warmLedgerUnreadable = ledger.unreadable
-        }
-        if report.prebuilt == false {
-            report.prebuilt = fileManager.fileExists(atPath: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt").path)
-        }
-        // Check the marker explicitly as well: a bounded scan might stop before its directory
-        // entry, and any marker still means the index is not a complete-manifest claim.
-        if !report.prebuildPartial {
-            report.prebuildPartial = VXPrebuildPartialMarker.isPresent(cache: root, fileManager: fileManager)
-        }
-        // An empty or malformed list is not a prebuild. The gate checks this separately; the
-        // panel and cache-state line must not call an empty file "present" either.
-        if report.prebuilt {
-            report.prebuilt = VXPrebuildIndex.hasVerifiedKey(at: root.appendingPathComponent("pipelines/prebuilt-pipelines.txt"))
-        }
-        // A partial marker wins over a present index. The index can list keys the library held
-        // before this run, so its presence alone is not evidence that the selected manifest is
-        // fully prepared.
-        if report.prebuildPartial {
-            report.prebuilt = false
-        }
-        if let driver {
-            let measured = measure(driver, limit: limit, fileManager: fileManager,
-                                   isCancelled: isCancelled)
-            report.driverBytes = measured.bytes
-            report.driverModified = measured.modified
-        }
-        return report
-    }
-
-    /// The D3DMetal cache is a directory keyed by executable name. A single file is accepted too,
-    /// so the report remains usable with an explicit cache file in a test or a future runtime.
-    private static func measure(_ url: URL, limit: Int,
-                                fileManager: FileManager,
-                                isCancelled: @Sendable () -> Bool = { false }) -> (bytes: Int64, modified: Date?) {
-        guard fileManager.fileExists(atPath: url.path) else { return (0, nil) }
-        var bytes: Int64 = 0
-        var files = 0
-        var modified: Date?
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileSizeKey,
-                                      .isRegularFileKey, .contentModificationDateKey]
-        if let enumerator = fileManager.enumerator(at: url,
-                                                   includingPropertiesForKeys: keys,
-                                                   options: [.skipsHiddenFiles]) {
-            for case let file as URL in enumerator {
-                if isCancelled() { break }
-                guard files < limit else { break }
-                guard let values = try? file.resourceValues(forKeys: Set(keys)),
-                      values.isRegularFile == true else { continue }
-                files += 1
-                bytes += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-                if let date = values.contentModificationDate,
-                   modified == nil || date > modified! { modified = date }
-            }
-        } else if let values = try? url.resourceValues(forKeys: Set(keys)) {
-            bytes = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-            modified = values.contentModificationDate
-        }
-        return (bytes, modified)
     }
 
     /// The old prefix scan remains a fallback for a cache that predates the identity layout, and
     /// for readiness before a cache context can be built.
-    public static func report(prefix: URL, limit: Int = maximumFiles,
-                              fileManager: FileManager = .default) -> VXCacheReport {
-        let users = prefix.appendingPathComponent("drive_c/users")
-        guard let accounts = try? fileManager.contentsOfDirectory(at: users, includingPropertiesForKeys: nil) else {
-            return VXCacheReport(bytes: 0, files: 0)
+    public static func report(prefix: URL, limit: Int = maximumFiles) -> VXCacheReport {
+        do {
+            return report(from: try RustBackend.cacheReportPrefix(prefix: prefix, limit: limit))
+        } catch {
+            return VXCacheReport(bytes: 0, files: 0, reportError: error.localizedDescription)
         }
-        var best = VXCacheReport(bytes: 0, files: 0)
-        for account in accounts {
-            let cache = account.appendingPathComponent("AppData/Local/victory/cache")
-            let candidate = report(cache: cache, limit: limit, fileManager: fileManager)
-            if candidate.bytes > best.bytes { best = candidate }
-        }
-        return best
     }
 
     /// The runtime's own evidence that the host pipeline library mapped. Read the last 512 KiB so
     /// a long log does not become one allocation; nil means no such line has been seen.
-    public static func libraryMapped(log: URL?, fileManager: FileManager = .default) -> Bool? {
-        guard let log,
-              let size = try? log.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              let handle = try? FileHandle(forReadingFrom: log) else { return nil }
-        defer { try? handle.close() }
-        let offset = max(0, size - 512 * 1_024)
-        try? handle.seek(toOffset: UInt64(offset))
-        guard let data = try? handle.readToEnd(),
-              let text = String(data: data, encoding: .utf8) else { return nil }
-        for line in text.split(whereSeparator: \.isNewline).reversed() {
-            let lower = line.lowercased()
-            if lower.contains("host pipeline library rejected") { return false }
-            if lower.contains("host pipeline library loaded") {
-                return lower.contains("mapped=true") || lower.contains("mapped true")
-            }
+    public static func libraryMapped(log: URL?) -> Bool? {
+        guard let log else { return nil }
+        do {
+            return try RustBackend.libraryMapped(log: log)
+        } catch {
+            return nil
         }
-        return nil
-    }
-
-    private static func lineCount(_ url: URL?, fileManager: FileManager) -> Int {
-        guard let url,
-              let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              (values.fileSize ?? 0) <= 8 << 20,
-              let data = try? Data(contentsOf: url),
-              let text = String(data: data, encoding: .utf8) else { return 0 }
-        return text.split(whereSeparator: \.isNewline).filter { !$0.isEmpty }.count
     }
 }
 
