@@ -34,9 +34,11 @@ each says what it would prove and how it would be measured.
 - **ARCANE is further behind than "add a swap chain".** It had no presenter of any kind at the
   time of this note; a reusable Metal window presenter now exists for ARCANE's own
   software/synthetic frames (`arcane gpu-present`, `arcane run --present`), but no guest frame
-  reaches it. Its queue table is the 19-slot desktop layout where the newer console queue shifts
-  every slot from 14 on by two, its device refuses slots 78/79, its command lists refuse every
-  recorded command, and its interpreter measures 2.1–4.8 million instructions per second.
+  reaches it. At the time of this note its queue table was the 19-slot desktop layout; the newer
+  38-slot console layout, including `SuspendX`/`ResumeX`, `SignalX`, `PresentX` and
+  `ExecuteCommandListsX`, landed on 2026-12-20 (see `gta6-runtime-status.md`). Its device refuses
+  slots 78/79, its command lists refuse every recorded rendering command, and its interpreter
+  measures 2.1–4.8 million instructions per second.
 
 ## Recommended order
 
@@ -110,9 +112,9 @@ months. It can still reach an honest "one frame" milestone, and each rung is use
 | Rung | What it adds | What it proves | Cost |
 | --- | --- | --- | --- |
 | C1. ARCANE's own presenter (partly landed) | A `CAMetalLayer` drawable and a Metal render pipeline; the bring-up triangle is drawn and counted as a frame. Presenter and runtime software-frame delivery now exist; guest frame delivery remains. | The layer/window/present plumbing and frame accounting, with no title involved | 1–2 days |
-| C2. Console queue layout | Grow the queue table from the desktop 19 slots to the 38-slot console layout (newer variant): `PresentX` at `0x100`, the frame-token submission at `0x118`, suspend/resume at `0xb8`/`0xc0` | That the title's submission and present calls are accepted instead of hitting desktop-shaped slots | 3–5 days |
+| C2. Console queue layout (landed 2026-12-20) | Grow the queue table from the desktop 19 slots to the 38-slot console layout (newer variant): `PresentX` at `0x100`, the frame-token submission at `0x118`, suspend/resume at `0xb8`/`0xc0` | The console queue extensions are accepted; single-plane `PresentX` presentation landed in the C4 update below | done |
 | C3. Device frame clock | Slots 78–81: `SetFrameIntervalX`, `ScheduleFrameEventX`, `WaitFrameEventX`, `GetFrameStatisticsX`, with a real monotonic clock and frame tokens; the title's interval honoured exactly, no override | That the title's frame loop can run without a substituted cadence | 2–3 days |
-| C4. Present a title resource | Copy the plane's committed resource into the drawable (the title has no swap chain; the host presenter does); the existing image-copy lowering already handles one title command group | A presented frame whose content came from the title, even if it is a clear or a single image | ~1 week |
+| C4. Present a title resource (partly landed 2026-12-20) | Console titles have no swap chain: they present committed render-target planes through `PresentX`. Single-plane `PresentX` now validates the plane and resource format/state, samples the guest texture into a Metal drawable and records a first-present trace (`d3d12_present_probe` presents a 16x16 guest render target). Window delivery through `MetalPresenter::present_texture` and title-run verification remain. | A presented offscreen frame whose content came from a guest render-target resource; a frame drawn by the title still needs C5 | ~1 week |
 | C5. Make the content real | Typed command lowering, PSO creation, root signatures, descriptor binding and RDNA→MSL for the title's actual draws | A frame that shows what the title drew | months |
 | C6. Meet the clock | A threaded interpreter, then a JIT, to move 2–5 MIPS toward the order of magnitude a frame needs — an estimated 10⁸–10⁹ guest instructions, not a measured figure | Real-time frames at all: at today's rate one frame is minutes of execution | a project of its own |
 

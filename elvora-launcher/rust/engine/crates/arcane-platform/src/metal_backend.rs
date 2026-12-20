@@ -10,6 +10,8 @@ use crate::shader_cache::{
     ShaderCache, ShaderCacheConfig, ShaderCacheKey, ShaderCacheStats, ShaderDeviceIdentity,
     ShaderIdentity, ShaderStage,
 };
+use metal::foreign_types::ForeignType;
+use objc::{msg_send, sel, sel_impl};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -146,6 +148,27 @@ impl MetalTexture {
         &self.texture
     }
 
+    /// True when this texture has the single-sample 2D geometry and colour format that the
+    /// presentation pass can sample.
+    pub fn supports_presentation(&self) -> bool {
+        self.texture.texture_type() == metal::MTLTextureType::D2
+            && self.depth() == 1
+            && self.array_length() == 1
+            && self.mip_levels() == 1
+            && self.sample_count() == 1
+            && self.width() > 0
+            && self.height() > 0
+            && self.width() <= 16_384
+            && self.height() <= 16_384
+            && matches!(
+                self.pixel_format(),
+                metal::MTLPixelFormat::RGBA8Unorm
+                    | metal::MTLPixelFormat::BGRA8Unorm
+                    | metal::MTLPixelFormat::RGBA16Float
+                    | metal::MTLPixelFormat::RGB10A2Unorm
+            )
+    }
+
     /// Upload tightly packed RGBA8 pixels to a shared texture. The region is the whole texture,
     /// and the length is checked before Metal sees the pointer.
     pub fn upload_rgba8(&self, pixels: &[u8]) -> Result<(), GpuError> {
@@ -221,6 +244,18 @@ impl MetalTexture {
     }
 }
 
+/// One frame produced by the offscreen presentation pass: a real full-screen sampled draw of a
+/// source texture into a shared RGBA8 drawable stand-in. CPU readback is only for this diagnostic
+/// path; the windowed presenter keeps frames on the GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetalPresentedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub checksum: u64,
+    pub first_pixel: [u8; 4],
+}
+
 /// The result state of one submitted `MTLCommandBuffer`. This is a small, stable platform type so
 /// the D3D12 layer does not depend on the Objective-C enum directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +303,9 @@ impl From<metal::MTLCommandBufferStatus> for MetalCommandStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalSubmission {
     pub status: MetalCommandStatus,
+    /// True when the call committed a new Metal command buffer. A no-op signal or wait that
+    /// was already satisfied returns a Completed result without a native submission.
+    pub committed: bool,
 }
 
 impl MetalSubmission {
@@ -487,6 +525,18 @@ impl MetalFence {
     }
 }
 
+/// One buffer-to-buffer copy encoded into a batched Metal blit command buffer. Offsets and
+/// length are validated against the real Metal buffer lengths before any native work is
+/// committed.
+#[derive(Clone, Copy)]
+pub struct MetalBufferCopy<'a> {
+    pub source: &'a MetalBuffer,
+    pub source_offset: u64,
+    pub destination: &'a MetalBuffer,
+    pub destination_offset: u64,
+    pub length: u64,
+}
+
 /// A genuine `MTLCommandQueue` created from the backend's one system device. D3D12 queue types
 /// are guest metadata: Metal has one queue object regardless of DIRECT/COMPUTE/COPY.
 pub struct MetalCommandQueue {
@@ -495,6 +545,8 @@ pub struct MetalCommandQueue {
     /// handler. This is used to refuse premature guest resource destruction while GPU work is
     /// still outstanding; it is not a fabricated fence value.
     pending: Arc<std::sync::atomic::AtomicU64>,
+    /// First asynchronous copy command-buffer failure reported by Metal's completion handler.
+    last_error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl MetalCommandQueue {
@@ -510,6 +562,14 @@ impl MetalCommandQueue {
         self.pending.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Return and clear the first asynchronous copy failure reported by a completion handler.
+    pub fn take_last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
     /// Submit an empty command buffer and wait for completion. This is a real Metal submission,
     /// not a synthetic success; callers must inspect the returned status.
     pub fn submit_empty(&self) -> Result<MetalSubmission, GpuError> {
@@ -518,6 +578,7 @@ impl MetalCommandQueue {
         command_buffer.wait_until_completed();
         Ok(MetalSubmission {
             status: command_buffer.status().into(),
+            committed: true,
         })
     }
 
@@ -548,6 +609,86 @@ impl MetalCommandQueue {
         command_buffer.wait_until_completed();
         Ok(MetalSubmission {
             status: command_buffer.status().into(),
+            committed: true,
+        })
+    }
+
+    /// Encode several buffer-to-buffer copies in one blit command buffer and commit it without
+    /// blocking the CPU. Every copy is checked before Metal sees it, and the queue's pending
+    /// counter stays raised until Metal invokes the completion handler so a guest resource or
+    /// queue release cannot race the in-flight copy.
+    pub fn submit_buffer_copies(
+        &self,
+        copies: &[MetalBufferCopy<'_>],
+    ) -> Result<MetalSubmission, GpuError> {
+        if copies.is_empty() {
+            return Err(GpuError::Submission(
+                "a blit submission needs at least one buffer copy".to_owned(),
+            ));
+        }
+        for copy in copies {
+            if copy.length == 0 {
+                return Err(GpuError::Submission(
+                    "a buffer copy cannot have zero length".to_owned(),
+                ));
+            }
+            let source_end = copy.source_offset.checked_add(copy.length).ok_or_else(|| {
+                GpuError::Submission("buffer copy source range overflows".to_owned())
+            })?;
+            let destination_end = copy
+                .destination_offset
+                .checked_add(copy.length)
+                .ok_or_else(|| {
+                    GpuError::Submission("buffer copy destination range overflows".to_owned())
+                })?;
+            if source_end > copy.source.len() || destination_end > copy.destination.len() {
+                return Err(GpuError::Submission(format!(
+                    "buffer copy source {}..{} or destination {}..{} is outside {}-byte and {}-byte buffers",
+                    copy.source_offset,
+                    source_end,
+                    copy.destination_offset,
+                    destination_end,
+                    copy.source.len(),
+                    copy.destination.len()
+                )));
+            }
+        }
+        let command_buffer = self.queue.new_command_buffer();
+        let encoder = command_buffer.new_blit_command_encoder();
+        for copy in copies {
+            encoder.copy_from_buffer(
+                &copy.source.buffer,
+                copy.source_offset,
+                &copy.destination.buffer,
+                copy.destination_offset,
+                copy.length,
+            );
+        }
+        encoder.end_encoding();
+        let pending = Arc::clone(&self.pending);
+        let last_error = Arc::clone(&self.last_error);
+        let queue = self.queue.clone();
+        pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handler = block::ConcreteBlock::new(move |command_buffer: &metal::CommandBufferRef| {
+            let status = MetalCommandStatus::from(command_buffer.status());
+            if !status.is_completed() {
+                if let Ok(mut guard) = last_error.lock() {
+                    if guard.is_none() {
+                        *guard = Some(format!(
+                            "Metal buffer copy command buffer did not complete: {status:?}"
+                        ));
+                    }
+                }
+            }
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = &queue;
+        })
+        .copy();
+        command_buffer.add_completed_handler(&handler);
+        command_buffer.commit();
+        Ok(MetalSubmission {
+            status: command_buffer.status().into(),
+            committed: true,
         })
     }
 
@@ -570,6 +711,7 @@ impl MetalCommandQueue {
             fence.signal_cpu(value)?;
             return Ok(MetalSubmission {
                 status: MetalCommandStatus::Completed,
+                committed: false,
             });
         }
 
@@ -593,6 +735,7 @@ impl MetalCommandQueue {
         command_buffer.commit();
         Ok(MetalSubmission {
             status: command_buffer.status().into(),
+            committed: true,
         })
     }
 
@@ -608,6 +751,7 @@ impl MetalCommandQueue {
         if value <= current {
             return Ok(MetalSubmission {
                 status: MetalCommandStatus::Completed,
+                committed: false,
             });
         }
         let command_buffer = self.queue.new_command_buffer();
@@ -634,6 +778,7 @@ impl MetalCommandQueue {
         command_buffer.commit();
         Ok(MetalSubmission {
             status: command_buffer.status().into(),
+            committed: true,
         })
     }
 }
@@ -786,6 +931,17 @@ impl HotShaderCache {
 
     fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Drop every hot pipeline entry and report the entry and estimated byte totals removed.
+    /// The persistent source/artifact cache is not touched.
+    fn clear(&mut self) -> (u64, u64) {
+        let entries = self.entries.len() as u64;
+        let bytes = self.bytes as u64;
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+        (entries, bytes)
     }
 }
 
@@ -941,32 +1097,45 @@ pub struct MetalFrame {
     pub draws: u32,
 }
 
+/// Metadata for one completed frame whose pixels were written into a caller-owned buffer by
+/// [`MetalFrameRenderer::wait_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalFrameInfo {
+    pub width: u32,
+    pub height: u32,
+    pub status: MetalCommandStatus,
+    pub draws: u32,
+}
+
 /// Cumulative facts from one reusable offscreen frame renderer. Allocation counts are actual
 /// native resources owned by the renderer, not estimates. Timing values cover CPU-side submit,
-/// wait and readback phases and are never presented as GPU utilisation counters.
-///
-/// The pinned `metal` 0.29 wrapper does not expose `MTLCommandBuffer.GPUStartTime` or
-/// `GPUEndTime`, so this layer cannot report GPU execution time, GPU utilisation or VRAM. Those
-/// metrics stay unavailable rather than being inferred from CPU wait time.
+/// wait and readback phases plus real command-buffer GPU execution time read through
+/// `MTLCommandBuffer.GPUStartTime` and `GPUEndTime` when Metal reports valid values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MetalFrameRendererStats {
     pub frames: u64,
     pub target_allocations: u64,
     pub buffer_allocations: u64,
     pub queue_allocations: u64,
+    pub render_pass_allocations: u64,
     pub submissions: u64,
     pub waits: u64,
     pub readbacks: u64,
+    pub readback_allocations: u64,
+    pub readback_reuses: u64,
     pub submit_ns: u64,
     pub wait_ns: u64,
     pub readback_ns: u64,
+    pub gpu_time_ns: u64,
+    pub gpu_timed_frames: u64,
 }
 
 impl MetalFrameRendererStats {
-    /// False because the pinned wrapper exposes no command-buffer GPU timestamps. Callers must
-    /// leave GPU execution time absent; CPU `submit_ns`, `wait_ns` and `readback_ns` are not a
-    /// substitute for GPU time or utilisation.
-    pub const GPU_EXECUTION_TIMESTAMPS_AVAILABLE: bool = false;
+    /// True because GPU execution time is read from the completed command buffer through
+    /// Objective-C selectors (`GPUStartTime` and `GPUEndTime`). Individual frames can still
+    /// report no timestamp if Metal returns invalid values; CPU wait time is never used as a
+    /// substitute for GPU time.
+    pub const GPU_EXECUTION_TIMESTAMPS_AVAILABLE: bool = true;
 }
 
 struct PendingMetalFrame {
@@ -1004,6 +1173,7 @@ pub struct MetalFrameRenderer {
     width: u32,
     height: u32,
     pending: VecDeque<PendingMetalFrame>,
+    render_pass: metal::RenderPassDescriptor,
     stats: MetalFrameRendererStats,
 }
 
@@ -1061,6 +1231,41 @@ fragment float4 triangle_fragment(constant float4 &color [[buffer(0)]]) {
 }
 "#;
 
+const PRESENT_TEXTURE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct PresentOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex PresentOut present_vertex(uint vertex_id [[vertex_id]]) {
+    const float2 corners[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    float2 p = corners[vertex_id];
+    PresentOut out;
+    out.position = float4(p, 0.0, 1.0);
+    // Metal texture coordinates start at the top-left; clip space Y starts at the bottom-left.
+    out.uv = float2((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);
+    return out;
+}
+
+fragment float4 present_fragment(PresentOut in [[stage_in]],
+                                 texture2d<float> image [[texture(0)]],
+                                 sampler samp [[sampler(0)]]) {
+    return image.sample(samp, in.uv);
+}
+"#;
+
+struct MetalPresentPipeline {
+    pipeline: metal::RenderPipelineState,
+    sampler: metal::SamplerState,
+}
+
 /// The engine's genuine Metal device. It is created once through [`MetalBackend::initialize`] and
 /// retained for the lifetime of the process that uses it.
 pub struct MetalBackend {
@@ -1075,6 +1280,7 @@ pub struct MetalBackend {
     async_pending: Arc<std::sync::atomic::AtomicU64>,
     render_cache: Mutex<Option<Arc<MetalRenderPipeline>>>,
     render_pipeline_compiles: std::sync::atomic::AtomicU64,
+    present_cache: Mutex<Option<Arc<MetalPresentPipeline>>>,
 }
 
 impl MetalBackend {
@@ -1144,6 +1350,7 @@ impl MetalBackend {
             async_pending: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             render_cache: Mutex::new(None),
             render_pipeline_compiles: std::sync::atomic::AtomicU64::new(0),
+            present_cache: Mutex::new(None),
         })
     }
 
@@ -1213,6 +1420,16 @@ impl MetalBackend {
         self.shader_cache_stats().source_compiles
     }
 
+    /// Drop cached hot compute pipelines when macOS reports memory pressure. Returns the number
+    /// of entries and estimated bytes removed. In-flight compilations finish normally; only the
+    /// idle hot cache is trimmed. The persistent archive cache stays bounded and is not cleared.
+    pub fn trim_hot_shader_cache_for_pressure(&self) -> (u64, u64) {
+        self.shader_cache
+            .lock()
+            .map(|mut cache| cache.clear())
+            .unwrap_or((0, 0))
+    }
+
     /// How many times this backend actually compiled the bring-up render pipeline. A second
     /// render with the same shaders must not increase it.
     pub fn render_pipeline_compiles(&self) -> u64 {
@@ -1273,6 +1490,141 @@ impl MetalBackend {
         }
         *cache = Some(Arc::clone(&pipeline));
         Ok(pipeline)
+    }
+
+    /// Compile the full-screen presentation pipeline once per backend. The fragment shader
+    /// samples any supported colour texture directly, so a guest render target does not need a
+    /// CPU-side format conversion before display.
+    fn present_pipeline(&self) -> Result<Arc<MetalPresentPipeline>, GpuError> {
+        {
+            let cache = self
+                .present_cache
+                .lock()
+                .map_err(|_| GpuError::Shader("the Metal present cache is poisoned".to_owned()))?;
+            if let Some(pipeline) = cache.as_ref() {
+                return Ok(Arc::clone(pipeline));
+            }
+        }
+        let options = metal::CompileOptions::new();
+        let library = self
+            .device
+            .new_library_with_source(PRESENT_TEXTURE_MSL, &options)
+            .map_err(|error| {
+                GpuError::Shader(format!("Metal rejected the present shader: {error}"))
+            })?;
+        let vertex = library
+            .get_function("present_vertex", None)
+            .map_err(|error| GpuError::Shader(format!("missing present_vertex: {error}")))?;
+        let fragment = library
+            .get_function("present_fragment", None)
+            .map_err(|error| GpuError::Shader(format!("missing present_fragment: {error}")))?;
+        let descriptor = metal::RenderPipelineDescriptor::new();
+        descriptor.set_vertex_function(Some(&vertex));
+        descriptor.set_fragment_function(Some(&fragment));
+        let attachment = descriptor.color_attachments().object_at(0).ok_or_else(|| {
+            GpuError::Shader("present pipeline has no colour attachment 0".to_owned())
+        })?;
+        attachment.set_pixel_format(metal::MTLPixelFormat::RGBA8Unorm);
+        let pipeline_state = self
+            .device
+            .new_render_pipeline_state(&descriptor)
+            .map_err(|error| GpuError::Shader(format!("present pipeline failed: {error}")))?;
+        let sampler_descriptor = metal::SamplerDescriptor::new();
+        sampler_descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
+        sampler_descriptor.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
+        sampler_descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
+        sampler_descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
+        sampler_descriptor.set_address_mode_r(metal::MTLSamplerAddressMode::ClampToEdge);
+        let sampler = self.device.new_sampler(&sampler_descriptor);
+        let pipeline = Arc::new(MetalPresentPipeline {
+            pipeline: pipeline_state,
+            sampler,
+        });
+        let mut cache = self
+            .present_cache
+            .lock()
+            .map_err(|_| GpuError::Shader("the Metal present cache is poisoned".to_owned()))?;
+        if let Some(existing) = cache.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        *cache = Some(Arc::clone(&pipeline));
+        Ok(pipeline)
+    }
+
+    /// Present one sampled texture into a shared RGBA8 offscreen drawable on `queue`, wait for
+    /// Metal completion and return the real pixels plus a checksum. This is the headless form of
+    /// the presentation pass; it validates geometry and format before any Metal work is encoded.
+    pub fn present_texture_offscreen(
+        &self,
+        queue: &MetalCommandQueue,
+        source: &MetalTexture,
+    ) -> Result<MetalPresentedFrame, GpuError> {
+        if !source.supports_presentation() {
+            return Err(GpuError::Resource(format!(
+                "texture {}x{}x{} array={} samples={} format={:?} cannot be presented",
+                source.width(),
+                source.height(),
+                source.depth(),
+                source.array_length(),
+                source.sample_count(),
+                source.pixel_format()
+            )));
+        }
+        let width = source.width();
+        let height = source.height();
+        let target = self.allocate_texture(&MetalTextureSpec {
+            texture_type: MetalTextureType::D2,
+            width,
+            height,
+            depth: 1,
+            mip_levels: 1,
+            array_length: 1,
+            sample_count: 1,
+            pixel_format: metal::MTLPixelFormat::RGBA8Unorm,
+            storage: MetalResourceStorage::Shared,
+            render_target: true,
+            shader_write: false,
+        })?;
+        let pipeline = self.present_pipeline()?;
+        let pass = metal::RenderPassDescriptor::new();
+        let attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
+            GpuError::Submission("present pass has no colour attachment 0".to_owned())
+        })?;
+        attachment.set_texture(Some(target.texture_ref()));
+        attachment.set_load_action(metal::MTLLoadAction::Clear);
+        attachment.set_store_action(metal::MTLStoreAction::Store);
+        attachment.set_clear_color(metal::MTLClearColor::new(0.0, 0.0, 0.0, 1.0));
+        let command_buffer = queue.raw().new_command_buffer();
+        let encoder = command_buffer.new_render_command_encoder(pass);
+        encoder.set_render_pipeline_state(&pipeline.pipeline);
+        encoder.set_fragment_texture(0, Some(source.texture_ref()));
+        encoder.set_fragment_sampler_state(0, Some(&pipeline.sampler));
+        encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+        encoder.end_encoding();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+        let status = MetalCommandStatus::from(command_buffer.status());
+        if !status.is_completed() {
+            return Err(GpuError::Submission(format!(
+                "the Metal presentation pass did not complete: {status:?}"
+            )));
+        }
+        let mut pixels = vec![0_u8; crate::presenter::rgba8_byte_len(width, height)?];
+        target.read_rgba8(&mut pixels)?;
+        let checksum = pixels.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let first_pixel = pixels
+            .get(0..4)
+            .and_then(|pixel| pixel.try_into().ok())
+            .unwrap_or([0; 4]);
+        Ok(MetalPresentedFrame {
+            width,
+            height,
+            pixels,
+            checksum,
+            first_pixel,
+        })
     }
 
     fn shader_identity(&self, source: &str, entry: &str) -> Result<ShaderIdentity, GpuError> {
@@ -1711,6 +2063,7 @@ impl MetalBackend {
         Ok(MetalCommandQueue {
             queue,
             pending: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_error: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1906,8 +2259,7 @@ impl MetalBackend {
         if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(GpuError::InvalidSize(width, height));
         }
-        validate_render_commands(commands)?;
-        let draws_needed = count_draw_commands(commands);
+        let draws_needed = validate_render_commands(commands)?;
         let target = self.allocate_texture(&MetalTextureSpec {
             texture_type: MetalTextureType::D2,
             width,
@@ -1931,7 +2283,12 @@ impl MetalBackend {
             MetalResourceStorage::Shared,
         )?;
         let queue = self.create_command_queue()?;
-        let draws = prepare_render_commands(commands, &position_buffer, &colour_buffer)?;
+        prepare_render_commands(commands, draws_needed, &position_buffer, &colour_buffer)?;
+        let draws = u32::try_from(draws_needed).map_err(|_| {
+            GpuError::Submission(
+                "the render command list has too many draws for one submit".to_owned(),
+            )
+        })?;
         let command_buffer = encode_render_commands(
             queue.raw(),
             &pipeline.pipeline,
@@ -1940,6 +2297,7 @@ impl MetalBackend {
             &position_buffer,
             &colour_buffer,
             commands,
+            None,
         )?;
         command_buffer.commit();
         command_buffer.wait_until_completed();
@@ -2047,6 +2405,9 @@ impl MetalFrameRenderer {
                 initialized: false,
             });
         }
+        let render_pass =
+            objc::rc::autoreleasepool(|| metal::RenderPassDescriptor::new().to_owned());
+        stats.render_pass_allocations = stats.render_pass_allocations.saturating_add(1);
         Ok(Self {
             _backend: backend,
             queue,
@@ -2056,6 +2417,7 @@ impl MetalFrameRenderer {
             width,
             height,
             pending: VecDeque::with_capacity(target_count),
+            render_pass,
             stats,
         })
     }
@@ -2101,14 +2463,13 @@ impl MetalFrameRenderer {
     /// and draw in list order. A target and its buffers are not reused until its frame is waited
     /// on. More than 4096 commands or a submit with all targets in flight is refused.
     pub fn submit_commands(&mut self, commands: &[MetalRenderCommand]) -> Result<(), GpuError> {
-        validate_render_commands(commands)?;
+        let draws_needed = validate_render_commands(commands)?;
         let Some(target_index) = self.free_target_index() else {
             return Err(GpuError::Submission(
                 "every render target is in flight; wait before submitting another".to_owned(),
             ));
         };
         let started = Instant::now();
-        let draws_needed = count_draw_commands(commands);
         let backend = Arc::clone(&self._backend);
         let slot = &mut self.slots[target_index];
         if draws_needed > slot.capacity_draws {
@@ -2130,7 +2491,17 @@ impl MetalFrameRenderer {
             self.stats.buffer_allocations = self.stats.buffer_allocations.saturating_add(2);
         }
         let slot = &self.slots[target_index];
-        let draws = prepare_render_commands(commands, &slot.position_buffer, &slot.colour_buffer)?;
+        prepare_render_commands(
+            commands,
+            draws_needed,
+            &slot.position_buffer,
+            &slot.colour_buffer,
+        )?;
+        let draws = u32::try_from(draws_needed).map_err(|_| {
+            GpuError::Submission(
+                "the render command list has too many draws for one submit".to_owned(),
+            )
+        })?;
         let command_buffer = encode_render_commands(
             self.queue.raw(),
             &self.pipeline.pipeline,
@@ -2139,6 +2510,7 @@ impl MetalFrameRenderer {
             &slot.position_buffer,
             &slot.colour_buffer,
             commands,
+            Some(&self.render_pass),
         )?;
         command_buffer.commit();
 
@@ -2188,14 +2560,31 @@ impl MetalFrameRenderer {
                 "the Metal render pass did not complete: {status:?}"
             )));
         }
+        if let Some(gpu_ns) = command_buffer_gpu_time_ns(&pending.command_buffer) {
+            self.stats.gpu_time_ns = self.stats.gpu_time_ns.saturating_add(gpu_ns);
+            self.stats.gpu_timed_frames = self.stats.gpu_timed_frames.saturating_add(1);
+        }
         self.stats.frames = self.stats.frames.saturating_add(1);
         Ok(status)
     }
 
-    /// Wait for the oldest submitted frame, check its real Metal status and read back that
-    /// frame's target. The pending handle is consumed by [`Self::wait_without_readback`] before
-    /// the readback, so a failed wait does not leave a frame that can never be collected.
-    pub fn wait(&mut self) -> Result<MetalFrame, GpuError> {
+    fn readback_len(&self) -> Result<usize, GpuError> {
+        usize::try_from(self.width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(GpuError::InvalidSize(self.width, self.height))
+    }
+
+    /// Wait for the oldest submitted frame and read it into a reusable caller buffer. The buffer
+    /// is resized only when needed; repeated same-size frames keep the same allocation. The
+    /// pending handle is consumed by [`Self::wait_without_readback`] before the readback, so a
+    /// failed wait does not leave a frame that can never be collected.
+    pub fn wait_into(&mut self, pixels: &mut Vec<u8>) -> Result<MetalFrameInfo, GpuError> {
         let (target_index, draws) = self
             .pending
             .front()
@@ -2206,30 +2595,64 @@ impl MetalFrameRenderer {
         let status = self.wait_without_readback()?;
 
         let readback_started = Instant::now();
-        let pixels_len = usize::try_from(self.width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(self.height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or(GpuError::InvalidSize(self.width, self.height))?;
-        let mut pixels = vec![0u8; pixels_len];
-        self.slots[target_index].texture.read_rgba8(&mut pixels)?;
+        let pixels_len = self.readback_len()?;
+        if pixels.capacity() < pixels_len {
+            pixels.clear();
+            pixels.reserve_exact(pixels_len);
+            self.stats.readback_allocations = self.stats.readback_allocations.saturating_add(1);
+        } else {
+            self.stats.readback_reuses = self.stats.readback_reuses.saturating_add(1);
+        }
+        pixels.resize(pixels_len, 0);
+        self.slots[target_index].texture.read_rgba8(pixels)?;
         self.stats.readbacks = self.stats.readbacks.saturating_add(1);
         self.stats.readback_ns = self
             .stats
             .readback_ns
             .saturating_add(elapsed_ns(readback_started));
 
-        Ok(MetalFrame {
+        Ok(MetalFrameInfo {
             width: self.width,
             height: self.height,
-            pixels,
             status,
             draws,
         })
+    }
+
+    /// Wait for the oldest submitted frame, check its real Metal status and read back that
+    /// frame's target into a newly allocated `Vec`. Use [`Self::wait_into`] for repeated frames.
+    pub fn wait(&mut self) -> Result<MetalFrame, GpuError> {
+        let mut pixels = Vec::new();
+        let info = self.wait_into(&mut pixels)?;
+        Ok(MetalFrame {
+            width: info.width,
+            height: info.height,
+            pixels,
+            status: info.status,
+            draws: info.draws,
+        })
+    }
+
+    /// Submit and wait for one triangle frame, writing pixels into a reusable buffer.
+    pub fn render_into(
+        &mut self,
+        background: Rgba8,
+        vertices_ndc: [[f32; 2]; 3],
+        color: Rgba8,
+        pixels: &mut Vec<u8>,
+    ) -> Result<MetalFrameInfo, GpuError> {
+        self.submit(background, vertices_ndc, color)?;
+        self.wait_into(pixels)
+    }
+
+    /// Submit and wait for one display list, writing pixels into a reusable buffer.
+    pub fn render_commands_into(
+        &mut self,
+        commands: &[MetalRenderCommand],
+        pixels: &mut Vec<u8>,
+    ) -> Result<MetalFrameInfo, GpuError> {
+        self.submit_commands(commands)?;
+        self.wait_into(pixels)
     }
 
     /// Synchronous convenience form for one display list: submit then wait.
@@ -2293,14 +2716,8 @@ fn render_buffer_bytes(capacity_draws: usize, per_draw: u64) -> u64 {
     (capacity_draws.max(1) as u64).saturating_mul(per_draw)
 }
 
-fn count_draw_commands(commands: &[MetalRenderCommand]) -> usize {
-    commands
-        .iter()
-        .filter(|command| matches!(command, MetalRenderCommand::DrawTriangle { .. }))
-        .count()
-}
-
-fn validate_render_commands(commands: &[MetalRenderCommand]) -> Result<(), GpuError> {
+/// Check the command count and return the number of draw commands in one pass.
+fn validate_render_commands(commands: &[MetalRenderCommand]) -> Result<usize, GpuError> {
     if commands.is_empty() {
         return Err(GpuError::Submission(
             "a render command list must contain at least one command".to_owned(),
@@ -2312,49 +2729,80 @@ fn validate_render_commands(commands: &[MetalRenderCommand]) -> Result<(), GpuEr
             commands.len()
         )));
     }
-    Ok(())
+    Ok(commands
+        .iter()
+        .filter(|command| matches!(command, MetalRenderCommand::DrawTriangle { .. }))
+        .count())
 }
 
-/// Write the vertices and colours for every draw into the target's reusable shared buffers and
-/// return the number of draws. Clears need no buffer storage.
+/// Write the vertices and colours for every draw into the target's reusable shared buffers.
+/// Clear-only lists need no buffer storage.
 fn prepare_render_commands(
     commands: &[MetalRenderCommand],
+    draws: usize,
     position_buffer: &MetalBuffer,
     colour_buffer: &MetalBuffer,
-) -> Result<u32, GpuError> {
-    validate_render_commands(commands)?;
-    let draws = count_draw_commands(commands);
-    let mut positions = Vec::with_capacity(draws * 6);
-    let mut colours = Vec::with_capacity(draws * 4);
+) -> Result<(), GpuError> {
+    if draws == 0 {
+        return Ok(());
+    }
+    let position_bytes = (draws as u64).saturating_mul(24);
+    let colour_bytes = (draws as u64).saturating_mul(16);
+    if position_bytes > position_buffer.len() || colour_bytes > colour_buffer.len() {
+        return Err(GpuError::Resource(format!(
+            "render buffers cannot hold {draws} draws: need {position_bytes} position bytes and {colour_bytes} colour bytes"
+        )));
+    }
+    let position_pointer = position_buffer
+        .contents()
+        .ok_or_else(|| GpuError::Resource("the position buffer is not CPU-visible".to_owned()))?
+        .cast::<f32>();
+    let colour_pointer = colour_buffer
+        .contents()
+        .ok_or_else(|| GpuError::Resource("the colour buffer is not CPU-visible".to_owned()))?
+        .cast::<f32>();
+    let mut draw_index = 0_usize;
     for command in commands {
         if let MetalRenderCommand::DrawTriangle {
             vertices_ndc,
             color,
         } = command
         {
-            for vertex in vertices_ndc {
-                positions.push(vertex[0]);
-                positions.push(vertex[1]);
+            // SAFETY: the capacity check above covers every draw, and each draw writes six f32
+            // positions into shared Metal-owned memory. `vertices_ndc` is three contiguous [f32; 2].
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    vertices_ndc.as_ptr().cast::<f32>(),
+                    position_pointer.add(draw_index * 6),
+                    6,
+                );
             }
-            colours.push(f32::from(color.r) / 255.0);
-            colours.push(f32::from(color.g) / 255.0);
-            colours.push(f32::from(color.b) / 255.0);
-            colours.push(f32::from(color.a) / 255.0);
+            let colour = [
+                f32::from(color.r) / 255.0,
+                f32::from(color.g) / 255.0,
+                f32::from(color.b) / 255.0,
+                f32::from(color.a) / 255.0,
+            ];
+            // SAFETY: the capacity check above covers every draw, and the four floats are
+            // written into shared Metal-owned memory at this draw's colour slot.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    colour.as_ptr(),
+                    colour_pointer.add(draw_index * 4),
+                    4,
+                );
+            }
+            draw_index += 1;
         }
     }
-    if !positions.is_empty() {
-        write_shared(position_buffer, &positions)?;
-        write_shared(colour_buffer, &colours)?;
-    }
-    u32::try_from(draws).map_err(|_| {
-        GpuError::Submission("the render command list has too many draws for one submit".to_owned())
-    })
+    Ok(())
 }
 
 /// Encode one ordered display list into a Metal command buffer. Consecutive draws share one
 /// render encoder; a clear starts a new pass with `Clear` load, and a draw run after the target
 /// is initialized uses `Load` so earlier pixels survive. A leading draw on a fresh target starts
 /// with an opaque black clear. Buffer offsets select each draw's own vertices/colour.
+#[allow(clippy::too_many_arguments)]
 fn encode_render_commands(
     queue: &metal::CommandQueue,
     pipeline: &metal::RenderPipelineState,
@@ -2363,7 +2811,26 @@ fn encode_render_commands(
     position_buffer: &MetalBuffer,
     colour_buffer: &MetalBuffer,
     commands: &[MetalRenderCommand],
+    reusable_pass: Option<&metal::RenderPassDescriptorRef>,
 ) -> Result<metal::CommandBuffer, GpuError> {
+    // One descriptor is created per call when the caller does not own one, and it is reused for
+    // every clear/draw pass in this display list. Renderers keep one owned descriptor for their
+    // whole lifetime and pass it here.
+    let owned_pass = if reusable_pass.is_none() {
+        Some(objc::rc::autoreleasepool(|| {
+            metal::RenderPassDescriptor::new().to_owned()
+        }))
+    } else {
+        None
+    };
+    let pass: &metal::RenderPassDescriptorRef = reusable_pass.unwrap_or_else(|| {
+        owned_pass
+            .as_ref()
+            .expect("owned pass exists when no reusable pass was supplied")
+    });
+    let colour_attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
+        GpuError::Submission("the render pass has no colour attachment 0".to_owned())
+    })?;
     let command_buffer = queue.new_command_buffer().to_owned();
     let mut index = 0usize;
     let mut draw_index = 0usize;
@@ -2395,10 +2862,6 @@ fn encode_render_commands(
                 }
             }
         };
-        let pass = metal::RenderPassDescriptor::new();
-        let colour_attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
-            GpuError::Submission("the render pass has no colour attachment 0".to_owned())
-        })?;
         colour_attachment.set_texture(Some(target.texture_ref()));
         colour_attachment.set_load_action(load_action);
         colour_attachment.set_store_action(metal::MTLStoreAction::Store);
@@ -2424,24 +2887,32 @@ fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Copy a typed slice into a shared Metal buffer, checking the destination length first.
-fn write_shared<T: Copy>(buffer: &MetalBuffer, values: &[T]) -> Result<(), GpuError> {
-    let bytes = std::mem::size_of_val(values);
-    if bytes as u64 > buffer.len() {
-        return Err(GpuError::Resource(format!(
-            "a {bytes}-byte write does not fit a {}-byte buffer",
-            buffer.len()
-        )));
+/// Validate a command-buffer GPU timestamp interval in seconds and convert it to nanoseconds.
+/// Metal reports `GPUStartTime` and `GPUEndTime` as `CFTimeInterval` seconds. A zero start, a
+/// reversed interval, or a non-finite value is rejected instead of being turned into a number.
+fn gpu_interval_ns(start: f64, end: f64) -> Option<u64> {
+    if !start.is_finite() || !end.is_finite() || start <= 0.0 || end < start {
+        return None;
     }
-    let pointer = buffer
-        .contents()
-        .ok_or_else(|| GpuError::Resource("the buffer is not CPU-visible".to_owned()))?;
-    // SAFETY: the destination is a CPU-visible Metal allocation of at least `bytes`, checked
-    // above, and `values` is a contiguous slice of `T`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(values.as_ptr(), pointer.cast::<T>(), values.len());
+    let nanos = ((end - start) * 1_000_000_000.0).round();
+    if !nanos.is_finite() || nanos < 0.0 || nanos > u64::MAX as f64 {
+        return None;
     }
-    Ok(())
+    Some(nanos as u64)
+}
+
+/// Read real GPU execution time from a completed `MTLCommandBuffer` using Objective-C
+/// selectors unavailable in the pinned wrapper. Incomplete or failed buffers return `None`.
+pub(crate) fn command_buffer_gpu_time_ns(command_buffer: &metal::CommandBuffer) -> Option<u64> {
+    if command_buffer.status() != metal::MTLCommandBufferStatus::Completed {
+        return None;
+    }
+    let pointer = command_buffer.as_ptr();
+    // SAFETY: `pointer` is a live MTLCommandBuffer. GPUStartTime and GPUEndTime are CFTimeInterval
+    // (double) properties on macOS 10.15+ and are read only after successful completion.
+    let start: f64 = unsafe { msg_send![pointer, GPUStartTime] };
+    let end: f64 = unsafe { msg_send![pointer, GPUEndTime] };
+    gpu_interval_ns(start, end)
 }
 
 fn validate_texture(spec: &MetalTextureSpec) -> Result<(), GpuError> {
@@ -2574,6 +3045,71 @@ kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
             render_target: false,
             shader_write: false,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn present_texture_offscreen_draws_rgba8_with_orientation() {
+        let backend = backend();
+        let mut source = rgba8_spec();
+        source.width = 2;
+        source.height = 2;
+        source.storage = MetalResourceStorage::Shared;
+        let source = backend.allocate_texture(&source).expect("source texture");
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        source.upload_rgba8(&pixels).expect("upload source");
+        assert!(source.supports_presentation());
+        let queue = backend.create_command_queue().expect("presentation queue");
+        let frame = backend
+            .present_texture_offscreen(&queue, &source)
+            .expect("present offscreen");
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_eq!(frame.pixels, pixels);
+        assert_eq!(frame.first_pixel, [255, 0, 0, 255]);
+        assert_ne!(frame.checksum, 0);
+        let first = backend
+            .present_texture_offscreen(&queue, &source)
+            .expect("second present");
+        assert_eq!(first.checksum, frame.checksum);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn present_texture_rejects_unsupported_geometry_and_formats() {
+        let backend = backend();
+        let queue = backend.create_command_queue().expect("presentation queue");
+        let mut depth = rgba8_spec();
+        depth.pixel_format = metal::MTLPixelFormat::Depth32Float;
+        let depth = backend.allocate_texture(&depth).expect("depth texture");
+        assert!(!depth.supports_presentation());
+        assert!(matches!(
+            backend.present_texture_offscreen(&queue, &depth),
+            Err(GpuError::Resource(_))
+        ));
+        let mut array = rgba8_spec();
+        array.texture_type = MetalTextureType::D2Array;
+        array.array_length = 2;
+        let array = backend.allocate_texture(&array).expect("array texture");
+        assert!(!array.supports_presentation());
+        assert!(matches!(
+            backend.present_texture_offscreen(&queue, &array),
+            Err(GpuError::Resource(_))
+        ));
+        let mut srgb = rgba8_spec();
+        srgb.pixel_format = metal::MTLPixelFormat::RGBA8Unorm_sRGB;
+        let srgb = backend.allocate_texture(&srgb).expect("sRGB texture");
+        assert!(!srgb.supports_presentation());
+        let mut one_d = rgba8_spec();
+        one_d.texture_type = MetalTextureType::D1;
+        one_d.height = 1;
+        let one_d = backend.allocate_texture(&one_d).expect("1D texture");
+        assert!(!one_d.supports_presentation());
+        let mut mips = rgba8_spec();
+        mips.mip_levels = 2;
+        let mips = backend.allocate_texture(&mips).expect("mipmapped texture");
+        assert!(!mips.supports_presentation());
     }
 
     #[test]
@@ -2762,6 +3298,25 @@ kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
         assert_eq!(stats.source_compiles, 3);
         assert!(stats.hot_pipeline_entries <= 2);
         assert!(stats.hot_cache_evictions >= 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pressure_trim_clears_the_hot_shader_cache() {
+        let backend = backend();
+        let source = format!("{COPY_SOURCE}\n// pressure trim\n");
+        backend
+            .compile_compute_pipeline(&source, "arcane_copy")
+            .expect("hot pipeline compile");
+        let before = backend.shader_cache_stats();
+        assert_eq!(before.hot_pipeline_entries, 1);
+        assert!(before.hot_pipeline_bytes > 0);
+        let (entries, bytes) = backend.trim_hot_shader_cache_for_pressure();
+        assert_eq!(entries, 1);
+        assert_eq!(bytes, before.hot_pipeline_bytes);
+        let after = backend.shader_cache_stats();
+        assert_eq!(after.hot_pipeline_entries, 0);
+        assert_eq!(after.hot_pipeline_bytes, 0);
     }
 
     #[cfg(target_os = "macos")]
@@ -3217,17 +3772,72 @@ kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
     }
 
     #[test]
-    fn frame_stats_explicitly_report_unavailable_gpu_timestamps() {
-        const { assert!(!MetalFrameRendererStats::GPU_EXECUTION_TIMESTAMPS_AVAILABLE) };
+    fn frame_stats_report_gpu_timestamp_support() {
+        const { assert!(MetalFrameRendererStats::GPU_EXECUTION_TIMESTAMPS_AVAILABLE) };
         let stats = MetalFrameRendererStats {
             submit_ns: 4,
             wait_ns: 5,
             readback_ns: 6,
+            gpu_time_ns: 7,
+            gpu_timed_frames: 1,
             ..MetalFrameRendererStats::default()
         };
         assert_eq!(stats.submit_ns, 4);
         assert_eq!(stats.wait_ns, 5);
         assert_eq!(stats.readback_ns, 6);
+        assert_eq!(stats.gpu_time_ns, 7);
+        assert_eq!(stats.gpu_timed_frames, 1);
+    }
+
+    #[test]
+    fn gpu_interval_validation_rejects_invalid_timestamps() {
+        assert_eq!(gpu_interval_ns(10.0, 10.002), Some(2_000_000));
+        assert_eq!(gpu_interval_ns(5.0, 5.0), Some(0));
+        assert_eq!(gpu_interval_ns(0.0, 0.1), None);
+        assert_eq!(gpu_interval_ns(-1.0, 0.1), None);
+        assert_eq!(gpu_interval_ns(2.0, 1.0), None);
+        assert_eq!(gpu_interval_ns(f64::NAN, 1.0), None);
+        assert_eq!(gpu_interval_ns(1.0, f64::INFINITY), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reusable_readback_and_render_pass_stay_constant() {
+        let backend = Arc::new(backend());
+        let mut renderer =
+            MetalFrameRenderer::new(Arc::clone(&backend), 32, 32).expect("reusable renderer");
+        let vertices = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
+        let mut pixels = Vec::new();
+        let first = renderer
+            .render_into(Rgba8::BLACK, vertices, Rgba8::RED, &mut pixels)
+            .expect("first reusable frame");
+        assert!(first.status.is_completed());
+        assert_eq!(first.width, 32);
+        assert_eq!(first.draws, 1);
+        assert_eq!(
+            &pixels[4 * (16 * 32 + 16)..4 * (16 * 32 + 16) + 4],
+            &[255, 0, 0, 255]
+        );
+        let capacity_after_first = pixels.capacity();
+        let pointer_after_first = pixels.as_ptr();
+        for _ in 1..5 {
+            let info = renderer
+                .render_into(Rgba8::BLACK, vertices, Rgba8::RED, &mut pixels)
+                .expect("reused frame");
+            assert!(info.status.is_completed());
+            assert_eq!(pixels.len(), 32 * 32 * 4);
+            assert_eq!(pixels.capacity(), capacity_after_first);
+            assert_eq!(pixels.as_ptr(), pointer_after_first);
+        }
+        let stats = renderer.stats();
+        assert_eq!(stats.frames, 5);
+        assert_eq!(stats.readback_allocations, 1);
+        assert_eq!(stats.readback_reuses, 4);
+        assert_eq!(stats.readbacks, 5);
+        assert_eq!(stats.target_allocations, 1);
+        assert_eq!(stats.buffer_allocations, 2);
+        assert_eq!(stats.queue_allocations, 1);
+        assert_eq!(stats.render_pass_allocations, 1);
     }
 
     #[cfg(target_os = "macos")]

@@ -10,8 +10,99 @@ does not claim that GTA VI is playable or that Xbox services are emulated. A gen
 D3D12.X device, real buffer/texture resources, real DIRECT/COMPUTE/COPY command queues, real
 `MTLSharedEvent`-backed fences, real command allocators and command-list lifecycle objects, and
 one real GTA VI RDNA image-copy shader compiled and dispatched through Metal now exist on the
-native ARCANE path; supported command recording, title command-list submission, a title-requested
-shader path, a swap chain and a presented frame do not.
+native ARCANE path; resource-barrier and buffer-copy command-list operations now execute, and a
+single-plane `PresentX` can sample a committed render target into an offscreen Metal drawable
+(the console swap-chain equivalent), but guest draw/PSO/root-signature recording, a
+title-requested shader path, on-screen title frame delivery and a title-produced frame do not.
+
+## Command infrastructure update (2026-12-20)
+
+The D3D12.X command objects now follow the newer 38-slot Xbox console queue layout: `Signal`
+slot 16, `Wait` 17, `GetTimestampFrequency` 18, `GetClockCalibration` 19, `GetDesc` 20,
+`SuspendX` 23, `ResumeX` 24, `SignalX` 25, `CopyPageMappingsBatchX` 31, `PresentX` 32 and
+`ExecuteCommandListsX` 35 (count, list array, frame token, flags). `GetDesc` accepts the console
+hidden-return ABI `(out, this)` (returning the output pointer in RAX) as well as the desktop host
+order. The timestamp frequency and clock calibration share the host monotonic 10 MHz clock used
+by guest `QueryPerformanceCounter`; calibration returns the same instant for CPU and GPU without
+claiming queue progress. `PresentX(0, null, null)` is accepted as a blank shutdown present and
+records `PresentX(blank)`; at that point a plane-bearing `PresentX` returned `E_NOTIMPL` because
+no presentation path existed (the presentation update below implements single-plane `PresentX`). `CopyPageMappingsBatchX` and unobserved queue slots return `E_NOTIMPL` with
+their slot named in the queue error. `SuspendX` refuses later `ExecuteCommandLists`/`Signal`/
+`Wait` calls with `E_FAIL` until `ResumeX`; Metal work already committed is not paused.
+`ExecuteCommandListsX` records its frame token and flags on the queue as metadata because this
+runtime has no swap chain. The older console queue layout is not modeled.
+
+Console command allocators and lists map the DMA type `0x10` to COPY (`3`). The DMA command-list
+IID (`30bc77b9-8379-4b25-95de-b8588c42275d`) is accepted for COPY lists and refused for other
+types. Each allocator records a generation; `Reset` increments it, so submitting a closed list
+recorded against the previous generation returns `E_FAIL` with an `allocator was reset` error.
+A list `Reset` pins the target allocator's current generation and clears the recording.
+
+Queue `Signal`/`SignalX`/`Wait` count only real committed Metal command buffers in the queue's
+submission totals. A final queue `Release` is refused with `E_FAIL` while asynchronous Metal
+fence command buffers are still outstanding, so the queue and its resource-release guard stay
+alive until Metal completes the work. This update has not been re-measured on the title; typed
+guest render lowering and the presentation update below were still pending.
+
+## GPU execution update (2026-12-20)
+
+Guest command-list slots 11 `ClearState`, 15 `CopyBufferRegion`, 17 `CopyResource` and 26
+`ResourceBarrier` are now named and implemented. `D3D12CreateCommittedResource` validates its
+initial resource state and tracks the mask on each live resource. A barrier array is parsed from
+32-byte x64 records: transitions, aliasing and UAV barriers are checked for known states, live
+resources, split-flag consistency and the current tracked state; transitions update that state.
+`CopyBufferRegion` validates two live buffers, non-zero bytes, checked ranges and `COPY_DEST` /
+`COPY_SOURCE` (or `COMMON`) states. `CopyResource` does the same for whole buffers; it keeps
+texture calls as bounded unsupported diagnostics and returns `E_NOTIMPL`. Commands must be
+recorded on an open list and a list is bounded to 1024 operations.
+
+`ExecuteCommandLists` validates all lists and simulates state changes in order before mutating
+state or submitting native work. A failed validation returns an error and leaves guest state and
+Metal unchanged. Buffer copies execute as one Metal blit command buffer through
+`MetalCommandQueue::submit_buffer_copies` and are counted with the queue completion guard;
+barrier-only lists update tracked state without creating an empty Metal submission and report
+`BarriersOnly`, while empty lists still report `NoWork`.
+
+Each live buffer registers its real Metal GPU address range in the D3D12 state; overlapping
+ranges are refused and release removes the range. `D3D12ConfigureVirtualMemoryX` segment policy
+is recorded with the D3D12 state and status exposes GPU-range count/bytes and barrier/copy
+counters. In the offscreen render path, `prepare_render_commands` now writes positions and
+colours directly into shared vertex and colour buffers without temporary per-submit vectors.
+This update has not been re-measured on the title; it does not lower texture copies, draws,
+pipeline states, root signatures or descriptors.
+
+## First-frame presentation update (2026-12-20)
+
+Investigation found that console titles do not call `IDXGISwapChain` creation APIs. They render
+into committed 2D textures and present those textures as planes through
+`D3D12CommandQueuePresentX(queue, PlaneCount, pPlanes, pParams)`. A plane is described by the
+72-byte x64 `D3D12XBOX_PRESENT_PLANE_PARAMETERS` block: token, resource count and array, optional
+source rects/placement, colour space, scale filter, extended descriptors and flags. `PresentX`
+with one plane is now implemented; blank `PresentX(0, null, null)` remains accepted.
+
+`D3D12CreateCommittedResource` now validates resource flags against formats: render-target
+flags need a colour render-target format, depth-stencil flags need a depth format, a resource
+cannot be both, depth formats cannot be unordered-access, and buffers cannot be targets.
+`PresentX` additionally requires a 2D texture with one slice, one mip, one sample,
+`ALLOW_RENDER_TARGET`, a linear display format (`RGBA8Unorm`, `BGRA8Unorm`, `RGB10A2Unorm` or
+`RGBA16Float`) and tracked state `COMMON`/PRESENT. sRGB formats are refused until the pass has
+matching encode/decode. A full-frame source rect and identity destination placement
+(`{0,0,1,1}`), as used by the title, are accepted; zeroed present parameters are accepted.
+Unsupported plane shapes (second plane, multiple resources, cropped source rect, scaled or
+positioned destination, non-default colour space/filter, extended descriptors/flags,
+present flags or extended present descriptors) are refused explicitly.
+
+The successful path runs a real full-screen Metal render pass that samples the guest resource
+into a shared RGBA8 offscreen drawable, waits for completion and returns a checksum plus first
+pixel (`MetalBackend::present_texture_offscreen`). `MetalPresenter::present_texture` provides the
+same sampled draw for a window drawable. Each success increments `present_attempts`, `presents`
+and `present_planes`, records the queue submission, stores `first_present` and `last_present`
+traces (frame token, queue, resource, dimensions, format, checksum, first pixel), and prints the
+trace when `ARCANE_TRACE` is enabled. The app-level `d3d12_present_probe` creates a 16x16 guest
+RGBA8 render target, seeds a four-colour frame, calls `PresentX` through the queue vtable, and
+checks `PresentX frame=1 ... 16x16 RGBA8Unorm ... first_pixel=(255,0,0,255)`. This is a real
+presented offscreen frame from a guest render-target resource, but the real title has not been
+re-run to reach `PresentX` and no on-screen title frame is claimed.
 
 ## Part 7 command allocators and lists (2026-12-05)
 

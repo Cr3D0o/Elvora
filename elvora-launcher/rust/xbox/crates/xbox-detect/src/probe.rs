@@ -8,6 +8,7 @@
 //! One successful decode is evidence that the read-only asset path works on this package. It is
 //! not a full extraction and it is not proof that the title requested the same asset.
 
+use crate::streaming::{AssetStreamer, StreamOptions};
 use crate::{asset, carve, decode, rpf};
 use binary_reader::BinaryReader;
 use std::fmt;
@@ -166,83 +167,55 @@ pub fn probe_archive_with_budget(path: &Path, scan_budget: u64) -> Result<AssetP
     )
     .map_err(|error| format!("RPF9 carve failed: {error}"))?;
 
-    for (index, stream) in carved.streams.iter().enumerate() {
-        let kind = match stream.kind {
+    let scanned = carved.scanned;
+    let streams = carved.streams.len();
+    let limit_reached = carved.limit_reached;
+    let options = StreamOptions {
+        cache_bytes: 0,
+        max_resource_bytes: MAX_RESOURCE_BYTES,
+        workers: 1,
+        prefetch_queue: 0,
+        index_limit: 0,
+    };
+    let streamer = AssetStreamer::open_with_carve(path, carved, reader, options)
+        .map_err(|error| format!("asset streamer failed: {error}"))?;
+    for resource in streamer.resources().to_vec() {
+        let kind = match resource.kind {
             "mesh blob" => "graphics page",
             "page directory" => "meta",
             "PSIN" => "PSIN",
             "RBF0" => "RBF0",
             _ => continue,
         };
-        if stream.inflated > MAX_RESOURCE_BYTES {
+        if resource.inflated > MAX_RESOURCE_BYTES || resource.streams > MAX_CHUNKS {
             continue;
         }
-        if let Some(decoded) = decode_resource(&mut reader, &carved.streams, index, kind) {
+        let Ok(bytes) = streamer.load(resource.id) else {
+            continue;
+        };
+        if let Some(description) = describe(kind, &bytes) {
             return Ok(AssetProbe {
                 archive: path.to_path_buf(),
-                stream: stream.offset,
+                stream: resource.offset,
                 kind,
-                description: decoded.description,
-                inflated: decoded.inflated,
-                chunks: decoded.chunks,
-                scanned: carved.scanned,
-                streams: carved.streams.len(),
-                limit_reached: carved.limit_reached,
+                description,
+                inflated: bytes.len() as u64,
+                chunks: resource.streams,
+                scanned,
+                streams,
+                limit_reached,
             });
         }
     }
 
     Err(format!(
-        "no recognized asset decoded from {} stream(s) in {} compressed byte(s){}",
-        carved.streams.len(),
-        carved.scanned,
-        if carved.limit_reached {
+        "no recognized asset decoded from {streams} stream(s) in {scanned} compressed byte(s){}",
+        if limit_reached {
             " (scan bound reached)"
         } else {
             ""
         }
     ))
-}
-
-struct Decoded {
-    description: String,
-    inflated: u64,
-    chunks: usize,
-}
-
-fn decode_resource(
-    reader: &mut BinaryReader<fs::File>,
-    streams: &[carve::Stream],
-    head: usize,
-    kind: &'static str,
-) -> Option<Decoded> {
-    let mut joined = Vec::new();
-    let mut chunk = head;
-    loop {
-        let remaining = MAX_RESOURCE_BYTES.saturating_sub(joined.len() as u64);
-        if remaining == 0 {
-            return None;
-        }
-        let bytes = carve::inflate_stream(reader, streams.get(chunk)?, remaining).ok()??;
-        if bytes.is_empty() {
-            return None;
-        }
-        joined.extend_from_slice(&bytes);
-        if let Some(description) = describe(kind, &joined) {
-            return Some(Decoded {
-                description,
-                inflated: joined.len() as u64,
-                chunks: chunk - head + 1,
-            });
-        }
-        if chunk + 1 >= streams.len()
-            || !carve::continues(streams, chunk)
-            || chunk - head + 1 >= MAX_CHUNKS
-        {
-            return None;
-        }
-        chunk += 1;
-    }
 }
 
 /// Runs the existing decoder family and returns a concise fact only when it decodes.

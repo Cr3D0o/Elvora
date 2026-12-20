@@ -277,6 +277,46 @@ fn low_fps(sorted: &[f64], fraction: f64) -> f64 {
     1_000.0 / mean
 }
 
+/// Summary of one measured phase (for example CPU submit time or command-buffer GPU execution
+/// time) in milliseconds. Values must be finite and non-negative; zero-length phases are valid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhaseStats {
+    pub sample_count: usize,
+    pub mean_ms: f64,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+impl PhaseStats {
+    /// Summarize one phase series. An empty series or any non-finite/negative sample has no
+    /// summary, so bad values are never hidden inside an average.
+    pub fn from_samples_ms(samples: &[f64]) -> Option<Self> {
+        if samples.is_empty()
+            || samples
+                .iter()
+                .any(|sample| !sample.is_finite() || *sample < 0.0)
+        {
+            return None;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let count = sorted.len();
+        let mean_ms = samples.iter().sum::<f64>() / count as f64;
+        Some(Self {
+            sample_count: count,
+            mean_ms,
+            min_ms: sorted[0],
+            p50_ms: nearest_rank(&sorted, 0.50),
+            p95_ms: nearest_rank(&sorted, 0.95),
+            p99_ms: nearest_rank(&sorted, 0.99),
+            max_ms: sorted[count - 1],
+        })
+    }
+}
+
 /// One measured cause or resource observation for a diagnosis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BottleneckInputs {
@@ -732,5 +772,25 @@ mod tests {
         .diagnose();
         assert_eq!(diagnosis.kind, BottleneckKind::Unknown);
         assert!(diagnosis.confidence <= 0.1);
+    }
+
+    #[test]
+    fn phase_stats_cover_empty_invalid_and_single_samples() {
+        assert_eq!(PhaseStats::from_samples_ms(&[]), None);
+        assert_eq!(PhaseStats::from_samples_ms(&[f64::NAN]), None);
+        assert_eq!(PhaseStats::from_samples_ms(&[f64::INFINITY]), None);
+        assert_eq!(PhaseStats::from_samples_ms(&[-0.1]), None);
+        let single = PhaseStats::from_samples_ms(&[0.0]).expect("zero is a valid phase");
+        assert_eq!(single.sample_count, 1);
+        assert_eq!(single.mean_ms, 0.0);
+        assert_eq!(single.p50_ms, 0.0);
+        assert_eq!(single.max_ms, 0.0);
+        let stats = PhaseStats::from_samples_ms(&[10.0, 20.0, 30.0, 40.0, 50.0]).expect("stats");
+        assert_eq!(stats.mean_ms, 30.0);
+        assert_eq!(stats.min_ms, 10.0);
+        assert_eq!(stats.p50_ms, 30.0);
+        assert_eq!(stats.p95_ms, 50.0);
+        assert_eq!(stats.p99_ms, 50.0);
+        assert_eq!(stats.max_ms, 50.0);
     }
 }

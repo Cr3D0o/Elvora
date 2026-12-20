@@ -1,8 +1,9 @@
 //! macOS system memory-pressure notifications through libdispatch.
 //!
 //! A private serial dispatch queue owns one `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` source.
-//! The source subscribes to warning and critical transitions and invokes a user handler with
-//! the event mask. The handler runs on the dispatch queue; callers must make it thread-safe.
+//! The source subscribes to normal, warning and critical transitions and invokes a user handler
+//! with the event mask, so callers can also observe recovery to normal memory pressure. The
+//! handler runs on the dispatch queue; callers must make it thread-safe.
 //! Dropping the monitor cancels the source, drains the queue, releases the dispatch objects
 //! and then frees the handler context. No global state is kept.
 
@@ -17,7 +18,8 @@ pub const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x02;
 /// The system memory pressure condition is at the critical stage.
 pub const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x04;
 
-const SUBSCRIBED_MASK: usize = DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL;
+const PRESSURE_MASK: usize = DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL;
+const SUBSCRIBED_MASK: usize = DISPATCH_MEMORYPRESSURE_NORMAL | PRESSURE_MASK;
 
 /// Event mask delivered by a [`MemoryPressureMonitor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +42,12 @@ impl MemoryPressureEvent {
 
     /// True when the mask contains a warning or critical pressure event.
     pub const fn is_pressure(self) -> bool {
-        self.0 & SUBSCRIBED_MASK != 0
+        self.0 & PRESSURE_MASK != 0
+    }
+
+    /// True when the mask reports normal pressure without a warning or critical flag.
+    pub const fn is_normal(self) -> bool {
+        self.0 & DISPATCH_MEMORYPRESSURE_NORMAL != 0 && self.0 & PRESSURE_MASK == 0
     }
 }
 
@@ -113,8 +120,8 @@ pub struct MemoryPressureMonitor {
 unsafe impl Send for MemoryPressureMonitor {}
 
 impl MemoryPressureMonitor {
-    /// Starts a memory-pressure monitor on a private serial queue. The handler runs for warning
-    /// and critical transitions until the returned monitor is dropped.
+    /// Starts a memory-pressure monitor on a private serial queue. The handler runs for normal,
+    /// warning and critical transitions until the returned monitor is dropped.
     // `c"..."` literals need Rust 1.77; the workspace MSRV is 1.75.
     #[allow(clippy::manual_c_str_literals)]
     pub fn start(handler: impl Fn(MemoryPressureEvent) + Send + 'static) -> Result<Self, String> {
@@ -131,7 +138,7 @@ impl MemoryPressureMonitor {
             return Err("macOS could not create a memory-pressure dispatch queue".to_owned());
         }
         // SAFETY: the source type is the exported memory-pressure type, the handle is unused
-        // (zero), the mask requests warning and critical events, and the queue is live.
+        // (zero), the mask requests normal, warning and critical events, and the queue is live.
         let source = unsafe {
             dispatch_source_create(
                 &_dispatch_source_type_memorypressure,
@@ -198,6 +205,11 @@ mod tests {
         assert!(!MemoryPressureEvent::NORMAL.is_pressure());
         assert!(MemoryPressureEvent::WARN.is_pressure());
         assert!(MemoryPressureEvent::CRITICAL.is_pressure());
+        assert!(MemoryPressureEvent::NORMAL.is_normal());
+        assert!(!MemoryPressureEvent::WARN.is_normal());
+        assert!(!MemoryPressureEvent::CRITICAL.is_normal());
+        assert!(!MemoryPressureEvent::from_mask(0).is_normal());
+        assert!(!MemoryPressureEvent::from_mask(0x80).is_normal());
         let combined = MemoryPressureEvent::from_mask(
             DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN,
         );
@@ -206,6 +218,7 @@ mod tests {
             DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN
         );
         assert!(combined.is_pressure());
+        assert!(!combined.is_normal());
         assert!(!MemoryPressureEvent::from_mask(0).is_pressure());
         assert!(!MemoryPressureEvent::from_mask(0x80).is_pressure());
     }

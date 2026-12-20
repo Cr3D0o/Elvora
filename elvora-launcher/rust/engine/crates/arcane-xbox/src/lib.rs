@@ -35,6 +35,10 @@ use std::io;
 use std::path::Path;
 pub use xbox_detect::compat::{clean, CompatibilityReport};
 pub use xbox_detect::probe::{probe_package, AssetProbe, AssetProbeError};
+pub use xbox_detect::streaming::{
+    AssetBytes, AssetId, AssetStreamer, AssetTicket, ResourceInfo, StreamError, StreamOptions,
+    StreamStats,
+};
 
 #[derive(Clone, Debug)]
 pub struct Inspection {

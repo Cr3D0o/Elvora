@@ -14,7 +14,7 @@ use arcane_cpu::jit::{
 };
 use arcane_cpu::{CpuError, GuestState, Memory};
 use arcane_runtime::performance::{
-    BottleneckInputs, Diagnosis, FrameBasis, FrameStats, FrameTimeSeries,
+    BottleneckInputs, Diagnosis, FrameBasis, FrameStats, FrameTimeSeries, PhaseStats,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -63,11 +63,12 @@ pub fn run(arguments: &[String]) -> ExitCode {
 
 fn profile_usage() {
     eprintln!(
-        "usage: arcane profile frames [--frames <n>] [--width <n>] [--height <n>] [--json] [--overhead]\n       \
+        "usage: arcane profile frames [--frames <n>] [--width <n>] [--height <n>] [--json] [--overhead] [--no-readback]\n       \
          arcane profile jit [--iterations <n>] [--optimization none|basic] [--adaptive] [--json]\n       \
          arcane profile compare <before.json> <after.json> [--allow-config] [--json]\n\
          \n\
          frames: real offscreen Metal triangle loop; synthetic, not game FPS\n\
+         --no-readback: skip the per-frame CPU pixel copy; no pixel readback is timed\n\
          jit: synthetic x86-64 block through the existing JIT; not game CPU time\n\
          compare: descriptive comparison of two compatible profile reports; never a Rosetta claim"
     );
@@ -80,6 +81,7 @@ struct FrameOptions {
     height: u32,
     json: bool,
     overhead: bool,
+    no_readback: bool,
 }
 
 fn parse_frame_options(arguments: &[String]) -> Result<FrameOptions, String> {
@@ -89,6 +91,7 @@ fn parse_frame_options(arguments: &[String]) -> Result<FrameOptions, String> {
         height: 64,
         json: false,
         overhead: false,
+        no_readback: false,
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -126,6 +129,7 @@ fn parse_frame_options(arguments: &[String]) -> Result<FrameOptions, String> {
             }
             "--json" => options.json = true,
             "--overhead" => options.overhead = true,
+            "--no-readback" => options.no_readback = true,
             other => return Err(format!("frames does not take {other}")),
         }
         index += 1;
@@ -261,29 +265,69 @@ fn run_frames(options: FrameOptions) -> Result<Value, String> {
     let background = rgba(TRIANGLE_BACKGROUND);
     let colour = rgba(TRIANGLE_COLOR);
 
+    let mut readback: Vec<u8> = Vec::new();
     for _ in 0..WARMUP_FRAMES {
-        renderer
-            .render(background, TRIANGLE_VERTICES, colour)
-            .map_err(|error| format!("warm-up frame: {error}"))?;
+        if options.no_readback {
+            renderer
+                .render_without_readback(background, TRIANGLE_VERTICES, colour)
+                .map_err(|error| format!("warm-up frame: {error}"))?;
+        } else {
+            renderer
+                .render_into(background, TRIANGLE_VERTICES, colour, &mut readback)
+                .map_err(|error| format!("warm-up frame: {error}"))?;
+        }
     }
 
     let before = renderer.stats();
     let mut series = FrameTimeSeries::with_capacity(FrameBasis::SyntheticFrame, options.frames);
+    let mut gpu_samples_ms: Vec<f64> = Vec::with_capacity(options.frames);
     let measured_started = Instant::now();
     for index in 0..options.frames {
+        let before_frame = renderer.stats();
         let started = Instant::now();
-        let frame = renderer
-            .render(background, TRIANGLE_VERTICES, colour)
-            .map_err(|error| format!("measured frame {index}: {error}"))?;
-        if index == 0 {
-            let first_centre = frame.pixel(options.width / 2, options.height / 2);
-            if options.width >= 2 && options.height >= 2 && first_centre != centre {
+        if options.no_readback {
+            let status = renderer
+                .render_without_readback(background, TRIANGLE_VERTICES, colour)
+                .map_err(|error| format!("measured frame {index}: {error}"))?;
+            if !status.is_completed() {
                 return Err(format!(
-                    "reusable renderer pixel {first_centre:?} differs from reference {centre:?}"
+                    "measured frame {index} finished as {}",
+                    status.label()
                 ));
+            }
+        } else {
+            let info = renderer
+                .render_into(background, TRIANGLE_VERTICES, colour, &mut readback)
+                .map_err(|error| format!("measured frame {index}: {error}"))?;
+            if !info.status.is_completed() {
+                return Err(format!(
+                    "measured frame {index} finished as {}",
+                    info.status.label()
+                ));
+            }
+            if index == 0 {
+                let first_centre = pixel_at(
+                    &readback,
+                    info.width,
+                    info.height,
+                    options.width / 2,
+                    options.height / 2,
+                );
+                if options.width >= 2 && options.height >= 2 && first_centre != centre {
+                    return Err(format!(
+                        "reusable renderer pixel {first_centre:?} differs from reference {centre:?}"
+                    ));
+                }
             }
         }
         let frame_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let after_frame = renderer.stats();
+        if after_frame.gpu_timed_frames > before_frame.gpu_timed_frames {
+            let delta_ns = after_frame
+                .gpu_time_ns
+                .saturating_sub(before_frame.gpu_time_ns);
+            gpu_samples_ms.push(delta_ns as f64 / 1_000_000.0);
+        }
         series
             .push(frame_ms)
             .map_err(|error| format!("frame sample: {error}"))?;
@@ -300,6 +344,7 @@ fn run_frames(options: FrameOptions) -> Result<Value, String> {
             colour,
             options.frames,
             measured_wall_ns,
+            options.no_readback,
         )?)
     } else {
         None
@@ -310,36 +355,70 @@ fn run_frames(options: FrameOptions) -> Result<Value, String> {
     let readback_ns = after.readback_ns.saturating_sub(before.readback_ns) / frame_count;
     let cpu_execute_ms = (submit_ns.saturating_add(readback_ns)) as f64 / 1_000_000.0;
     let wait_share_of_frame = wait_ns as f64 / 1_000_000.0 / stats.mean_frame_ms;
-    let mut diagnosis = BottleneckInputs {
+    let gpu_timed_frames = after
+        .gpu_timed_frames
+        .saturating_sub(before.gpu_timed_frames);
+    let gpu_total_ns = after.gpu_time_ns.saturating_sub(before.gpu_time_ns);
+    let gpu_stats = PhaseStats::from_samples_ms(&gpu_samples_ms);
+    let gpu_ms_per_frame =
+        (gpu_timed_frames > 0).then(|| gpu_total_ns as f64 / gpu_timed_frames as f64 / 1_000_000.0);
+    let derived_sync_wait_ms = if gpu_timed_frames == frame_count {
+        gpu_ms_per_frame.map(|gpu_ms| (wait_ns as f64 / 1_000_000.0 - gpu_ms).max(0.0))
+    } else {
+        None
+    };
+    let diagnosis = BottleneckInputs {
         frame_ms: Some(stats.mean_frame_ms),
         cpu_translate_ms: None,
         cpu_execute_ms: Some(cpu_execute_ms),
-        gpu_ms: None,
+        gpu_ms: gpu_ms_per_frame,
         shader_compile_ms: None,
         memory_pressure: None,
-        // The wait is real, but the wrapper has no GPU timestamps. It cannot be attributed to
-        // synchronization rather than GPU execution, so it is reported as an observation only.
-        sync_wait_ms: None,
+        // Only derived when every measured frame has a GPU timestamp: wait minus GPU time.
+        sync_wait_ms: derived_sync_wait_ms,
         storage_wait_ms: None,
     }
     .diagnose();
-    diagnosis
-        .missing_metrics
-        .retain(|metric| metric != "sync_wait_ms");
 
     let mut notes = stats.reliability_notes.clone();
-    notes.push(
-        "the measured frame includes synchronous GPU wait and CPU readback; this is an offscreen probe"
-            .to_owned(),
-    );
-    notes.push(format!(
-        "completion wait is {:.1}% of the mean frame; GPU execution time is unavailable, so it is not classified as a synchronization bottleneck",
-        wait_share_of_frame * 100.0
-    ));
-    notes.push(
-        "no GPU execution timestamp, utilization counter or VRAM accounting is available"
-            .to_owned(),
-    );
+    if options.no_readback {
+        notes.push(
+            "the measured frame includes submit and synchronous GPU wait, without CPU readback; the separate one-shot reference render was checked, but the reusable renderer's pixels are not read back in this mode"
+                .to_owned(),
+        );
+    } else {
+        notes.push(
+            "the measured frame includes synchronous GPU wait and CPU readback into a reusable buffer; this is an offscreen probe"
+                .to_owned(),
+        );
+    }
+    if gpu_stats.is_some() && gpu_timed_frames == frame_count {
+        notes.push(format!(
+            "completion wait is {:.1}% of the mean frame; GPU execution time comes from completed command-buffer GPUStartTime/GPUEndTime values",
+            wait_share_of_frame * 100.0
+        ));
+        notes.push(
+            "GPU execution time is measured; utilization counters, per-pass GPU breakdown and VRAM accounting are unavailable"
+                .to_owned(),
+        );
+    } else if gpu_timed_frames > 0 {
+        notes.push(format!(
+            "{gpu_timed_frames} of {frame_count} measured frames reported valid GPU timestamps; CPU wait is not substituted for missing GPU time"
+        ));
+        notes.push(
+            "GPU execution time is partial; utilization counters and VRAM accounting are unavailable"
+                .to_owned(),
+        );
+    } else {
+        notes.push(format!(
+            "completion wait is {:.1}% of the mean frame; completed command buffers reported no valid GPUStartTime/GPUEndTime values, so GPU time stays null and is not inferred from CPU wait",
+            wait_share_of_frame * 100.0
+        ));
+        notes.push(
+            "no valid GPU execution timestamp, utilization counter or VRAM accounting is available"
+                .to_owned(),
+        );
+    }
     notes.push("no presented game frame or game workload was measured".to_owned());
     if measured_wall_ns < 5_000_000_000 {
         notes.push(
@@ -347,6 +426,15 @@ fn run_frames(options: FrameOptions) -> Result<Value, String> {
                 .to_owned(),
         );
     }
+    let gpu = match (&gpu_stats, gpu_ms_per_frame) {
+        (Some(gpu), Some(_)) => gpu_measured_json(gpu, gpu_timed_frames, frame_count),
+        _ => gpu_json("completed command buffers reported no valid GPUStartTime/GPUEndTime values"),
+    };
+    let frame_time_includes = if options.no_readback {
+        "submit and GPU completion wait; no CPU readback"
+    } else {
+        "submit, GPU completion wait, and CPU readback"
+    };
 
     Ok(json!({
         "schema_version": PROFILE_SCHEMA_VERSION,
@@ -365,14 +453,15 @@ fn run_frames(options: FrameOptions) -> Result<Value, String> {
                 "pixel_format": "RGBA8Unorm",
                 "warmup_frames": WARMUP_FRAMES,
                 "measured_frames": options.frames,
-                "readback_included": true
+                "readback_included": !options.no_readback,
+                "gpu_timestamps": "MTLCommandBuffer.GPUStartTime/GPUEndTime"
             }
         },
         "duration_ms": measured_wall_ns as f64 / 1_000_000.0,
         "sampling": {
             "basis": stats.basis.as_str(),
             "sample_count": stats.sample_count,
-            "frame_time_includes": "submit, GPU completion wait, and CPU readback",
+            "frame_time_includes": frame_time_includes,
         },
         "fps": {
             "mean": stats.mean_fps,
@@ -382,6 +471,7 @@ fn run_frames(options: FrameOptions) -> Result<Value, String> {
         },
         "frame_time": frame_stats_json(&stats),
         "cpu": {
+            "readback_enabled": !options.no_readback,
             "submit_ns_per_frame": submit_ns,
             "wait_ns_per_frame": wait_ns,
             "readback_ns_per_frame": readback_ns,
@@ -389,15 +479,18 @@ fn run_frames(options: FrameOptions) -> Result<Value, String> {
             "process_rss_mb": process_rss_mb(),
             "submit_readback_ms_per_frame": cpu_execute_ms,
         },
-        "gpu": gpu_json("metal 0.29 exposes no MTLCommandBuffer GPU timestamps; no GPU counter sampler or VRAM accounting is present"),
+        "gpu": gpu,
         "cache": {
             "render_pipeline_compiles": pipeline_compiles,
             "target_allocations": after.target_allocations,
             "buffer_allocations": after.buffer_allocations,
             "queue_allocations": after.queue_allocations,
+            "render_pass_allocations": after.render_pass_allocations,
             "submissions": after.submissions,
             "waits": after.waits,
             "readbacks": after.readbacks,
+            "readback_allocations": after.readback_allocations,
+            "readback_reuses": after.readback_reuses,
         },
         "diagnosis": diagnosis_json(&diagnosis),
         "reliability": {
@@ -416,12 +509,19 @@ fn measure_overhead(
     colour: Rgba8,
     frames: usize,
     profiled_total_ns: u64,
+    no_readback: bool,
 ) -> Result<Value, String> {
+    let mut readback: Vec<u8> = Vec::new();
     let started = Instant::now();
     for index in 0..frames {
-        renderer
-            .render(background, TRIANGLE_VERTICES, colour)
-            .map_err(|error| format!("unprofiled frame {index}: {error}"))?;
+        let result = if no_readback {
+            renderer.render_without_readback(background, TRIANGLE_VERTICES, colour)
+        } else {
+            renderer
+                .render_into(background, TRIANGLE_VERTICES, colour, &mut readback)
+                .map(|info| info.status)
+        };
+        result.map_err(|error| format!("unprofiled frame {index}: {error}"))?;
     }
     let unprofiled_total_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let delta = ((profiled_total_ns as i128 - unprofiled_total_ns as i128) / frames as i128)
@@ -433,6 +533,16 @@ fn measure_overhead(
         "signed_delta_ns_per_frame": delta,
         "note": "one paired synthetic run; timer cost can be hidden by frame-time noise"
     }))
+}
+
+#[cfg(target_os = "macos")]
+fn pixel_at(pixels: &[u8], width: u32, height: u32, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= width || y >= height {
+        return None;
+    }
+    let index = usize::try_from(y.checked_mul(width)?.checked_add(x)?).ok()? * 4;
+    let bytes = pixels.get(index..index + 4)?;
+    bytes.try_into().ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -466,7 +576,18 @@ fn print_frame_summary(report: &Value) {
             "measured"
         },
     );
-    println!("  not game FPS; no GPU timestamp or Rosetta comparison was measured");
+    println!(
+        "  gpu_execution_ns={} gpu_timed_frames={} cpu_submit_ns={} cpu_wait_ns={} cpu_readback_ns={}",
+        report["gpu"]["execution_time_ns"]
+            .as_f64()
+            .map(|value| format!("{value:.0}"))
+            .unwrap_or_else(|| "unavailable".to_owned()),
+        report["gpu"]["gpu_timed_frames"].as_u64().unwrap_or(0),
+        report["cpu"]["submit_ns_per_frame"].as_u64().unwrap_or(0),
+        report["cpu"]["wait_ns_per_frame"].as_u64().unwrap_or(0),
+        report["cpu"]["readback_ns_per_frame"].as_u64().unwrap_or(0),
+    );
+    println!("  not game FPS; no utilization counter or Rosetta comparison was measured");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1167,11 +1288,37 @@ fn host_json(device: Option<&str>, unified_memory: Option<bool>) -> Value {
 
 fn gpu_json(unavailable_reason: &str) -> Value {
     json!({
+        "available": false,
         "execution_time_ns": null,
+        "gpu_timed_frames": 0,
         "utilization_percent": null,
         "memory_bytes": null,
         "unavailable_reason": unavailable_reason,
         "timestamps_available": false,
+    })
+}
+
+fn gpu_measured_json(stats: &PhaseStats, timed_frames: u64, sample_count: u64) -> Value {
+    let mean_ns = stats.mean_ms * 1_000_000.0;
+    json!({
+        "available": true,
+        "source": "MTLCommandBuffer.GPUStartTime/GPUEndTime via Objective-C selectors",
+        "execution_time_ns": mean_ns,
+        "mean_ns": mean_ns,
+        "mean_ms": stats.mean_ms,
+        "min_ms": stats.min_ms,
+        "p50_ms": stats.p50_ms,
+        "p95_ms": stats.p95_ms,
+        "p99_ms": stats.p99_ms,
+        "max_ms": stats.max_ms,
+        "sample_count": stats.sample_count,
+        "gpu_timed_frames": timed_frames,
+        "measured_frames": sample_count,
+        "utilization_percent": null,
+        "memory_bytes": null,
+        "timestamps_available": true,
+        "unavailable_reason": null,
+        "note": "command-buffer GPU execution time only; no utilization, per-pass breakdown or VRAM accounting",
     })
 }
 
@@ -1260,6 +1407,7 @@ mod tests {
         assert_eq!(defaults.height, 64);
         assert!(!defaults.json);
         assert!(!defaults.overhead);
+        assert!(!defaults.no_readback);
         let parsed = parse_frame_options(&[
             "--frames".to_owned(),
             "20".to_owned(),
@@ -1269,6 +1417,7 @@ mod tests {
             "72".to_owned(),
             "--json".to_owned(),
             "--overhead".to_owned(),
+            "--no-readback".to_owned(),
         ])
         .expect("parsed");
         assert_eq!(parsed.frames, 20);
@@ -1276,6 +1425,7 @@ mod tests {
         assert_eq!(parsed.height, 72);
         assert!(parsed.json);
         assert!(parsed.overhead);
+        assert!(parsed.no_readback);
         assert!(parse_frame_options(&["--frames".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_frame_options(&["--height".to_owned(), "16385".to_owned()]).is_err());
         assert!(parse_frame_options(&["--wat".to_owned()]).is_err());
@@ -1317,7 +1467,34 @@ mod tests {
         assert!(gpu["utilization_percent"].is_null());
         assert!(gpu["memory_bytes"].is_null());
         assert_eq!(gpu["timestamps_available"], false);
+        assert_eq!(gpu["gpu_timed_frames"], 0);
         assert!(gpu["unavailable_reason"].as_str().is_some());
+    }
+
+    #[test]
+    fn measured_gpu_timing_reports_separate_execution_stats() {
+        let stats = PhaseStats::from_samples_ms(&[0.2, 0.4, 0.6]).expect("phase stats");
+        let gpu = gpu_measured_json(&stats, 3, 3);
+        assert_eq!(gpu["available"], true);
+        assert_eq!(gpu["timestamps_available"], true);
+        assert_eq!(gpu["gpu_timed_frames"], 3);
+        assert_eq!(gpu["sample_count"], 3);
+        let close = |key: &str, expected: f64| {
+            let value = gpu[key].as_f64().expect("numeric GPU field");
+            assert!(
+                (value - expected).abs() < 1e-12,
+                "{key}: {value} != {expected}"
+            );
+        };
+        close("mean_ms", 0.4);
+        close("p50_ms", 0.4);
+        close("p95_ms", 0.6);
+        close("max_ms", 0.6);
+        assert!(gpu["execution_time_ns"]
+            .as_f64()
+            .is_some_and(|ns| (ns - 400_000.0).abs() < 0.5));
+        assert!(gpu["unavailable_reason"].is_null());
+        assert!(gpu["utilization_percent"].is_null());
     }
 
     #[test]

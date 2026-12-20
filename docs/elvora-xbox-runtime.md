@@ -144,7 +144,7 @@ protections are enforced by the arena rather than assumed.
 | --- | --- | --- |
 | `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
 | `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics; `XMemAllocatePhysicalPages`/`XMemFreePhysicalPages` sections with real 64 KiB guest backing and frame numbers; default `XMemAlloc`/`XMemFree` are explicit zero-attribute partials | guest mapping/aliasing of physical pages (`XMemMapPhysicalPages`, `XMemTransferMemory`), GPU-memory and hooks, tools-memory and title-budget APIs |
-| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; genuine Metal-backed device, buffers/textures, DIRECT/COMPUTE/COPY command queues, and `MTLSharedEvent`-backed fences with queue signal/wait and guest event notification; command-allocator and command-list lifecycles; a translated clear/draw display list with a reusable one-to-three-target offscreen Metal ring; a soft working-set budget from Metal's recommended working-set size with a bounded exact-match LRU cache of drained, unmapped resources, and macOS system memory-pressure handling that clears that idle cache on `WARN`/`CRITICAL`; unsupported graphics exports return a structured refusal | typed guest command-list render lowering, drawable swap chains/presenter, root signatures, VRAM/host spill |
+| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; genuine Metal-backed device, buffers/textures, DIRECT/COMPUTE/COPY command queues, and `MTLSharedEvent`-backed fences with queue signal/wait and guest event notification; the 38-slot newer Xbox console queue table (older console layouts are not modeled) with `SuspendX`/`ResumeX` refusing later submissions until resume, `SignalX`, host-clock timestamp/calibration queries, blank `PresentX(0, null, null)`, single-plane `PresentX` presentation of a committed render target through a real full-screen Metal sampling pass into an offscreen RGBA8 drawable with format/state validation and a first-present trace, and `ExecuteCommandListsX`; console DMA type `0x10` normalized to COPY for allocators/lists and the DMA list IID accepted on COPY lists; allocator generation checks that reject closed lists after an allocator `Reset`; command-list lifecycles and reference guards; command-list slots 11 `ClearState`, 15 `CopyBufferRegion`, 17 `CopyResource` (buffers only) and 26 `ResourceBarrier`; initial resource-state validation and per-resource `D3D12_RESOURCE_STATES` tracking; ordered barrier, buffer-copy and whole-buffer-copy operations executed through Metal in one batched blit command buffer; validation before native submission so a failed list leaves guest state unchanged; state-only barrier lists execute without an empty Metal submission; a live Metal GPU-address range registry covering each buffer until release; `D3D12ConfigureVirtualMemoryX` segment policy recorded on the D3D12 state; a translated clear/draw display list with a reusable one-to-three-target offscreen Metal ring; a soft working-set budget from Metal's recommended working-set size with a bounded exact-match LRU cache of drained, unmapped resources, and macOS system memory-pressure handling that clears that idle cache on `WARN`/`CRITICAL`; unsupported graphics exports return a structured refusal | typed guest draw/PSO/root-signature/descriptor lowering, texture `CopyResource` lowering, on-screen window delivery from guest `PresentX`, multi-resource or two-plane `PresentX`, cropped/scaled/placed planes, sRGB presentation formats, non-default colour spaces/scale filters/extended descriptors, physical page mapping batches, VRAM/host spill |
 
 `xgameruntime.dll` also implements the six API-impl resolver exports, an `XThreadingImpl` COM
 object and the task-queue lifecycle; `XNetworkingImpl` is refused with the documented
@@ -167,6 +167,29 @@ boundary, an allocation past it is `OutOfMemory`, and the region's protection is
 space records. `HeapStats` reports free fragments, largest free run, peak use, requests and
 failures. The detached `xbox-map` path still uses the conventional base `0x7f00_0000_0000`.
 
+### Asset streaming and decompression (`xbox-detect::streaming`)
+
+RPF9 asset loading now has a demand-driven asynchronous path. `AssetStreamer::open` validates the header and
+carves the stream index once. Carving inflates each stream transiently to measure and classify it, then discards
+the decoded bytes; no resource is decoded again until it is requested. `request` returns a ticket for a background
+worker, `load` waits for one resource, and `prefetch` queues low-priority jobs behind demand requests. A bounded
+worker pool inflates different resources in parallel, while repeated or concurrent requests for the same resource
+share one decode. Completed resources enter a byte-bounded LRU cache and are returned as shared `Arc<Vec<u8>>`
+handles, so cache hits and coalesced waiters do not copy bytes. Oversized resources are refused by a configurable
+bound; assets larger than the cache budget are delivered but not cached. `StreamStats` reports hits, misses,
+coalesced requests, evictions, bypasses, cached bytes and inflated bytes.
+
+Decompression no longer copies compressed bytes into a temporary buffer: `carve::inflate_stream_into` reads an
+indexed stream straight from the archive in buffered steps and appends into pre-sized output, and rejects truncated
+streams without a zlib end marker. The probe's resource load, `inflate_run` and continuation joins use this path,
+so they avoid per-chunk temporary allocations and copies. `probe_archive`/`probe_package` (the path behind the
+native-start `I ASSET` diagnostic) now load recognized candidate resources through `AssetStreamer`. The new
+`xbox-assets` CLI exposes the streamer (`--asset`, `--offset`, `--prefetch`, `--repeat`, `--workers`,
+`--cache-bytes`, `--limit`) for diagnosing real archives; `arcane-xbox` re-exports the streamer types. The
+synthetic tests cover demand-only inflation, shared cache hits, prefetch/demand deduplication, LRU eviction,
+oversized bypass, resource bounds, polling tickets, decode failures, truncation rejection, shutdown and index
+limits. The title's own guest asset reads are still not routed through it.
+
 ## 4. D3D12.X command lowering, RDNA shader path and Metal status (`arcane-xbox::graphics`)
 
 Implemented and tested:
@@ -175,13 +198,15 @@ Implemented and tested:
   so a translated stream produces real CPU pixels (`lower` is covered by a rasterisation test).
   This is not a guest D3D12 command stream. The separate D3D12.X device path now has a real Metal
   buffer/texture backend, real DIRECT/COMPUTE/COPY command queues, real Metal fences and a real
-  compute pipeline created from a translated GTA VI shader; typed guest command-list execution
-  remains outside the current part.
+  compute pipeline created from a translated GTA VI shader. Guest command lists execute
+  resource barriers and Metal-backed buffer copies; typed guest draw/PSO/root-signature lowering
+  remains outside this part.
 * On macOS the same translated list lowers through `graphics::lower_metal` to an ordered Metal
   display list. `MetalRenderCommand` carries clears and triangle draws in list order; the
   renderer converts pixel-space vertices to clip space and submits one native command buffer on
   one cached pipeline and command queue. Each target has its own reusable shared vertex and
-  colour buffers. `MetalFrameRenderer::new_swapchain` creates a ring of two or three RGBA8
+  colour buffers; render preparation writes positions and colours directly into those shared
+  buffers after a capacity check, with no temporary per-submission `Vec` allocations. `MetalFrameRenderer::new_swapchain` creates a ring of two or three RGBA8
   targets, so several display lists can be in flight without overwriting a target or its
   buffers; a target is reused only after its frame completes. A clear uses Metal's `Clear` load
   action, and a later draw without a clear uses `Load`, so overlap and target persistence follow
@@ -249,6 +274,21 @@ and limits are in [`elvora-gpu-residency.md`](elvora-gpu-residency.md).
   in the Part 6 release notes, and the `S SHADER` report includes the optimizer metrics.
 * A scalar shader IR still emits Metal Shading Language text for the software path; its test
   checks structure, not compilation.
+* The console presentation path is implemented without an `IDXGISwapChain`: Xbox titles render
+  into committed 2D render-target resources and present them as `PresentX` planes. The runtime
+  parses the x64 `D3D12XBOX_PRESENT_PLANE_PARAMETERS` block (72 bytes), validates the plane and
+  resource (2D, one slice, one mip, single-sample, `ALLOW_RENDER_TARGET`, linear display colour
+  format, tracked state `COMMON`/PRESENT), accepts the title's full-frame source rect and
+  identity `{0,0,1,1}` destination placement plus zeroed present parameters, and samples the
+  resource directly in a full-screen Metal pass
+  into a shared RGBA8 offscreen drawable (`MetalBackend::present_texture_offscreen`).
+  `MetalPresenter::present_texture` gives the same drawable path for a windowed presenter. Status
+  records `present_attempts`, `presents`, `present_planes`, `last_present_error`, and
+  `first_present`/`last_present` traces naming queue, resource, frame token, dimensions, format,
+  checksum and first pixel. `arcane-xbox`'s `d3d12_present_probe` creates a 16x16 guest render
+  target, seeds a four-colour frame, calls `PresentX` through the guest queue, and checks the
+  traced first pixel. Resource creation now rejects render-target/depth flags on incompatible
+  formats and buffers before Metal allocation.
 * A real Metal render pass now exists: `MetalBackend::render_triangle` wraps a clear and one
   triangle into `MetalBackend::render_commands`, reuses one cached inline vertex/fragment
   pipeline, waits for the command buffer and reads every pixel back. `arcane gpu-triangle`
@@ -545,9 +585,11 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 4. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
 5. `d3d12_xs` has a genuine device, real buffer/texture creation and five live DIRECT/COMPUTE
    queues and fences in the current title run. Command-allocator and command-list lifecycles
-   exist and the translated clear/draw list now has an offscreen Metal display-list ring, but
-   typed guest render-command lowering, root signatures/pipelines and a drawable presenter
-   connection are missing, so no frame is ever produced by the title.
+   exist, guest command lists execute resource barriers and batched Metal buffer copies, and the
+   translated clear/draw list now has an offscreen Metal display-list ring, and single-plane
+   `PresentX` samples a guest render target into an offscreen Metal drawable with a first-present
+   trace; typed guest render-command lowering, root signatures/pipelines and on-screen presenter
+   delivery are still missing, so the title itself has not produced a frame.
 6. One real GTA VI image-copy operation group is decoded and dispatched, but general RDNA
    decoding and title resource/root binding do not exist, so no title-requested shader path is
    available yet.
@@ -561,10 +603,10 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
    this is the main path to reducing the 428 unresolved imports (plus 4 partial).
 3. Add real DirectStorage queue/completion semantics behind the existing factory and staging path.
 4. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
-5. Connect the offscreen Metal display-list/swap-chain ring (`graphics::lower_metal`,
-   `MetalFrameRenderer::new_swapchain`) to guest D3D12 command recording, root signatures and the
-   translated pipeline, and add the first verified guest render command and drawable presenter
-   path.
+5. Extend guest command execution from barriers, buffer copies and `PresentX` frames to
+   draw/PSO/root-signature recording; connect the offscreen Metal display-list ring
+   (`graphics::lower_metal`, `MetalFrameRenderer::new_swapchain`) and the guest `PresentX`
+   texture to `MetalPresenter::present_texture` for on-screen window delivery.
 6. Extend the image-copy path with the next RDNA instruction group needed by a title-requested
    shader, using an authoritative ISA reference; then bind guest descriptors and root signatures.
 7. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the

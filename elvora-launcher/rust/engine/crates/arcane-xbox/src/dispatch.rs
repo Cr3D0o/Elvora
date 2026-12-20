@@ -297,6 +297,17 @@ impl HostCall for GdkImport {
                 gdk.note_command_list_unsupported(slot);
             }
         }
+        if gdk::normalize_module(&self.module) == "d3d12_xs"
+            && self.function == "D3D12CommandQueueUnsupported"
+        {
+            let slot = gdk::d3d12_queue_slot(token);
+            if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                eprintln!("[D3D12] unverified queue vtable slot {slot} token=0x{token:x}");
+            }
+            if let Ok(mut gdk) = self.gdk.lock() {
+                gdk.note_queue_unsupported(slot);
+            }
+        }
         let count = argument_count(&self.module, &self.function);
         let mut arguments = [0_u64; 8];
         for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {
@@ -3889,6 +3900,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn console_queue_execute_x_reads_its_fifth_stack_argument() {
+        let count = argument_count("d3d12_xs.dll", "D3D12CommandQueueExecuteCommandListsX");
+        assert_eq!(count, 5);
+        assert_eq!(
+            argument_count("d3d12_xs.dll", "D3D12CommandQueueSignalX"),
+            4
+        );
+        assert_eq!(
+            argument_count("d3d12_xs.dll", "D3D12CommandQueueGetDesc"),
+            2
+        );
+        assert_eq!(
+            argument_count("d3d12_xs.dll", "D3D12CommandQueueSuspendX"),
+            2
+        );
+        let mut memory = Bytes(vec![0_u8; 0x100]);
+        let mut state = GuestState::at(0x1000);
+        state.registers[1] = 0x80;
+        state.registers[2] = 1;
+        state.registers[8] = 0x40;
+        state.registers[9] = 0x1234;
+        state.registers[GuestState::RSP] = 0x80;
+        memory.0[0x80 + SHADOW_SPACE as usize..0x80 + SHADOW_SPACE as usize + 8]
+            .copy_from_slice(&3_u64.to_le_bytes());
+        let read: Vec<u64> = (0..count)
+            .map(|index| read_argument(&memory, &state, index).expect("argument"))
+            .collect();
+        assert_eq!(read, [0x80, 1, 0x40, 0x1234, 3][..count]);
+    }
+
+    #[test]
     fn arguments_come_from_the_first_four_registers() {
         let mut memory = Bytes(vec![0_u8; 0x100]);
         let mut state = GuestState::at(0x1000);
@@ -4735,6 +4778,32 @@ mod tests {
                 .pending_command_list_unsupported_slot(),
             None,
             "a fallback call with no live list must not leave a stale slot pending"
+        );
+    }
+
+    #[test]
+    fn an_unobserved_queue_slot_is_resolved_from_its_token() {
+        assert_eq!(
+            gdk::d3d12_queue_slot(gdk::d3d12_queue_token(14)),
+            14,
+            "dispatch resolves the console queue slot from the token"
+        );
+        let gdk = Arc::new(Mutex::new(Gdk::new(0x1234_5678, 0x1_0000, 0x4_0000)));
+        let mut handler = GdkImport {
+            module: "d3d12_xs.dll".to_owned(),
+            function: "D3D12CommandQueueUnsupported".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        let mut state = GuestState::at(0x1000);
+        let mut memory = Bytes(vec![0_u8; 0x10_0000]);
+        gdk.lock().expect("gdk").note_queue_unsupported(14);
+        let _ = handler.call_with_memory(gdk::d3d12_queue_token(14), &mut state, &mut memory);
+        assert_eq!(
+            gdk.lock().expect("gdk").pending_queue_unsupported_slot(),
+            None,
+            "a fallback call with no live queue must not leave a stale slot pending"
         );
     }
 

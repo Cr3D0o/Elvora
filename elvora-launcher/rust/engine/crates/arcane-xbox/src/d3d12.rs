@@ -18,7 +18,7 @@ use arcane_platform::memory_pressure::MemoryPressureMonitor;
 use arcane_platform::residency::{
     Kept, KeptCache, ResidencyManager, ResidencyPolicy, ResidencyStats, IDLE_TIMEOUT,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// `ID3D12Device11`, the interface GTA VI requests at the observed creation call.
@@ -94,39 +94,52 @@ pub(crate) fn is_fence_method(function: &str) -> bool {
 /// still backed by a local `MTLSharedEvent`; no cross-process handle is fabricated.
 pub(crate) const FENCE_FLAG_SHARED: u32 = 0x1;
 
-/// The desktop `ID3D12CommandQueue` table has nineteen entries through `GetDesc`.
-pub(crate) const QUEUE_SLOT_COUNT: usize = 19;
-pub(crate) const QUEUE_METHODS: [&str; QUEUE_SLOT_COUNT] = [
-    "D3D12CommandQueueQueryInterface",
-    "D3D12CommandQueueAddRef",
-    "D3D12CommandQueueRelease",
-    "D3D12CommandQueueSetPrivateData",
-    "D3D12CommandQueueSetPrivateDataInterface",
-    "D3D12CommandQueueGetPrivateData",
-    "D3D12CommandQueueSetName",
-    "D3D12CommandQueueGetDevice",
-    "D3D12CommandQueueUpdateTileMappings",
-    "D3D12CommandQueueCopyTileMappings",
-    "D3D12CommandQueueExecuteCommandLists",
-    "D3D12CommandQueueSetMarker",
-    "D3D12CommandQueueBeginEvent",
-    "D3D12CommandQueueEndEvent",
-    "D3D12CommandQueueSignal",
-    "D3D12CommandQueueWait",
-    "D3D12CommandQueueGetTimestampFrequency",
-    "D3D12CommandQueueGetClockCalibration",
-    "D3D12CommandQueueGetDesc",
-];
+/// The newer Xbox console `ID3D12CommandQueue` table has 38 entries. Slots 0 to 13 keep the
+/// desktop order (with the canonical COM private-data order). The console adds two methods
+/// before `Signal`, so `Signal` is slot 16, `Wait` 17, the clock methods 18/19 and `GetDesc` 20.
+/// The extension methods observed in the newer layout are `SuspendX` 23, `ResumeX` 24,
+/// `SignalX` 25, `CopyPageMappingsBatchX` 31, `PresentX` 32 and `ExecuteCommandListsX` 35.
+pub(crate) const QUEUE_SLOT_COUNT: usize = 38;
+pub(crate) const QUEUE_METHODS: [&str; QUEUE_SLOT_COUNT] = {
+    let mut methods = ["D3D12CommandQueueUnsupported"; QUEUE_SLOT_COUNT];
+    methods[0] = "D3D12CommandQueueQueryInterface";
+    methods[1] = "D3D12CommandQueueAddRef";
+    methods[2] = "D3D12CommandQueueRelease";
+    methods[3] = "D3D12CommandQueueGetPrivateData";
+    methods[4] = "D3D12CommandQueueSetPrivateData";
+    methods[5] = "D3D12CommandQueueSetPrivateDataInterface";
+    methods[6] = "D3D12CommandQueueSetName";
+    methods[7] = "D3D12CommandQueueGetDevice";
+    methods[8] = "D3D12CommandQueueUpdateTileMappings";
+    methods[9] = "D3D12CommandQueueCopyTileMappings";
+    methods[10] = "D3D12CommandQueueExecuteCommandLists";
+    methods[11] = "D3D12CommandQueueSetMarker";
+    methods[12] = "D3D12CommandQueueBeginEvent";
+    methods[13] = "D3D12CommandQueueEndEvent";
+    methods[16] = "D3D12CommandQueueSignal";
+    methods[17] = "D3D12CommandQueueWait";
+    methods[18] = "D3D12CommandQueueGetTimestampFrequency";
+    methods[19] = "D3D12CommandQueueGetClockCalibration";
+    methods[20] = "D3D12CommandQueueGetDesc";
+    methods[23] = "D3D12CommandQueueSuspendX";
+    methods[24] = "D3D12CommandQueueResumeX";
+    methods[25] = "D3D12CommandQueueSignalX";
+    methods[31] = "D3D12CommandQueueCopyPageMappingsBatchX";
+    methods[32] = "D3D12CommandQueuePresentX";
+    methods[35] = "D3D12CommandQueueExecuteCommandListsX";
+    methods
+};
 
 pub(crate) fn queue_argument_count(function: &str) -> Option<usize> {
     Some(match function {
         "D3D12CommandQueueQueryInterface" => 3,
-        "D3D12CommandQueueAddRef" | "D3D12CommandQueueRelease" => 1,
+        "D3D12CommandQueueAddRef" | "D3D12CommandQueueRelease" | "D3D12CommandQueueResumeX" => 1,
         "D3D12CommandQueueSetPrivateData" | "D3D12CommandQueueGetPrivateData" => 4,
         "D3D12CommandQueueSetPrivateDataInterface" => 3,
         "D3D12CommandQueueSetName"
         | "D3D12CommandQueueGetDesc"
-        | "D3D12CommandQueueGetTimestampFrequency" => 2,
+        | "D3D12CommandQueueGetTimestampFrequency"
+        | "D3D12CommandQueueSuspendX" => 2,
         "D3D12CommandQueueGetDevice" => 3,
         "D3D12CommandQueueExecuteCommandLists" => 3,
         "D3D12CommandQueueUpdateTileMappings" => 9,
@@ -137,6 +150,10 @@ pub(crate) fn queue_argument_count(function: &str) -> Option<usize> {
         | "D3D12CommandQueueWait"
         | "D3D12CommandQueueGetClockCalibration" => 3,
         "D3D12CommandQueueEndEvent" => 1,
+        "D3D12CommandQueuePresentX" => 4,
+        "D3D12CommandQueueSignalX" => 4,
+        "D3D12CommandQueueExecuteCommandListsX" => 5,
+        "D3D12CommandQueueCopyPageMappingsBatchX" | "D3D12CommandQueueUnsupported" => 8,
         _ => return None,
     })
 }
@@ -163,6 +180,204 @@ pub(crate) const ID3D12_COMMAND_LIST_X: [u8; 16] = [
 pub(crate) const ID3D12_GRAPHICS_COMMAND_LIST: [u8; 16] = [
     0x0f, 0x0d, 0x16, 0x5b, 0x1b, 0xac, 0x85, 0x41, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55,
 ];
+
+/// The console DMA command-list IID (`30bc77b9-8379-4b25-95de-b8588c42275d`). XCL maps this
+/// interface to the graphics-list object while creating a COPY-type (console type `0x10`) list,
+/// so only COPY lists accept it here.
+pub(crate) const ID3D12_DMA_COMMAND_LIST: [u8; 16] = [
+    0xb9, 0x77, 0xbc, 0x30, 0x79, 0x83, 0x25, 0x4b, 0x95, 0xde, 0xb8, 0x58, 0x8c, 0x42, 0x27, 0x5d,
+];
+
+/// The published console DMA command-list type. Console allocators, queues and lists map it to
+/// the canonical COPY type (`3`); the guest sees COPY from `GetType` and in queue descriptors.
+pub(crate) const XBOX_COMMAND_LIST_TYPE_DMA: u32 = 0x10;
+
+pub(crate) fn normalize_command_list_type(list_type: u32) -> u32 {
+    if list_type == XBOX_COMMAND_LIST_TYPE_DMA {
+        3
+    } else {
+        list_type
+    }
+}
+
+/// Published `D3D12_RESOURCE_STATES` bits. The runtime tracks the guest-visible state mask so
+/// barriers and copy commands can be validated; Metal performs its own dependency tracking, so
+/// the tracked state is validation and diagnostics rather than a native Metal transition.
+pub(crate) const RESOURCE_STATE_COMMON: u32 = 0;
+pub(crate) const RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
+pub(crate) const RESOURCE_STATE_INDEX_BUFFER: u32 = 0x2;
+pub(crate) const RESOURCE_STATE_RENDER_TARGET: u32 = 0x4;
+pub(crate) const RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
+pub(crate) const RESOURCE_STATE_DEPTH_WRITE: u32 = 0x10;
+pub(crate) const RESOURCE_STATE_DEPTH_READ: u32 = 0x20;
+pub(crate) const RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+pub(crate) const RESOURCE_STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+pub(crate) const RESOURCE_STATE_STREAM_OUT: u32 = 0x100;
+pub(crate) const RESOURCE_STATE_INDIRECT_ARGUMENT: u32 = 0x200;
+pub(crate) const RESOURCE_STATE_COPY_DEST: u32 = 0x400;
+pub(crate) const RESOURCE_STATE_COPY_SOURCE: u32 = 0x800;
+pub(crate) const RESOURCE_STATE_RESOLVE_DEST: u32 = 0x1000;
+pub(crate) const RESOURCE_STATE_RESOLVE_SOURCE: u32 = 0x2000;
+pub(crate) const RESOURCE_STATE_VIDEO_DECODE_READ: u32 = 0x1_0000;
+pub(crate) const RESOURCE_STATE_VIDEO_DECODE_WRITE: u32 = 0x2_0000;
+pub(crate) const RESOURCE_STATE_VIDEO_PROCESS_READ: u32 = 0x4_0000;
+pub(crate) const RESOURCE_STATE_VIDEO_PROCESS_WRITE: u32 = 0x8_0000;
+pub(crate) const RESOURCE_STATE_VIDEO_ENCODE_READ: u32 = 0x20_0000;
+pub(crate) const RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x40_0000;
+pub(crate) const RESOURCE_STATE_VIDEO_ENCODE_WRITE: u32 = 0x80_0000;
+pub(crate) const RESOURCE_STATE_SHADING_RATE_SOURCE: u32 = 0x100_0000;
+/// Every non-reserved state bit defined by the published enum, including video states.
+pub(crate) const RESOURCE_STATE_KNOWN_MASK: u32 = RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+    | RESOURCE_STATE_INDEX_BUFFER
+    | RESOURCE_STATE_RENDER_TARGET
+    | RESOURCE_STATE_UNORDERED_ACCESS
+    | RESOURCE_STATE_DEPTH_WRITE
+    | RESOURCE_STATE_DEPTH_READ
+    | RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    | RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+    | RESOURCE_STATE_STREAM_OUT
+    | RESOURCE_STATE_INDIRECT_ARGUMENT
+    | RESOURCE_STATE_COPY_DEST
+    | RESOURCE_STATE_COPY_SOURCE
+    | RESOURCE_STATE_RESOLVE_DEST
+    | RESOURCE_STATE_RESOLVE_SOURCE
+    | RESOURCE_STATE_VIDEO_DECODE_READ
+    | RESOURCE_STATE_VIDEO_DECODE_WRITE
+    | RESOURCE_STATE_VIDEO_PROCESS_READ
+    | RESOURCE_STATE_VIDEO_PROCESS_WRITE
+    | RESOURCE_STATE_VIDEO_ENCODE_READ
+    | RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    | RESOURCE_STATE_VIDEO_ENCODE_WRITE
+    | RESOURCE_STATE_SHADING_RATE_SOURCE;
+
+pub(crate) fn resource_state_is_valid(state: u32) -> bool {
+    state & !RESOURCE_STATE_KNOWN_MASK == 0
+}
+
+/// Buffers cannot be render targets, depth targets or resolve targets.
+pub(crate) fn buffer_state_is_valid(state: u32) -> bool {
+    resource_state_is_valid(state)
+        && state
+            & (RESOURCE_STATE_RENDER_TARGET
+                | RESOURCE_STATE_DEPTH_WRITE
+                | RESOURCE_STATE_DEPTH_READ
+                | RESOURCE_STATE_RESOLVE_DEST
+                | RESOURCE_STATE_RESOLVE_SOURCE)
+            == 0
+        && state & 0x00f8_0000 == 0
+}
+
+/// One `D3D12_RESOURCE_BARRIER` is 32 bytes on x64: type and flags, then a 24-byte union.
+pub(crate) const RESOURCE_BARRIER_BYTES: usize = 32;
+pub(crate) const RESOURCE_BARRIER_TYPE_TRANSITION: u32 = 0;
+pub(crate) const RESOURCE_BARRIER_TYPE_ALIASING: u32 = 1;
+pub(crate) const RESOURCE_BARRIER_TYPE_UAV: u32 = 2;
+pub(crate) const RESOURCE_BARRIER_FLAG_BEGIN_ONLY: u32 = 0x1;
+pub(crate) const RESOURCE_BARRIER_FLAG_END_ONLY: u32 = 0x2;
+pub(crate) const XBOX_RESOURCE_BARRIER_FLAG_PREVENT_PIPELINE_FLUSH: u32 = 0x1_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResourceBarrier {
+    Transition {
+        resource: u64,
+        subresource: u32,
+        before: u32,
+        after: u32,
+        flags: u32,
+    },
+    Aliasing {
+        before: u64,
+        after: u64,
+    },
+    Uav {
+        resource: u64,
+    },
+}
+
+impl ResourceBarrier {
+    pub(crate) fn parse(bytes: &[u8; RESOURCE_BARRIER_BYTES]) -> Result<Self, &'static str> {
+        let kind = u32::from_le_bytes(bytes[0..4].try_into().expect("barrier type"));
+        let raw_flags = u32::from_le_bytes(bytes[4..8].try_into().expect("barrier flags"));
+        if raw_flags
+            & !(RESOURCE_BARRIER_FLAG_BEGIN_ONLY
+                | RESOURCE_BARRIER_FLAG_END_ONLY
+                | XBOX_RESOURCE_BARRIER_FLAG_PREVENT_PIPELINE_FLUSH)
+            != 0
+        {
+            return Err("barrier flags contain an unknown bit");
+        }
+        let flags = raw_flags & (RESOURCE_BARRIER_FLAG_BEGIN_ONLY | RESOURCE_BARRIER_FLAG_END_ONLY);
+        match kind {
+            RESOURCE_BARRIER_TYPE_TRANSITION => {
+                let resource = u64::from_le_bytes(bytes[8..16].try_into().expect("resource"));
+                let subresource =
+                    u32::from_le_bytes(bytes[16..20].try_into().expect("subresource"));
+                let before = u32::from_le_bytes(bytes[20..24].try_into().expect("state before"));
+                let after = u32::from_le_bytes(bytes[24..28].try_into().expect("state after"));
+                if resource == 0 {
+                    return Err("transition barrier has no resource");
+                }
+                if !resource_state_is_valid(before) || !resource_state_is_valid(after) {
+                    return Err("transition barrier names an unknown resource state");
+                }
+                if flags == (RESOURCE_BARRIER_FLAG_BEGIN_ONLY | RESOURCE_BARRIER_FLAG_END_ONLY) {
+                    return Err("transition barrier cannot be both begin-only and end-only");
+                }
+                Ok(Self::Transition {
+                    resource,
+                    subresource,
+                    before,
+                    after,
+                    flags,
+                })
+            }
+            RESOURCE_BARRIER_TYPE_ALIASING => {
+                if flags != 0 {
+                    return Err("split barrier flags require a transition barrier");
+                }
+                let before = u64::from_le_bytes(bytes[8..16].try_into().expect("before"));
+                let after = u64::from_le_bytes(bytes[16..24].try_into().expect("after"));
+                if before == 0 && after == 0 {
+                    return Err("aliasing barrier names neither resource");
+                }
+                Ok(Self::Aliasing { before, after })
+            }
+            RESOURCE_BARRIER_TYPE_UAV => {
+                if flags != 0 {
+                    return Err("split barrier flags require a transition barrier");
+                }
+                let resource = u64::from_le_bytes(bytes[8..16].try_into().expect("resource"));
+                Ok(Self::Uav { resource })
+            }
+            _ => Err("barrier type is not a published D3D12 resource barrier type"),
+        }
+    }
+}
+
+/// One validated command-list operation that can execute on the Metal queue. Commands that
+/// need an unmodeled pipeline or descriptor binding stay in the unsupported diagnostic list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandOp {
+    Barrier(ResourceBarrier),
+    CopyBufferRegion {
+        destination: u64,
+        destination_offset: u64,
+        source: u64,
+        source_offset: u64,
+        bytes: u64,
+    },
+    CopyResource {
+        destination: u64,
+        source: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GpuRange {
+    end: u64,
+    storage: u64,
+    bytes: u64,
+}
 
 /// The canonical `ID3D12CommandAllocator` table. The inherited object methods use the
 /// DirectX-Headers order: `GetPrivateData`, `SetPrivateData`, `SetPrivateDataInterface`,
@@ -215,6 +430,12 @@ pub(crate) const COMMAND_LIST_METHODS: [&str; COMMAND_LIST_SLOT_COUNT] = {
     methods[8] = "D3D12CommandListGetType";
     methods[9] = "D3D12CommandListClose";
     methods[10] = "D3D12CommandListReset";
+    // The console command list matches the desktop `ID3D12GraphicsCommandList` order through
+    // slot 26. Slots 27-30 are console-only insertions, so later desktop slots shift by four.
+    methods[11] = "D3D12CommandListClearState";
+    methods[15] = "D3D12CommandListCopyBufferRegion";
+    methods[17] = "D3D12CommandListCopyResource";
+    methods[26] = "D3D12CommandListResourceBarrier";
     methods[131] = "D3D12CommandListSlot131";
     methods[132] = "D3D12CommandListSlot132";
     methods
@@ -226,7 +447,10 @@ pub(crate) fn command_list_argument_count(function: &str) -> Option<usize> {
         "D3D12CommandListAddRef"
         | "D3D12CommandListRelease"
         | "D3D12CommandListGetType"
-        | "D3D12CommandListClose" => 1,
+        | "D3D12CommandListClose"
+        | "D3D12CommandListClearState" => 1,
+        "D3D12CommandListCopyResource" | "D3D12CommandListResourceBarrier" => 3,
+        "D3D12CommandListCopyBufferRegion" => 6,
         "D3D12CommandListGetPrivateData" | "D3D12CommandListSetPrivateData" => 4,
         "D3D12CommandListSetPrivateDataInterface" => 3,
         "D3D12CommandListSetName" => 2,
@@ -314,9 +538,7 @@ impl QueueDesc {
         let mut base = [0_u8; QUEUE_DESC_BYTES];
         base.copy_from_slice(&bytes[..QUEUE_DESC_BYTES]);
         let mut desc = Self::parse(&base);
-        if desc.list_type == 0x10 {
-            desc.list_type = 3;
-        }
+        desc.list_type = normalize_command_list_type(desc.list_type);
         // Console descriptors use the same bit 0 for the timeout policy as the canonical
         // D3D12 value. Drop every other bit without inventing native state.
         let timeout = desc.flags & COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT != 0;
@@ -430,6 +652,64 @@ impl ResourceDesc {
         bytes
     }
 
+    /// Validate usage flags against the format and resource kind. Render-target, depth-stencil
+    /// and unordered-access flags each require a compatible format; buffers cannot be targets.
+    pub(crate) fn validate_usage(self) -> Result<(), &'static str> {
+        if self.is_buffer() {
+            if self.flags & (RESOURCE_FLAG_ALLOW_RENDER_TARGET | RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                != 0
+            {
+                return Err("buffers cannot be created as render targets or depth targets");
+            }
+            return Ok(());
+        }
+        if self.flags & RESOURCE_FLAG_ALLOW_RENDER_TARGET != 0
+            && self.flags & RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0
+        {
+            return Err("a resource cannot be both a render target and a depth-stencil target");
+        }
+        if self.flags & RESOURCE_FLAG_ALLOW_RENDER_TARGET != 0
+            && !render_target_format_supported(self.format)
+        {
+            return Err("format is not a supported render-target format");
+        }
+        if self.flags & RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0
+            && !depth_stencil_format_supported(self.format)
+        {
+            return Err("format is not a supported depth-stencil format");
+        }
+        if self.flags & RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0
+            && depth_stencil_format_supported(self.format)
+        {
+            return Err("depth-stencil formats cannot be unordered-access resources");
+        }
+        Ok(())
+    }
+
+    /// A plane presented by `PresentX` must be a single-sample, single-mip, single-slice 2D
+    /// render target whose format the presentation pass can sample.
+    pub(crate) fn validate_present_target(self) -> Result<(), &'static str> {
+        if self.is_buffer() || self.dimension != 3 {
+            return Err("PresentX resource must be a 2D texture");
+        }
+        if self.depth_or_array != 1 {
+            return Err("PresentX resource must have exactly one array slice");
+        }
+        if self.mip_levels != 1 {
+            return Err("PresentX resource must have exactly one mip level");
+        }
+        if self.sample_count != 1 {
+            return Err("PresentX resource must not be multisampled");
+        }
+        if self.flags & RESOURCE_FLAG_ALLOW_RENDER_TARGET == 0 {
+            return Err("PresentX resource was not created with ALLOW_RENDER_TARGET");
+        }
+        if !present_format_supported(self.format) {
+            return Err("PresentX resource format is not a supported display format");
+        }
+        Ok(())
+    }
+
     /// Approximate native footprint for diagnostics and bounded-accounting. The actual Metal
     /// buffer length is read back from Metal; this estimate covers textures, which have no
     /// public `length` accessor.
@@ -524,6 +804,8 @@ pub(crate) struct ResourceRecord {
     pub mapped: Option<u64>,
     pub native: NativeResource,
     pub bytes: u64,
+    /// Guest-visible `D3D12_RESOURCE_STATES` mask tracked through resource barriers.
+    pub state: u32,
 }
 
 /// Exact identity of a released native allocation that may be reused. Two committed resources
@@ -567,7 +849,16 @@ pub(crate) struct QueueRecord {
     /// holding the GDK lock. Queue order remains the single `MTLCommandQueue`'s order.
     pub native: Arc<MetalCommandQueue>,
     pub submissions: u64,
+    /// Most recent native submission. Synchronous probe work stores it after completion;
+    /// asynchronous queue `Signal`/`Wait` stores the just-committed handle.
     pub last_submission: Option<MetalSubmission>,
+    /// Set by the console `SuspendX`/`ResumeX` pair. New queue submissions are refused with
+    /// `E_FAIL` while set; native fence work already committed continues in Metal queue order.
+    pub suspended: bool,
+    /// Frame token and flags from the most recent `ExecuteCommandListsX` attempt. The runtime
+    /// has no swap-chain association, so these are recorded as submission metadata only.
+    pub last_frame_token: Option<u64>,
+    pub last_submit_flags: Option<u64>,
 }
 
 /// One guest-visible `ID3D12Fence` and its real shared event. The Arc is also retained by every
@@ -592,6 +883,9 @@ pub(crate) struct AllocatorRecord {
     /// Command lists that are currently open and hold this allocator. D3D12 requires this to be
     /// zero before `Reset`.
     pub open_lists: u32,
+    /// Incremented by `Reset`. A list records the generation it was recorded against; submission
+    /// rejects a closed list whose allocator has since been reset (D3D12 debug error 541).
+    pub generation: u64,
 }
 
 /// One recorded guest command-list call. The observed list does not yet expose a supported
@@ -608,8 +902,13 @@ pub(crate) struct CommandListRecord {
     pub refs: u32,
     pub allocator: u64,
     pub list_type: u32,
+    /// Allocator generation at the list's creation or most recent `Reset`.
+    pub allocator_generation: u64,
     pub closed: bool,
+    /// Unsupported calls retained as bounded diagnostics. Any entry makes submission refuse.
     pub commands: Vec<RecordedCommand>,
+    /// Validated operations that execute in order when the list is submitted.
+    pub operations: Vec<CommandOp>,
     pub dropped_commands: u64,
 }
 
@@ -626,8 +925,9 @@ pub(crate) struct ConsoleCommandListDesc {
 
 impl ConsoleCommandListDesc {
     pub(crate) fn parse(bytes: &[u8; CONSOLE_COMMAND_LIST_DESC_BYTES]) -> Self {
+        let raw_type = u32::from_le_bytes(bytes[0..4].try_into().expect("list type"));
         Self {
-            list_type: u32::from_le_bytes(bytes[0..4].try_into().expect("list type")),
+            list_type: normalize_command_list_type(raw_type),
             node_mask: u32::from_le_bytes(bytes[8..12].try_into().expect("node mask")),
         }
     }
@@ -644,6 +944,10 @@ impl ConsoleCommandListDesc {
 
     pub(crate) fn is_video(self) -> bool {
         matches!(self.list_type, 4..=6)
+    }
+
+    pub(crate) fn is_copy(self) -> bool {
+        self.list_type == 3
     }
 
     pub(crate) fn type_name(self) -> &'static str {
@@ -684,6 +988,48 @@ pub(crate) fn format_blocks(format: u32) -> Option<(u64, u64, u64)> {
         95 | 96 | 98 | 99 => (16, 4, 4),
         _ => return None,
     })
+}
+
+/// Published `D3D12_RESOURCE_FLAGS` values accepted by the runtime. Xbox display resources are
+/// committed render targets with `ALLOW_RENDER_TARGET` (1).
+pub(crate) const RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
+pub(crate) const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
+pub(crate) const RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
+pub(crate) const RESOURCE_FLAGS_KNOWN_MASK: u32 = 0x7;
+
+/// Colour formats that Metal can use as a render-target attachment and that the presentation
+/// shader can sample.
+pub(crate) fn render_target_format_supported(format: u32) -> bool {
+    matches!(format, 2 | 10 | 11 | 24 | 28 | 29 | 87 | 91)
+}
+
+pub(crate) fn depth_stencil_format_supported(format: u32) -> bool {
+    matches!(format, 40 | 45 | 55)
+}
+
+/// Formats accepted on a `PresentX` plane: linear 8-bit RGBA/BGRA, 10-bit RGB and 16-bit float
+/// RGBA. sRGB formats are excluded until the pass has matching sRGB encode/decode, so a source
+/// sampled as linear is never written to a linear target with changed gamma.
+pub(crate) fn present_format_supported(format: u32) -> bool {
+    matches!(format, 10 | 24 | 28 | 87)
+}
+
+/// Stable human-readable name for trace lines and status output.
+pub fn format_name(format: u32) -> &'static str {
+    match format {
+        2 => "RGBA32Float",
+        10 => "RGBA16Float",
+        11 => "RGBA16Unorm",
+        24 => "RGB10A2Unorm",
+        28 => "RGBA8Unorm",
+        29 => "RGBA8Unorm_sRGB",
+        40 => "Depth32Float",
+        45 => "Depth32Float_Stencil8",
+        55 => "Depth16Unorm",
+        87 => "BGRA8Unorm",
+        91 => "BGRA8Unorm_sRGB",
+        _ => "Unknown",
+    }
 }
 
 pub(crate) fn format_pixel_format(format: u32) -> Option<metal::MTLPixelFormat> {
@@ -807,6 +1153,12 @@ struct IdleCache {
     entries: KeptCache<ResourceCacheKey, NativeResource>,
     pressure_trims: u64,
     pressure_trimmed_bytes: u64,
+    /// True from a warning/critical event until macOS reports normal pressure again. While set,
+    /// newly released resources are dropped instead of being cached.
+    pressure_active: bool,
+    /// The backend installed most recently, so the one pressure monitor always trims its shader
+    /// cache even after `set_metal` replaces the backend.
+    shader_backend: Option<Weak<MetalBackend>>,
 }
 
 impl IdleCache {
@@ -815,6 +1167,8 @@ impl IdleCache {
             entries: KeptCache::new(),
             pressure_trims: 0,
             pressure_trimmed_bytes: 0,
+            pressure_active: false,
+            shader_backend: None,
         }
     }
 }
@@ -852,13 +1206,18 @@ fn clear_cache_for_pressure(cache: &ResourceCache) -> (u64, u64) {
     totals
 }
 
-/// Apply one memory-pressure event to the idle cache. `NORMAL` is a no-op; `WARN` and `CRITICAL`
-/// drop every cached resource. The dispatch callback and the test hook both call this function.
+/// Apply one memory-pressure event to the idle cache. `WARN` and `CRITICAL` mark pressure active
+/// and drop every cached resource; `NORMAL` clears the active flag so caching can resume. The
+/// dispatch callback and the test hook both call this function.
 fn trim_cache_on_memory_pressure(cache: &ResourceCache, event: MemoryPressureEvent) -> (u64, u64) {
-    if !event.is_pressure() {
-        return (0, 0);
+    if event.is_pressure() {
+        lock_resource_cache(cache).pressure_active = true;
+        return clear_cache_for_pressure(cache);
     }
-    clear_cache_for_pressure(cache)
+    if event.is_normal() {
+        lock_resource_cache(cache).pressure_active = false;
+    }
+    (0, 0)
 }
 
 /// The one device state owned by a `Gdk`. The guest object and vtable are process-owned guest
@@ -884,6 +1243,8 @@ pub(crate) struct State {
     /// The command-list slot for the next `D3D12CommandListUnsupported` call. Without this the
     /// shared fallback symbol would hide which unobserved list method the title reached.
     pub(crate) pending_command_list_unsupported_slot: Option<usize>,
+    /// The queue slot for the next `D3D12CommandQueueUnsupported` call.
+    pub(crate) pending_queue_unsupported_slot: Option<usize>,
     pub(crate) resources: HashMap<u64, ResourceRecord>,
     resource_cache: ResourceCache,
     memory_pressure_monitor: Option<MemoryPressureMonitor>,
@@ -944,6 +1305,21 @@ pub(crate) struct State {
     pub(crate) last_unsupported_command: Option<String>,
     pub(crate) last_allocator_error: Option<String>,
     pub(crate) last_command_list_error: Option<String>,
+    pub(crate) virtual_memory_segments: Option<u32>,
+    gpu_va_ranges: BTreeMap<u64, GpuRange>,
+    gpu_va_bytes: u64,
+    pub(crate) supported_command_calls: u64,
+    pub(crate) barriers_recorded: u64,
+    pub(crate) barriers_applied: u64,
+    pub(crate) copy_commands_recorded: u64,
+    pub(crate) copy_commands_executed: u64,
+    pub(crate) copy_batches_submitted: u64,
+    pub(crate) present_attempts: u64,
+    pub(crate) presents: u64,
+    pub(crate) present_planes: u64,
+    pub(crate) first_present: Option<PresentTrace>,
+    pub(crate) last_present: Option<PresentTrace>,
+    pub(crate) last_present_error: Option<String>,
 }
 
 impl State {
@@ -962,6 +1338,7 @@ impl State {
             unsupported_slots: Vec::new(),
             pending_device_unsupported_slot: None,
             pending_command_list_unsupported_slot: None,
+            pending_queue_unsupported_slot: None,
             resources: HashMap::new(),
             resource_cache: Arc::new(Mutex::new(IdleCache::new())),
             memory_pressure_monitor: None,
@@ -1014,6 +1391,21 @@ impl State {
             last_unsupported_command: None,
             last_allocator_error: None,
             last_command_list_error: None,
+            virtual_memory_segments: None,
+            gpu_va_ranges: BTreeMap::new(),
+            gpu_va_bytes: 0,
+            supported_command_calls: 0,
+            barriers_recorded: 0,
+            barriers_applied: 0,
+            copy_commands_recorded: 0,
+            copy_commands_executed: 0,
+            copy_batches_submitted: 0,
+            present_attempts: 0,
+            presents: 0,
+            present_planes: 0,
+            first_present: None,
+            last_present: None,
+            last_present_error: None,
         }
     }
 
@@ -1021,10 +1413,20 @@ impl State {
         // Cached native objects belong to the backend that was installed before this call.
         self.clear_resource_cache();
         self.backend = Some(Arc::downgrade(&metal));
+        lock_resource_cache(&self.resource_cache).shader_backend = Some(Arc::downgrade(&metal));
         self.metal = Some(metal);
         if self.memory_pressure_monitor.is_none() {
             let cache = Arc::clone(&self.resource_cache);
             match MemoryPressureMonitor::start(move |event| {
+                if event.is_pressure() {
+                    let backend = lock_resource_cache(&cache)
+                        .shader_backend
+                        .as_ref()
+                        .and_then(Weak::upgrade);
+                    if let Some(backend) = backend {
+                        let _ = backend.trim_hot_shader_cache_for_pressure();
+                    }
+                }
                 let _ = trim_cache_on_memory_pressure(&cache, event);
             }) {
                 Ok(monitor) => {
@@ -1090,6 +1492,12 @@ impl State {
         let limit = self.residency.cache_room();
         let evicted = {
             let mut cache = lock_resource_cache(&self.resource_cache);
+            if cache.pressure_active {
+                // Under system memory pressure an idle native object is released immediately.
+                // This is neither an LRU eviction nor a pressure trim of existing cache entries.
+                drop(native);
+                return;
+            }
             cache.entries.insert(key, native, bytes, limit)
         };
         if let Some(evicted) = evicted {
@@ -1180,6 +1588,10 @@ impl State {
         self.pending_command_list_unsupported_slot = Some(slot);
     }
 
+    pub(crate) fn note_queue_unsupported(&mut self, slot: usize) {
+        self.pending_queue_unsupported_slot = Some(slot);
+    }
+
     pub(crate) fn note_resource_error(&mut self, message: impl Into<String>) {
         self.resource_failures = self.resource_failures.saturating_add(1);
         self.last_resource_error = Some(message.into());
@@ -1205,10 +1617,90 @@ impl State {
 
     pub(crate) fn take_resource(&mut self, storage: u64) -> Option<ResourceRecord> {
         let record = self.resources.remove(&storage)?;
+        if record.kind == ResourceKind::Buffer {
+            self.unregister_gpu_range(storage);
+        }
         self.resource_releases = self.resource_releases.saturating_add(1);
         self.residency.release_live(record.bytes);
         self.free_resource_objects.push(storage);
         Some(record)
+    }
+
+    /// Records the guest `D3D12ConfigureVirtualMemoryX` segment policy in the D3D12 state.
+    pub(crate) fn set_virtual_memory_segments(&mut self, count: u32) -> Result<(), &'static str> {
+        match self.virtual_memory_segments {
+            Some(existing) if existing != count => {
+                Err("the virtual-memory segment count conflicts with the earlier policy")
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.virtual_memory_segments = Some(count);
+                Ok(())
+            }
+        }
+    }
+
+    /// Registers a live buffer's real Metal GPU address range. Overlapping or overflowing ranges
+    /// are refused so a guest GPU VA lookup cannot silently resolve the wrong resource.
+    pub(crate) fn register_gpu_range(
+        &mut self,
+        storage: u64,
+        address: u64,
+        length: u64,
+    ) -> Result<(), String> {
+        if address == 0 || length == 0 {
+            return Err("GPU range must have a non-zero address and length".to_owned());
+        }
+        let end = address
+            .checked_add(length)
+            .ok_or_else(|| "GPU range overflows the address space".to_owned())?;
+        if let Some((start, range)) = self.gpu_va_ranges.range(..=address).next_back() {
+            if range.end > address {
+                return Err(format!(
+                    "GPU range 0x{address:x}..0x{end:x} overlaps range starting at 0x{start:x}"
+                ));
+            }
+        }
+        if let Some((start, _)) = self.gpu_va_ranges.range(address..).next() {
+            if *start < end {
+                return Err(format!(
+                    "GPU range 0x{address:x}..0x{end:x} overlaps range starting at 0x{start:x}"
+                ));
+            }
+        }
+        self.gpu_va_ranges.insert(
+            address,
+            GpuRange {
+                end,
+                storage,
+                bytes: length,
+            },
+        );
+        self.gpu_va_bytes = self.gpu_va_bytes.saturating_add(length);
+        Ok(())
+    }
+
+    pub(crate) fn unregister_gpu_range(&mut self, storage: u64) {
+        let Some(address) = self
+            .gpu_va_ranges
+            .iter()
+            .find_map(|(address, range)| (range.storage == storage).then_some(*address))
+        else {
+            return;
+        };
+        if let Some(range) = self.gpu_va_ranges.remove(&address) {
+            self.gpu_va_bytes = self.gpu_va_bytes.saturating_sub(range.bytes);
+        }
+    }
+
+    /// Resolves a complete GPU virtual-address range to its live guest buffer, if one covers it.
+    pub(crate) fn gpu_resource_at(&self, address: u64, length: u64) -> Option<u64> {
+        if length == 0 {
+            return None;
+        }
+        let end = address.checked_add(length)?;
+        let (_, range) = self.gpu_va_ranges.range(..=address).next_back()?;
+        (range.end >= end).then_some(range.storage)
     }
 
     pub(crate) fn queue(&self, storage: u64) -> Option<&QueueRecord> {
@@ -1403,7 +1895,243 @@ impl State {
             last_unsupported_command: self.last_unsupported_command.clone(),
             last_allocator_error: self.last_allocator_error.clone(),
             last_command_list_error: self.last_command_list_error.clone(),
+            virtual_memory_segments: self.virtual_memory_segments,
+            supported_command_calls: self.supported_command_calls,
+            barriers_recorded: self.barriers_recorded,
+            barriers_applied: self.barriers_applied,
+            copy_commands_recorded: self.copy_commands_recorded,
+            copy_commands_executed: self.copy_commands_executed,
+            copy_batches_submitted: self.copy_batches_submitted,
+            gpu_va_ranges: self.gpu_va_ranges.len() as u64,
+            gpu_va_bytes: self.gpu_va_bytes,
+            present_attempts: self.present_attempts,
+            presents: self.presents,
+            present_planes: self.present_planes,
+            first_present: self.first_present.clone(),
+            last_present: self.last_present.clone(),
+            last_present_error: self.last_present_error.clone(),
         }
+    }
+}
+
+/// Size of `D3D12XBOX_PRESENT_PLANE_PARAMETERS` on x64. It describes one displayed resource:
+/// token, resource array, optional source rects/placement, colour space, filter, extended
+/// descriptors and flags.
+pub(crate) const XBOX_PRESENT_PLANE_BYTES: usize = 0x48;
+
+/// Parsed plane parameters. Optional pointers that are null mean full-resource presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct XboxPresentPlane {
+    pub token: u64,
+    pub resource_count: u32,
+    pub resources: u64,
+    pub src_view_rects: u64,
+    pub dest_placement: u64,
+    pub color_space: u32,
+    pub scale_filter: u32,
+    pub extended_desc_count: u32,
+    pub extended_descs: u64,
+    pub flags: u32,
+}
+
+impl XboxPresentPlane {
+    pub(crate) fn parse(bytes: &[u8; XBOX_PRESENT_PLANE_BYTES]) -> Self {
+        Self {
+            token: u64::from_le_bytes(bytes[0..8].try_into().expect("token")),
+            resource_count: u32::from_le_bytes(bytes[8..12].try_into().expect("count")),
+            resources: u64::from_le_bytes(bytes[16..24].try_into().expect("resources")),
+            src_view_rects: u64::from_le_bytes(bytes[24..32].try_into().expect("rects")),
+            dest_placement: u64::from_le_bytes(bytes[32..40].try_into().expect("placement")),
+            color_space: u32::from_le_bytes(bytes[40..44].try_into().expect("color space")),
+            scale_filter: u32::from_le_bytes(bytes[44..48].try_into().expect("filter")),
+            extended_desc_count: u32::from_le_bytes(bytes[48..52].try_into().expect("ext count")),
+            extended_descs: u64::from_le_bytes(bytes[56..64].try_into().expect("ext ptr")),
+            flags: u32::from_le_bytes(bytes[64..68].try_into().expect("flags")),
+        }
+    }
+
+    /// Validate the fields the first-frame path implements. Plane 0 with default
+    /// sRGB/P709 colour space and no scaling filter is the supported shape. Optional source
+    /// rect and destination placement pointers are read and checked against the resource.
+    pub(crate) fn validate_supported(&self) -> Result<(), &'static str> {
+        if self.resource_count == 0 {
+            return Err("PresentX plane has no resource");
+        }
+        if self.resource_count != 1 {
+            return Err("PresentX planes with multiple resources are not supported");
+        }
+        if self.resources == 0 {
+            return Err("PresentX plane resource array pointer is null");
+        }
+        if self.color_space != 0 {
+            return Err("PresentX colour space other than RGB_FULL_G22_NONE_P709 is not supported");
+        }
+        if self.scale_filter != 0 {
+            return Err("PresentX scale filters are not supported");
+        }
+        if self.extended_desc_count != 0 || self.extended_descs != 0 {
+            return Err("PresentX extended plane descriptors are not supported");
+        }
+        if self.flags != 0 {
+            return Err("PresentX plane flags are not supported");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) const XBOX_PRESENT_RECT_BYTES: usize = 16;
+pub(crate) const XBOX_PRESENT_PLACEMENT_BYTES: usize = 16;
+pub(crate) const XBOX_PRESENT_PARAMETERS_BYTES: usize = 0x20;
+
+/// One source view rectangle in texture pixels: left, top, right, bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct XboxPresentRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl XboxPresentRect {
+    pub(crate) fn parse(bytes: &[u8; XBOX_PRESENT_RECT_BYTES]) -> Self {
+        Self {
+            left: i32::from_le_bytes(bytes[0..4].try_into().expect("left")),
+            top: i32::from_le_bytes(bytes[4..8].try_into().expect("top")),
+            right: i32::from_le_bytes(bytes[8..12].try_into().expect("right")),
+            bottom: i32::from_le_bytes(bytes[12..16].try_into().expect("bottom")),
+        }
+    }
+
+    pub(crate) fn is_well_formed(&self, width: u32, height: u32) -> bool {
+        self.left >= 0
+            && self.top >= 0
+            && self.right > self.left
+            && self.bottom > self.top
+            && u64::try_from(self.right).is_ok_and(|right| right <= u64::from(width))
+            && u64::try_from(self.bottom).is_ok_and(|bottom| bottom <= u64::from(height))
+    }
+
+    pub(crate) fn is_full_frame(&self, width: u32, height: u32) -> bool {
+        self.left == 0
+            && self.top == 0
+            && self.right == i32::try_from(width).unwrap_or(i32::MAX)
+            && self.bottom == i32::try_from(height).unwrap_or(i32::MAX)
+    }
+}
+
+/// Destination placement as fractions of the output: left, top, right, bottom in 0..=1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct XboxPresentPlacement {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl XboxPresentPlacement {
+    pub(crate) fn parse(bytes: &[u8; XBOX_PRESENT_PLACEMENT_BYTES]) -> Self {
+        Self {
+            left: f32::from_le_bytes(bytes[0..4].try_into().expect("left")),
+            top: f32::from_le_bytes(bytes[4..8].try_into().expect("top")),
+            right: f32::from_le_bytes(bytes[8..12].try_into().expect("right")),
+            bottom: f32::from_le_bytes(bytes[12..16].try_into().expect("bottom")),
+        }
+    }
+
+    pub(crate) fn is_well_formed(&self) -> bool {
+        let valid = |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
+        valid(self.left)
+            && valid(self.top)
+            && valid(self.right)
+            && valid(self.bottom)
+            && self.left < self.right
+            && self.top < self.bottom
+    }
+
+    pub(crate) fn is_full_output(&self) -> bool {
+        self.left == 0.0 && self.top == 0.0 && self.right == 1.0 && self.bottom == 1.0
+    }
+}
+
+/// Parsed `D3D12XBOX_PRESENT_PARAMETERS` (32 bytes on x64).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct XboxPresentParameters {
+    pub immediate_threshold_percent: f32,
+    pub view_count: u32,
+    pub extended_desc_count: u32,
+    pub extended_descs: u64,
+    pub flags: u32,
+}
+
+impl XboxPresentParameters {
+    pub(crate) fn parse(bytes: &[u8; XBOX_PRESENT_PARAMETERS_BYTES]) -> Self {
+        Self {
+            immediate_threshold_percent: f32::from_le_bytes(
+                bytes[0..4].try_into().expect("threshold"),
+            ),
+            view_count: u32::from_le_bytes(bytes[4..8].try_into().expect("views")),
+            extended_desc_count: u32::from_le_bytes(bytes[8..12].try_into().expect("ext count")),
+            extended_descs: u64::from_le_bytes(bytes[16..24].try_into().expect("ext ptr")),
+            flags: u32::from_le_bytes(bytes[24..28].try_into().expect("flags")),
+        }
+    }
+
+    pub(crate) fn threshold_is_valid(&self) -> bool {
+        self.immediate_threshold_percent.is_finite()
+            && (0.0..=100.0).contains(&self.immediate_threshold_percent)
+    }
+
+    pub(crate) fn validate_supported(&self) -> Result<(), &'static str> {
+        if !self.threshold_is_valid() {
+            return Err("PresentX immediate threshold percent is outside 0..=100");
+        }
+        if self.view_count != 0 {
+            return Err("PresentX ViewCount other than 0 is not supported");
+        }
+        if self.extended_desc_count != 0 || self.extended_descs != 0 {
+            return Err("PresentX extended present descriptors are not supported");
+        }
+        if self.flags != 0 {
+            return Err("PresentX present flags are not supported");
+        }
+        Ok(())
+    }
+}
+
+/// Trace record for one successful `PresentX` frame. It names the guest queue/resource, the
+/// source format and geometry, and the checksum of the real pixels drawn by the Metal present pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentTrace {
+    pub sequence: u64,
+    pub frame_token: u64,
+    pub queue: u64,
+    pub resource: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub format_name: &'static str,
+    pub color_space: u32,
+    pub checksum: u64,
+    pub first_pixel: [u8; 4],
+}
+
+impl PresentTrace {
+    pub fn summary(&self) -> String {
+        format!(
+            "PresentX frame={} token=0x{:x} queue=0x{:x} resource=0x{:x} {}x{} {} checksum=0x{:016x} first_pixel=({},{},{},{})",
+            self.sequence,
+            self.frame_token,
+            self.queue,
+            self.resource,
+            self.width,
+            self.height,
+            self.format_name,
+            self.checksum,
+            self.first_pixel[0],
+            self.first_pixel[1],
+            self.first_pixel[2],
+            self.first_pixel[3]
+        )
     }
 }
 
@@ -1465,6 +2193,21 @@ pub struct Status {
     pub last_unsupported_command: Option<String>,
     pub last_allocator_error: Option<String>,
     pub last_command_list_error: Option<String>,
+    pub virtual_memory_segments: Option<u32>,
+    pub supported_command_calls: u64,
+    pub barriers_recorded: u64,
+    pub barriers_applied: u64,
+    pub copy_commands_recorded: u64,
+    pub copy_commands_executed: u64,
+    pub copy_batches_submitted: u64,
+    pub gpu_va_ranges: u64,
+    pub gpu_va_bytes: u64,
+    pub present_attempts: u64,
+    pub presents: u64,
+    pub present_planes: u64,
+    pub first_present: Option<PresentTrace>,
+    pub last_present: Option<PresentTrace>,
+    pub last_present_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -1483,6 +2226,30 @@ mod tests {
     fn the_real_backend_is_send_and_sync_for_the_gdk_mutex() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<MetalBackend>();
+    }
+
+    #[test]
+    fn replacing_the_metal_backend_updates_the_pressure_shader_slot() {
+        let Ok(first) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping backend-replacement test: this Mac has no Metal device");
+            return;
+        };
+        let Ok(second) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping backend-replacement test: this Mac has no Metal device");
+            return;
+        };
+        let first = Arc::new(first);
+        let second = Arc::new(second);
+        let mut state = State::new();
+        state.set_metal(Arc::clone(&first));
+        state.set_metal(Arc::clone(&second));
+        let installed = lock_resource_cache(&state.resource_cache)
+            .shader_backend
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("installed backend");
+        assert!(Arc::ptr_eq(&installed, &second));
+        assert!(!Arc::ptr_eq(&installed, &first));
     }
 
     #[test]
@@ -1530,6 +2297,7 @@ mod tests {
                 mapped: None,
                 native: NativeResource::Buffer(live_buffer),
                 bytes: U,
+                state: RESOURCE_STATE_COMMON,
             },
         );
 
@@ -1548,6 +2316,7 @@ mod tests {
             mapped: None,
             native: NativeResource::Buffer(idle_buffer),
             bytes: idle_bytes,
+            state: RESOURCE_STATE_COMMON,
         });
 
         let before = state.status();
@@ -1587,6 +2356,36 @@ mod tests {
         assert_eq!(after_empty.residency.pressure_trims, 1);
         assert_eq!(after_empty.residency.pressure_trimmed_bytes, idle_bytes);
 
+        // While warning/critical pressure is active, a newly released idle resource must not
+        // re-enter the cache and must not be counted as another trim or LRU eviction.
+        let paused_desc = buffer_desc(U);
+        let paused_key = ResourceCacheKey::new(paused_desc, heap, MetalResourceStorage::Private);
+        let paused_buffer = metal
+            .allocate_buffer(U, MetalResourceStorage::Private)
+            .expect("paused idle Metal buffer");
+        state.keep_resource(ResourceRecord {
+            refs: 1,
+            kind: ResourceKind::Buffer,
+            key: paused_key,
+            desc: paused_desc,
+            heap,
+            mapped: None,
+            native: NativeResource::Buffer(paused_buffer),
+            bytes: U,
+            state: RESOURCE_STATE_COMMON,
+        });
+        let paused = state.status();
+        assert_eq!(paused.residency.cached_resources, 0);
+        assert_eq!(paused.residency.cached_bytes, 0);
+        assert_eq!(paused.residency.evictions, before.residency.evictions);
+        assert_eq!(paused.residency.pressure_trims, 1);
+        assert_eq!(paused.buffers_live, 1);
+        assert_eq!(paused.live_native_bytes, U);
+
+        // Returning to normal pressure re-enables caching for later idle resources.
+        deliver_pressure(&state, MemoryPressureEvent::NORMAL);
+        assert_eq!(state.status().residency.cached_resources, 0);
+
         let later_desc = buffer_desc(U);
         let later_key = ResourceCacheKey::new(later_desc, heap, MetalResourceStorage::Private);
         let later_buffer = metal
@@ -1601,6 +2400,7 @@ mod tests {
             mapped: None,
             native: NativeResource::Buffer(later_buffer),
             bytes: U,
+            state: RESOURCE_STATE_COMMON,
         });
         let after_cache = state.status();
         assert_eq!(after_cache.residency.cached_resources, 1);
@@ -1698,6 +2498,16 @@ mod tests {
                 0xa4, 0x55,
             ]
         );
+        assert_eq!(
+            ID3D12_DMA_COMMAND_LIST,
+            [
+                0xb9, 0x77, 0xbc, 0x30, 0x79, 0x83, 0x25, 0x4b, 0x95, 0xde, 0xb8, 0x58, 0x8c, 0x42,
+                0x27, 0x5d,
+            ]
+        );
+        assert_eq!(XBOX_COMMAND_LIST_TYPE_DMA, 0x10);
+        assert_eq!(normalize_command_list_type(0x10), 3);
+        assert_eq!(normalize_command_list_type(1), 1);
     }
 
     #[test]
@@ -1722,6 +2532,36 @@ mod tests {
         assert_eq!(
             command_list_argument_count("D3D12CommandListReset"),
             Some(3)
+        );
+        assert_eq!(QUEUE_SLOT_COUNT, 38);
+        assert_eq!(QUEUE_METHODS[3], "D3D12CommandQueueGetPrivateData");
+        assert_eq!(QUEUE_METHODS[4], "D3D12CommandQueueSetPrivateData");
+        assert_eq!(QUEUE_METHODS[5], "D3D12CommandQueueSetPrivateDataInterface");
+        assert_eq!(QUEUE_METHODS[14], "D3D12CommandQueueUnsupported");
+        assert_eq!(QUEUE_METHODS[16], "D3D12CommandQueueSignal");
+        assert_eq!(QUEUE_METHODS[17], "D3D12CommandQueueWait");
+        assert_eq!(QUEUE_METHODS[18], "D3D12CommandQueueGetTimestampFrequency");
+        assert_eq!(QUEUE_METHODS[19], "D3D12CommandQueueGetClockCalibration");
+        assert_eq!(QUEUE_METHODS[20], "D3D12CommandQueueGetDesc");
+        assert_eq!(QUEUE_METHODS[23], "D3D12CommandQueueSuspendX");
+        assert_eq!(QUEUE_METHODS[24], "D3D12CommandQueueResumeX");
+        assert_eq!(QUEUE_METHODS[25], "D3D12CommandQueueSignalX");
+        assert_eq!(QUEUE_METHODS[31], "D3D12CommandQueueCopyPageMappingsBatchX");
+        assert_eq!(QUEUE_METHODS[32], "D3D12CommandQueuePresentX");
+        assert_eq!(QUEUE_METHODS[35], "D3D12CommandQueueExecuteCommandListsX");
+        assert_eq!(QUEUE_METHODS[37], "D3D12CommandQueueUnsupported");
+        assert_eq!(queue_argument_count("D3D12CommandQueueSuX"), None);
+        assert_eq!(queue_argument_count("D3D12CommandQueueSuspendX"), Some(2));
+        assert_eq!(queue_argument_count("D3D12CommandQueueResumeX"), Some(1));
+        assert_eq!(queue_argument_count("D3D12CommandQueueSignalX"), Some(4));
+        assert_eq!(queue_argument_count("D3D12CommandQueuePresentX"), Some(4));
+        assert_eq!(
+            queue_argument_count("D3D12CommandQueueExecuteCommandListsX"),
+            Some(5)
+        );
+        assert_eq!(
+            queue_argument_count("D3D12CommandQueueUnsupported"),
+            Some(8)
         );
     }
 
@@ -1752,6 +2592,13 @@ mod tests {
         );
         bytes[0..4].copy_from_slice(&7_u32.to_le_bytes());
         assert!(ConsoleCommandListDesc::parse(&bytes).validate().is_err());
+        bytes[0..4].copy_from_slice(&XBOX_COMMAND_LIST_TYPE_DMA.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        let dma = ConsoleCommandListDesc::parse(&bytes);
+        assert_eq!(dma.list_type, 3);
+        assert_eq!(dma.type_name(), "COPY");
+        assert!(dma.is_copy());
+        assert!(dma.validate().is_ok());
         bytes[0..4].copy_from_slice(&2_u32.to_le_bytes());
         bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
         assert!(ConsoleCommandListDesc::parse(&bytes).validate().is_err());
@@ -1804,5 +2651,314 @@ mod tests {
 
         console[0..4].copy_from_slice(&2_u32.to_le_bytes());
         assert_eq!(QueueDesc::parse_console(&console).list_type, 2);
+    }
+
+    #[test]
+    fn resource_states_and_barrier_records_validate_published_values() {
+        assert!(resource_state_is_valid(RESOURCE_STATE_COMMON));
+        assert!(resource_state_is_valid(
+            RESOURCE_STATE_COMMON | RESOURCE_STATE_COPY_DEST
+        ));
+        assert!(!resource_state_is_valid(0x4000_0000));
+        assert!(buffer_state_is_valid(
+            RESOURCE_STATE_COMMON | RESOURCE_STATE_COPY_SOURCE
+        ));
+        assert!(!buffer_state_is_valid(RESOURCE_STATE_RENDER_TARGET));
+        assert!(!buffer_state_is_valid(RESOURCE_STATE_DEPTH_WRITE));
+        assert!(!buffer_state_is_valid(RESOURCE_STATE_RESOLVE_DEST));
+
+        let mut bytes = [0_u8; RESOURCE_BARRIER_BYTES];
+        bytes[8..16].copy_from_slice(&0x1000_u64.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&RESOURCE_STATE_COMMON.to_le_bytes());
+        bytes[24..28].copy_from_slice(&RESOURCE_STATE_COPY_DEST.to_le_bytes());
+        assert_eq!(
+            ResourceBarrier::parse(&bytes),
+            Ok(ResourceBarrier::Transition {
+                resource: 0x1000,
+                subresource: 0,
+                before: RESOURCE_STATE_COMMON,
+                after: RESOURCE_STATE_COPY_DEST,
+                flags: 0,
+            })
+        );
+        bytes[4..8].copy_from_slice(&RESOURCE_BARRIER_FLAG_BEGIN_ONLY.to_le_bytes());
+        assert_eq!(
+            ResourceBarrier::parse(&bytes),
+            Ok(ResourceBarrier::Transition {
+                resource: 0x1000,
+                subresource: 0,
+                before: RESOURCE_STATE_COMMON,
+                after: RESOURCE_STATE_COPY_DEST,
+                flags: RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+            })
+        );
+        bytes[4..8].copy_from_slice(
+            &(RESOURCE_BARRIER_FLAG_BEGIN_ONLY | RESOURCE_BARRIER_FLAG_END_ONLY).to_le_bytes(),
+        );
+        assert!(ResourceBarrier::parse(&bytes).is_err());
+        bytes[4..8].copy_from_slice(&0x4_u32.to_le_bytes());
+        assert!(ResourceBarrier::parse(&bytes).is_err());
+        bytes[4..8].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[0..4].copy_from_slice(&9_u32.to_le_bytes());
+        assert!(ResourceBarrier::parse(&bytes).is_err());
+        bytes[0..4].copy_from_slice(&RESOURCE_BARRIER_TYPE_TRANSITION.to_le_bytes());
+        bytes[8..16].copy_from_slice(&0_u64.to_le_bytes());
+        assert!(ResourceBarrier::parse(&bytes).is_err());
+        bytes[8..16].copy_from_slice(&0x1000_u64.to_le_bytes());
+        bytes[24..28].copy_from_slice(&0x4000_0000_u32.to_le_bytes());
+        assert!(ResourceBarrier::parse(&bytes).is_err());
+
+        let mut aliasing = [0_u8; RESOURCE_BARRIER_BYTES];
+        aliasing[0..4].copy_from_slice(&RESOURCE_BARRIER_TYPE_ALIASING.to_le_bytes());
+        assert!(ResourceBarrier::parse(&aliasing).is_err());
+        aliasing[8..16].copy_from_slice(&0x1000_u64.to_le_bytes());
+        assert!(ResourceBarrier::parse(&aliasing).is_ok());
+        aliasing[4..8].copy_from_slice(&RESOURCE_BARRIER_FLAG_BEGIN_ONLY.to_le_bytes());
+        assert!(ResourceBarrier::parse(&aliasing).is_err());
+
+        let mut uav = [0_u8; RESOURCE_BARRIER_BYTES];
+        uav[0..4].copy_from_slice(&RESOURCE_BARRIER_TYPE_UAV.to_le_bytes());
+        assert_eq!(
+            ResourceBarrier::parse(&uav),
+            Ok(ResourceBarrier::Uav { resource: 0 })
+        );
+        uav[4..8].copy_from_slice(&XBOX_RESOURCE_BARRIER_FLAG_PREVENT_PIPELINE_FLUSH.to_le_bytes());
+        assert_eq!(
+            ResourceBarrier::parse(&uav),
+            Ok(ResourceBarrier::Uav { resource: 0 })
+        );
+    }
+
+    #[test]
+    fn gpu_va_ranges_register_lookup_and_unregister_without_overlap() {
+        let mut state = State::new();
+        assert!(state.set_virtual_memory_segments(3).is_ok());
+        assert!(state.set_virtual_memory_segments(3).is_ok());
+        assert!(state.set_virtual_memory_segments(4).is_err());
+        assert_eq!(state.status().virtual_memory_segments, Some(3));
+        assert!(state.register_gpu_range(0x1000, 0x10000, 0x1000).is_ok());
+        assert!(state.register_gpu_range(0x2000, 0x11000, 0x800).is_ok());
+        assert_eq!(state.gpu_resource_at(0x10000, 0x1000), Some(0x1000));
+        assert_eq!(state.gpu_resource_at(0x10800, 0x800), Some(0x1000));
+        assert_eq!(state.gpu_resource_at(0x10c00, 0x800), None);
+        assert_eq!(state.gpu_resource_at(0x11800, 0x1), None);
+        assert!(state.register_gpu_range(0x3000, 0x10f00, 0x400).is_err());
+        assert!(state.register_gpu_range(0x3000, 0x11500, 0x100).is_err());
+        assert!(state.register_gpu_range(0x3000, 0, 0x100).is_err());
+        assert!(state
+            .register_gpu_range(0x3000, u64::MAX - 8, 0x100)
+            .is_err());
+        let status = state.status();
+        assert_eq!(status.gpu_va_ranges, 2);
+        assert_eq!(status.gpu_va_bytes, 0x1800);
+        state.unregister_gpu_range(0x1000);
+        assert_eq!(state.gpu_resource_at(0x10000, 0x1000), None);
+        assert_eq!(state.gpu_resource_at(0x11000, 0x800), Some(0x2000));
+        let status = state.status();
+        assert_eq!(status.gpu_va_ranges, 1);
+        assert_eq!(status.gpu_va_bytes, 0x800);
+    }
+
+    fn texture_desc(format: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    #[test]
+    fn render_target_and_present_format_validation_rejects_bad_combinations() {
+        assert!(texture_desc(28, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_usage()
+            .is_ok());
+        assert!(texture_desc(87, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_ok());
+        assert!(texture_desc(10, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_ok());
+        assert!(texture_desc(24, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_ok());
+        for srgb in [29, 91] {
+            assert!(render_target_format_supported(srgb));
+            assert!(!present_format_supported(srgb));
+            assert!(texture_desc(srgb, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+                .validate_present_target()
+                .is_err());
+        }
+        assert!(texture_desc(87, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_usage()
+            .is_ok());
+        assert!(texture_desc(
+            28,
+            RESOURCE_FLAG_ALLOW_RENDER_TARGET | RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        )
+        .validate_usage()
+        .is_err());
+        assert!(texture_desc(87, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            .validate_usage()
+            .is_err());
+        assert!(texture_desc(40, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_usage()
+            .is_err());
+        assert!(texture_desc(40, RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            .validate_usage()
+            .is_err());
+        assert!(texture_desc(71, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_usage()
+            .is_err());
+        assert!(texture_desc(71, 0).validate_usage().is_ok());
+        assert!(texture_desc(28, 0).validate_present_target().is_err());
+        assert!(texture_desc(71, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_err());
+        let mut array = texture_desc(28, RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        array.depth_or_array = 2;
+        assert!(array.validate_present_target().is_err());
+        let mut mips = texture_desc(28, RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        mips.mip_levels = 2;
+        assert!(mips.validate_present_target().is_err());
+        let mut msaa = texture_desc(28, RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        msaa.sample_count = 4;
+        assert!(msaa.validate_present_target().is_err());
+        let mut buffer = texture_desc(28, RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        buffer.dimension = 1;
+        assert!(buffer.validate_usage().is_err());
+        assert!(buffer.validate_present_target().is_err());
+    }
+
+    #[test]
+    fn present_plane_parser_reads_the_x64_layout_and_validates_supported_fields() {
+        let mut raw = [0_u8; XBOX_PRESENT_PLANE_BYTES];
+        raw[0..8].copy_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes());
+        raw[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        raw[16..24].copy_from_slice(&0x2000_u64.to_le_bytes());
+        raw[32..40].copy_from_slice(&0x3000_u64.to_le_bytes());
+        raw[40..44].copy_from_slice(&12_u32.to_le_bytes());
+        raw[44..48].copy_from_slice(&2_u32.to_le_bytes());
+        raw[48..52].copy_from_slice(&3_u32.to_le_bytes());
+        raw[56..64].copy_from_slice(&0x4000_u64.to_le_bytes());
+        raw[64..68].copy_from_slice(&7_u32.to_le_bytes());
+        let plane = XboxPresentPlane::parse(&raw);
+        assert_eq!(plane.token, 0x1122_3344_5566_7788);
+        assert_eq!(plane.resource_count, 1);
+        assert_eq!(plane.resources, 0x2000);
+        assert_eq!(plane.dest_placement, 0x3000);
+        assert_eq!(plane.color_space, 12);
+        assert_eq!(plane.scale_filter, 2);
+        assert_eq!(plane.extended_desc_count, 3);
+        assert_eq!(plane.extended_descs, 0x4000);
+        assert_eq!(plane.flags, 7);
+        assert!(plane.validate_supported().is_err());
+
+        let mut ok = [0_u8; XBOX_PRESENT_PLANE_BYTES];
+        ok[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        ok[16..24].copy_from_slice(&0x2000_u64.to_le_bytes());
+        let plane = XboxPresentPlane::parse(&ok);
+        assert!(plane.validate_supported().is_ok());
+        let mut no_resource = ok;
+        no_resource[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(
+            XboxPresentPlane::parse(&no_resource).validate_supported(),
+            Err("PresentX plane has no resource")
+        );
+        let mut null_array = ok;
+        null_array[16..24].copy_from_slice(&0_u64.to_le_bytes());
+        assert_eq!(
+            XboxPresentPlane::parse(&null_array).validate_supported(),
+            Err("PresentX plane resource array pointer is null")
+        );
+    }
+
+    #[test]
+    fn present_trace_summary_reports_every_frame_field() {
+        let trace = PresentTrace {
+            sequence: 1,
+            frame_token: 0xabc,
+            queue: 0x100,
+            resource: 0x200,
+            width: 16,
+            height: 8,
+            format: 28,
+            format_name: format_name(28),
+            color_space: 0,
+            checksum: 0x1234,
+            first_pixel: [255, 0, 0, 255],
+        };
+        let summary = trace.summary();
+        assert!(summary.contains("PresentX frame=1"));
+        assert!(summary.contains("token=0xabc"));
+        assert!(summary.contains("queue=0x100"));
+        assert!(summary.contains("resource=0x200"));
+        assert!(summary.contains("16x8 RGBA8Unorm"));
+        assert!(summary.contains("checksum=0x0000000000001234"));
+        assert!(summary.contains("first_pixel=(255,0,0,255)"));
+    }
+
+    #[test]
+    fn present_rect_placement_and_parameters_validate_title_shape() {
+        let mut raw_rect = [0_u8; XBOX_PRESENT_RECT_BYTES];
+        raw_rect[8..12].copy_from_slice(&16_i32.to_le_bytes());
+        raw_rect[12..16].copy_from_slice(&16_i32.to_le_bytes());
+        let full = XboxPresentRect::parse(&raw_rect);
+        assert!(full.is_well_formed(16, 16));
+        assert!(full.is_full_frame(16, 16));
+        assert!(!full.is_full_frame(32, 32));
+        let mut cropped = raw_rect;
+        cropped[8..12].copy_from_slice(&8_i32.to_le_bytes());
+        let cropped = XboxPresentRect::parse(&cropped);
+        assert!(cropped.is_well_formed(16, 16));
+        assert!(!cropped.is_full_frame(16, 16));
+        let mut outside = raw_rect;
+        outside[8..12].copy_from_slice(&17_i32.to_le_bytes());
+        assert!(!XboxPresentRect::parse(&outside).is_well_formed(16, 16));
+        let mut negative = raw_rect;
+        negative[0..4].copy_from_slice(&(-1_i32).to_le_bytes());
+        assert!(!XboxPresentRect::parse(&negative).is_well_formed(16, 16));
+
+        let mut raw_placement = [0_u8; XBOX_PRESENT_PLACEMENT_BYTES];
+        raw_placement[8..12].copy_from_slice(&1.0_f32.to_le_bytes());
+        raw_placement[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
+        let identity = XboxPresentPlacement::parse(&raw_placement);
+        assert!(identity.is_well_formed());
+        assert!(identity.is_full_output());
+        let mut scaled = raw_placement;
+        scaled[8..12].copy_from_slice(&0.5_f32.to_le_bytes());
+        let scaled = XboxPresentPlacement::parse(&scaled);
+        assert!(scaled.is_well_formed());
+        assert!(!scaled.is_full_output());
+        let mut nan = raw_placement;
+        nan[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(!XboxPresentPlacement::parse(&nan).is_well_formed());
+
+        let params = XboxPresentParameters::parse(&[0_u8; XBOX_PRESENT_PARAMETERS_BYTES]);
+        assert!(params.threshold_is_valid());
+        assert!(params.validate_supported().is_ok());
+        let mut raw_flags = [0_u8; XBOX_PRESENT_PARAMETERS_BYTES];
+        raw_flags[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(XboxPresentParameters::parse(&raw_flags)
+            .validate_supported()
+            .is_err());
+        let mut raw_threshold = [0_u8; XBOX_PRESENT_PARAMETERS_BYTES];
+        raw_threshold[0..4].copy_from_slice(&101.0_f32.to_le_bytes());
+        let params = XboxPresentParameters::parse(&raw_threshold);
+        assert!(!params.threshold_is_valid());
+        assert!(params.validate_supported().is_err());
+        let mut raw_views = [0_u8; XBOX_PRESENT_PARAMETERS_BYTES];
+        raw_views[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(XboxPresentParameters::parse(&raw_views)
+            .validate_supported()
+            .is_err());
     }
 }

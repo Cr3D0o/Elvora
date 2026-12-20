@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Windows FILETIME counts 100 ns intervals from 1601-01-01 UTC. Unix time starts 11644473600 s
 /// later. Keeping the constant here makes the conversion testable without a clock abstraction.
 const UNIX_TO_FILETIME_SECONDS: u64 = 11_644_473_600;
-const QPC_TICKS_PER_SECOND: u64 = 10_000_000;
+pub(crate) const QPC_TICKS_PER_SECOND: u64 = 10_000_000;
 /// `sizeof(STARTUPINFOW)` on 64-bit Windows, the `cb` a console-less process reports.
 const STARTUPINFOW_BYTES: usize = 0x68;
 /// A guest format cannot make the host allocate an arbitrary field or output. These limits are
@@ -3366,7 +3366,10 @@ pub(crate) fn current_thread_id() -> u32 {
     })
 }
 
-fn qpc() -> u64 {
+/// Host monotonic counter in the same 10 MHz timebase reported by
+/// `QueryPerformanceFrequency`. D3D12 queue timestamps use this clock so guest CPU and GPU
+/// calibration values share one coherent monotonic timebase.
+pub(crate) fn qpc() -> u64 {
     (epoch().elapsed().as_nanos() / 100).min(u128::from(u64::MAX)) as u64
 }
 

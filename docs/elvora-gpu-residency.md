@@ -38,13 +38,14 @@ The portable core lives in `arcane-platform::residency` and `arcane-xbox`:
 | Release gate | A resource is cached only after the existing final-release check passes (no command queue has pending submissions) and it has no guest mapping. Mapped resources and resources with pending queue work are never cached. |
 | Pressure trim | Before a fresh allocation, the cache is trimmed LRU-first to the limit left by `soft_limit − (live + incoming)`. Policy shrink and device teardown also drop entries. |
 | Idle expiry | Entries idle for 10 seconds (`IDLE_TIMEOUT`, matching PengVIn's `VRAM_IDLE`) are dropped on the next resource operation. |
-| System memory pressure | On macOS, a libdispatch memory-pressure monitor (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, subscribed to `WARN`/`CRITICAL`) clears every cached idle resource when the system reports pressure. It runs on a private serial queue, shares only the locked idle cache (entries and pressure totals) with the D3D12 state, and never takes the GDK lock. Live resources, the soft budget and the LRU policy are unchanged. Trims are counted separately as `pressure_trims` and `pressure_trimmed_bytes`, not as LRU `evictions`. The monitor starts when Metal is installed and stops when the D3D12 state is dropped. If it cannot start, `Status.last_pressure_error` and the H GFX line report the error. |
+| System memory pressure | On macOS, a libdispatch memory-pressure monitor (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, subscribed to `NORMAL`/`WARN`/`CRITICAL`) clears every cached idle resource when the system reports pressure and pauses idle-resource caching while pressure is active; a `NORMAL` event resumes caching. On a pressure event it also trims the Metal hot shader cache through a weak backend reference. It runs on a private serial queue, shares only the locked idle cache (entries and pressure totals) with the D3D12 state, and never takes the GDK lock. Live resources, the soft budget and the LRU policy are unchanged. Trims are counted separately as `pressure_trims` and `pressure_trimmed_bytes`, not as LRU `evictions`. The monitor starts when Metal is installed and stops when the D3D12 state is dropped. If it cannot start, `Status.last_pressure_error` and the H GFX line report the error. |
 | Accounting | `ResidencyStats` reports budget, headroom, soft and cache limits, live and peak live bytes, cached resources/bytes, reuse hits, evictions, evicted bytes, overflow counters and pressure trims/trimmed bytes. `Status.residency` carries it; `xbox-start` prints it on the H GFX line. |
 
-Memory-pressure handling is a one-shot trim per `WARN` or `CRITICAL` event: it drops entries that
-are cached at that moment, and the cache can fill again on later releases while the system stays
-under pressure because `NORMAL` is not subscribed and pressure is not latched. Caching policy
-itself is not paused, which keeps the existing soft-budget and LRU behavior unchanged.
+A `WARN` or `CRITICAL` event drops all entries cached at that moment, marks pressure active and
+trims the hot shader cache. While pressure stays active, `keep_resource` releases a resource
+instead of adding it to the idle cache, so cache occupancy cannot grow back under sustained
+pressure. The first `NORMAL` event clears the active flag and allows caching again. Resources
+released while caching is paused are not counted as LRU evictions or pressure trims.
 
 Reusing an allocation does not preserve old contents. D3D12 defines a newly created committed
 resource as having undefined contents, so an application must initialize it again; the cache

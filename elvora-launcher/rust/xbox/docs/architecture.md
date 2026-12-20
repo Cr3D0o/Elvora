@@ -1,8 +1,8 @@
 # Architecture
 
-    xbox-inspect  xbox-compat  xbox-scan  xbox-stream  xbox-render  xbox-extract   (CLI)
-          \           |           |          |            |            /
-           +----------+-----------+----------+------------+-----------+
+    xbox-inspect  xbox-compat  xbox-scan  xbox-stream  xbox-render  xbox-extract  xbox-assets   (CLI)
+          \           |           |          |            |            /             /
+           +----------+-----------+----------+------------+------------+-------------+
                                   |
                              xbox-detect
                                   |
@@ -18,7 +18,16 @@
 - `carve`: walks the RPF9 payload, inflates each zlib stream and records `offset`, `stored`, `inflated` and `kind`.
   A resource stored in 64 KiB parts continues at the next 16-byte boundary after the previous part's stored bytes
   (`carve::continues`); the 0–15 bytes between parts are zero padding. Joining on an exact zero gap misses every part
-  whose compressed size is not already 16-byte aligned.
+  whose compressed size is not already 16-byte aligned. `carve::inflate_stream_into` inflates an indexed stream
+  directly from the file in buffered reads, with no temporary copy of the compressed bytes, and appends into a
+  pre-sized output buffer; it rejects truncated streams that lack a zlib end marker. `inflate_run`, the probe and
+  the extractor use it to remove per-chunk temporary buffers.
+- `streaming`: demand-driven, asynchronous resource loading over a carved index. `AssetStreamer::open` carves once
+  (each stream is inflated transiently to measure and classify it, and the decoded bytes are discarded) and starts
+  a bounded worker pool; `request` and `load` decode a resource again only when requested, `prefetch` queues
+  low-priority work, concurrent requests for the same resource share one decode, and completed resources live in a
+  byte-bounded LRU cache handed out as shared `Arc<Vec<u8>>` handles (no copy on cache hits). `probe_archive` and
+  `probe_package` load candidate resources through this streamer.
 - `decode`: pure functions over inflated bytes (`graphics_page` for `0x4042` mesh blobs and their meshlet index
   buffers, `rbf0` for binary XML). They do not read files and are tested with synthetic fixtures.
 - `asset`: resource-level recovery and text output: drawable names, OBJ, PRD0 meta dumps, PSIN dumps, system-page
@@ -28,7 +37,8 @@
   protections and image/entry/TLS/relocation bounds.
 - Commands: `xbox-inspect` identifies one or more files; `xbox-compat` reports the read-only macOS compatibility boundary for a GTA VI dump, including the title/support DLL split and missing console providers; `xbox-scan` walks a folder and can carve archives;
   `xbox-stream` decodes one resource by kind or offset; `xbox-render` rasterises one page to PNG; `xbox-extract`
-  decodes a whole archive into a directory plus `manifest.tsv`. A synthetic integration test builds an RPF9 archive
+  decodes a whole archive into a directory plus `manifest.tsv`; `xbox-assets` loads selected resources through the
+  asynchronous demand streamer and prints cache, sharing and decompression counters. A synthetic integration test builds an RPF9 archive
   with a two-part XML document and a two-part PSIN, runs the extractor and checks the joined files and the manifest's
   total stored/inflated sizes per resource.
 

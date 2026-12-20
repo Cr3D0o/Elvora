@@ -77,7 +77,7 @@ fn usage() -> ExitCode {
          (offscreen Metal frame-loop timing; optional unchanged one-shot baseline)\n       \
          arcane gpu-shader-bench [--iterations <n>] [--cache-dir <path>]\n       \
          (synthetic Metal shader compile/cache probe; not game FPS)\n       \
-         arcane profile frames [--frames <n>] [--width <n>] [--height <n>] [--json] [--overhead]\n       \
+         arcane profile frames [--frames <n>] [--width <n>] [--height <n>] [--json] [--overhead] [--no-readback]\n       \
          arcane profile jit [--iterations <n>] [--optimization none|basic] [--json]\n       \
          arcane profile compare <before.json> <after.json> [--allow-config] [--json]\n       \
          (synthetic performance profiles and descriptive comparisons; not game FPS)\n       \
@@ -461,7 +461,7 @@ fn parse_gpu_present_options(arguments: &[String]) -> Result<GpuPresentOptions, 
 
 /// Open a real AppKit window with a `CAMetalLayer` and present ARCANE's synthetic animated test
 /// pattern through Metal. These are real presented test frames, not guest/game frames; the JSON
-/// labels them synthetic and reports CPU timings only.
+/// labels them synthetic and reports CPU timings plus GPU execution time when timestamps exist.
 #[cfg(target_os = "macos")]
 fn gpu_present(arguments: &[String]) -> ExitCode {
     let options = match parse_gpu_present_options(arguments) {
@@ -608,10 +608,17 @@ fn run_gpu_present(
         "waits": stats.waits,
         "texture_allocations": stats.texture_allocations,
         "pipeline_compiles": stats.pipeline_compiles,
+        "render_pass_allocations": stats.render_pass_allocations,
         "frames_in_flight": presenter.frames_in_flight(),
         "upload_ns": stats.upload_ns,
         "encode_ns": stats.encode_ns,
         "wait_ns": stats.wait_ns,
+        "gpu_time_ns": stats.gpu_time_ns,
+        "gpu_timed_frames": stats.gpu_timed_frames,
+        "gpu_execution_time_ns_mean": (stats.gpu_timed_frames > 0).then(|| {
+            stats.gpu_time_ns as f64 / stats.gpu_timed_frames as f64
+        }),
+        "gpu_timestamps_available": stats.gpu_timed_frames > 0,
         "total_ns": total_ns,
         "window_closed": window_closed,
         "stopped_early": stopped_early,
@@ -779,12 +786,13 @@ fn run_gpu_bench(
     let reference = backend
         .render_triangle(options.width, options.height, BACKGROUND, VERTICES, COLOR)
         .map_err(|error| error.to_string())?;
+    let mut readback_buffer = Vec::new();
     let first = renderer
-        .render(BACKGROUND, VERTICES, COLOR)
+        .render_into(BACKGROUND, VERTICES, COLOR, &mut readback_buffer)
         .map_err(|error| error.to_string())?;
     if reference.width != first.width
         || reference.height != first.height
-        || reference.pixels != first.pixels
+        || reference.pixels != readback_buffer
     {
         return Err(
             "the reusable Metal frame is not pixel-identical to the one-shot frame".to_owned(),
@@ -804,7 +812,7 @@ fn run_gpu_bench(
 
     for _ in 1..WARMUP_FRAMES {
         renderer
-            .render(BACKGROUND, VERTICES, COLOR)
+            .render_into(BACKGROUND, VERTICES, COLOR, &mut readback_buffer)
             .map_err(|error| error.to_string())?;
     }
     if options.compare {
@@ -824,7 +832,14 @@ fn run_gpu_bench(
     let before = renderer.stats();
     for index in 0..options.frames {
         if index % 2 == 0 {
-            time_reusable_frame(&mut renderer, BACKGROUND, VERTICES, COLOR, &mut samples)?;
+            time_reusable_frame(
+                &mut renderer,
+                BACKGROUND,
+                VERTICES,
+                COLOR,
+                &mut readback_buffer,
+                &mut samples,
+            )?;
             if options.compare {
                 time_one_shot_frame(
                     backend,
@@ -848,7 +863,14 @@ fn run_gpu_bench(
                     &mut one_shot_samples,
                 )?;
             }
-            time_reusable_frame(&mut renderer, BACKGROUND, VERTICES, COLOR, &mut samples)?;
+            time_reusable_frame(
+                &mut renderer,
+                BACKGROUND,
+                VERTICES,
+                COLOR,
+                &mut readback_buffer,
+                &mut samples,
+            )?;
         }
     }
     let after = renderer.stats();
@@ -865,12 +887,30 @@ fn run_gpu_bench(
     if after.target_allocations != 1
         || after.buffer_allocations != 2
         || after.queue_allocations != 1
+        || after.render_pass_allocations != 1
     {
         return Err(format!(
-            "the reusable renderer allocated {} target(s), {} buffer(s) and {} queue(s)",
-            after.target_allocations, after.buffer_allocations, after.queue_allocations
+            "the reusable renderer allocated {} target(s), {} buffer(s), {} queue(s) and {} render pass(es)",
+            after.target_allocations,
+            after.buffer_allocations,
+            after.queue_allocations,
+            after.render_pass_allocations
         ));
     }
+    let readback_allocations = after
+        .readback_allocations
+        .saturating_sub(before.readback_allocations);
+    let readback_reuses = after.readback_reuses.saturating_sub(before.readback_reuses);
+    if readback_allocations != 0 || readback_reuses != frames {
+        return Err(format!(
+            "the reusable renderer allocated {readback_allocations} readback buffer(s) and reused {readback_reuses} times for {frames} frames"
+        ));
+    }
+    let gpu_time_ns = after.gpu_time_ns.saturating_sub(before.gpu_time_ns);
+    let gpu_timed_frames = after
+        .gpu_timed_frames
+        .saturating_sub(before.gpu_timed_frames);
+    let gpu_mean_ns = (gpu_timed_frames > 0).then(|| gpu_time_ns as f64 / gpu_timed_frames as f64);
 
     let submit_ns = after.submit_ns.saturating_sub(before.submit_ns) / frames;
     let wait_ns = after.wait_ns.saturating_sub(before.wait_ns) / frames;
@@ -970,6 +1010,14 @@ fn run_gpu_bench(
         .wait_ns
         .saturating_sub(readback_free_before.wait_ns)
         / frames;
+    let readback_free_gpu_time_ns = readback_free_after
+        .gpu_time_ns
+        .saturating_sub(readback_free_before.gpu_time_ns);
+    let readback_free_gpu_timed_frames = readback_free_after
+        .gpu_timed_frames
+        .saturating_sub(readback_free_before.gpu_timed_frames);
+    let readback_free_gpu_mean_ns = (readback_free_gpu_timed_frames > 0)
+        .then(|| readback_free_gpu_time_ns as f64 / readback_free_gpu_timed_frames as f64);
 
     let one_shot = if options.compare {
         let one_shot = gpu_bench_timing(&mut one_shot_samples);
@@ -1012,9 +1060,16 @@ fn run_gpu_bench(
             "submit_ns_mean": submit_ns,
             "wait_ns_mean": wait_ns,
             "readback_ns_mean": readback_ns,
+            "gpu_time_ns": gpu_time_ns,
+            "gpu_timed_frames": gpu_timed_frames,
+            "gpu_execution_time_ns_mean": gpu_mean_ns,
+            "gpu_timestamps_available": gpu_timed_frames > 0,
             "target_allocations": after.target_allocations,
             "buffer_allocations": after.buffer_allocations,
             "queue_allocations": after.queue_allocations,
+            "render_pass_allocations": after.render_pass_allocations,
+            "readback_allocations": readback_allocations,
+            "readback_reuses": readback_reuses,
             "submissions": submissions,
             "waits": waits,
             "readbacks": readbacks,
@@ -1029,13 +1084,18 @@ fn run_gpu_bench(
             "target_allocations": readback_free_after.target_allocations,
             "buffer_allocations": readback_free_after.buffer_allocations,
             "queue_allocations": readback_free_after.queue_allocations,
+            "render_pass_allocations": readback_free_after.render_pass_allocations,
+            "gpu_time_ns": readback_free_gpu_time_ns,
+            "gpu_timed_frames": readback_free_gpu_timed_frames,
+            "gpu_execution_time_ns_mean": readback_free_gpu_mean_ns,
+            "gpu_timestamps_available": readback_free_gpu_timed_frames > 0,
             "submissions": readback_free_submissions,
             "waits": readback_free_waits,
             "readbacks": readback_free_readbacks,
             "one_shot": readback_free_one_shot,
         },
         "one_shot": one_shot,
-        "note": "Offscreen Metal probe over a reusable triangle pass; the readback-free path does not copy pixels and is only valid when the caller does not need CPU pixels; not a presented game frame, game FPS, 1% low, GPU utilisation or compatibility result.",
+        "note": "Offscreen Metal probe over a reusable triangle pass; the readback-free path does not copy pixels and is only valid when the caller does not need CPU pixels; GPU execution time is from completed command-buffer timestamps when reported; not a presented game frame, game FPS, 1% low, GPU utilisation or compatibility result.",
     }))
 }
 
@@ -1045,11 +1105,12 @@ fn time_reusable_frame(
     background: Rgba8,
     vertices: [[f32; 2]; 3],
     color: Rgba8,
+    readback: &mut Vec<u8>,
     samples: &mut Vec<u64>,
 ) -> Result<(), String> {
     let started = Instant::now();
     let frame = renderer
-        .render(background, vertices, color)
+        .render_into(background, vertices, color, readback)
         .map_err(|error| error.to_string())?;
     samples.push(elapsed_ns(started));
     if !frame.status.is_completed() {
@@ -1826,6 +1887,19 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         );
     }
     if limit == 0 {
+        println!(
+            "{}",
+            format_run_metrics(&RunMetrics {
+                probe: std::time::Duration::ZERO,
+                metal: std::time::Duration::ZERO,
+                load: load_time,
+                install: std::time::Duration::ZERO,
+                tls: std::time::Duration::ZERO,
+                execute: std::time::Duration::ZERO,
+                instructions: 0,
+                heap_peak: 0,
+            })
+        );
         println!("execute: not requested (pass --execute <n> to run the interpreter)");
         return ExitCode::SUCCESS;
     }
@@ -1950,6 +2024,8 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             println!(
                 "{}",
                 format_run_metrics(&RunMetrics {
+                    probe: std::time::Duration::ZERO,
+                    metal: std::time::Duration::ZERO,
                     load: load_time,
                     install: install_time,
                     tls: tls_time,
@@ -2001,6 +2077,8 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             println!(
                 "{}",
                 format_run_metrics(&RunMetrics {
+                    probe: std::time::Duration::ZERO,
+                    metal: std::time::Duration::ZERO,
                     load: load_time,
                     install: install_time,
                     tls: tls_time,
@@ -2071,10 +2149,13 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     );
     // Run this before loading the guest. The asset path is independent of guest execution, and a
     // bounded decode result must not disappear when the title stops before its first asset call.
+    let probe_started = Instant::now();
     let asset_line = native_asset_line(&image_path);
+    let probe_time = probe_started.elapsed();
 
     // The real Metal device is created here, once, and retained by the D3D12.X device object when
     // the title asks for one. There is never a second Metal device or GPU manager.
+    let metal_started = Instant::now();
     let metal = arcane_platform::gpu::MetalBackend::initialize().map(Arc::new);
     let metal_info = match &metal {
         Ok(backend) => {
@@ -2094,6 +2175,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             None
         }
     };
+    let metal_time = metal_started.elapsed();
     let mut gfx_line = match &metal_info {
         Some(info) => format!(
             "H GFX: BLOCKED — Metal device \"{}\" initialized; the guest did not reach D3D12XboxCreateDevice; 0 frame(s)",
@@ -2482,18 +2564,30 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; a swap chain and presented frame are not implemented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
                 status.last_method.as_deref().unwrap_or("none"),
-                status.last_method_hresult.unwrap_or(0)
+                status.last_method_hresult.unwrap_or(0),
+                status.present_attempts,
+                status.presents,
+                match &status.first_present {
+                    Some(trace) => format!("offscreen Metal drawable; first {}", trace.summary()),
+                    None => "not presented".to_owned(),
+                }
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; no frame is presented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
-                status.last_method_hresult.unwrap_or(0)
+                status.last_method_hresult.unwrap_or(0),
+                status.present_attempts,
+                status.presents,
+                match &status.first_present {
+                    Some(trace) => format!("offscreen Metal drawable; first {}", trace.summary()),
+                    None => "not presented".to_owned(),
+                }
             ),
             (_, _, Some(hresult)) => format!(
                 "H GFX: BLOCKED — D3D12XboxCreateDevice failed with hr=0x{hresult:08x} after {} call(s); no device object was published; 0 frame(s)",
@@ -2569,6 +2663,8 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     println!(
         "{}",
         format_run_metrics(&RunMetrics {
+            probe: probe_time,
+            metal: metal_time,
             load: load_time,
             install: install_time,
             tls: tls_time,

@@ -20,6 +20,7 @@ pub mod probe;
 pub mod rpf;
 pub mod runtime;
 pub mod scan;
+pub mod streaming;
 
 use binary_reader::{BinaryReader, ReadError};
 use std::io::{Read, Seek};

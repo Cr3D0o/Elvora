@@ -14,6 +14,7 @@
 use crate::gpu::{
     GpuError, MetalBackend, MetalResourceStorage, MetalTexture, MetalTextureSpec, MetalTextureType,
 };
+use crate::metal_backend::command_buffer_gpu_time_ns;
 use metal::foreign_types::ForeignType;
 use objc::runtime::{Object, BOOL, NO, YES};
 use objc::{class, msg_send, sel, sel_impl};
@@ -51,9 +52,9 @@ impl MetalPresenterConfig {
     }
 }
 
-/// Cumulative facts for one presenter. All timing is CPU-side (upload, encode/commit and wait)
-/// in nanoseconds; the pinned Metal wrapper exposes no GPU timestamps, so no GPU time or FPS is
-/// reported here.
+/// Cumulative facts for one presenter. Timing includes CPU-side upload, encode/commit and wait
+/// in nanoseconds plus real command-buffer GPU execution time when Metal reports valid
+/// `GPUStartTime`/`GPUEndTime` values. CPU wait time is never substituted for GPU time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MetalPresenterStats {
     /// Frames given to `present` with valid RGBA8 bytes.
@@ -68,9 +69,15 @@ pub struct MetalPresenterStats {
     pub resizes: u64,
     pub texture_allocations: u64,
     pub pipeline_compiles: u64,
+    /// Render-pass descriptors owned by the presenter (one, reused for every frame).
+    pub render_pass_allocations: u64,
     pub upload_ns: u64,
     pub encode_ns: u64,
     pub wait_ns: u64,
+    /// Sum of real command-buffer GPU execution time across timed frames.
+    pub gpu_time_ns: u64,
+    /// Number of completed frames whose command buffer reported a valid GPU timestamp.
+    pub gpu_timed_frames: u64,
     /// Current drawable size in pixels.
     pub drawable_width: u32,
     pub drawable_height: u32,
@@ -471,6 +478,7 @@ pub struct MetalPresenter {
     width: u32,
     height: u32,
     stats: MetalPresenterStats,
+    render_pass: metal::RenderPassDescriptor,
     descriptor_size: (u32, u32),
 }
 
@@ -543,9 +551,12 @@ impl MetalPresenter {
         )?;
         let queue = device.new_command_queue();
 
+        let render_pass =
+            objc::rc::autoreleasepool(|| metal::RenderPassDescriptor::new().to_owned());
         let stats = MetalPresenterStats {
             texture_allocations: 2,
             pipeline_compiles: 1,
+            render_pass_allocations: 1,
             drawable_width: config.width,
             drawable_height: config.height,
             window_width: config.width,
@@ -565,6 +576,7 @@ impl MetalPresenter {
             width: config.width,
             height: config.height,
             stats,
+            render_pass,
             descriptor_size: (config.width, config.height),
         };
         // First geometry read does not count as a resize.
@@ -629,6 +641,10 @@ impl MetalPresenter {
                 "presented frame did not complete: {status:?}"
             )));
         }
+        if let Some(gpu_ns) = command_buffer_gpu_time_ns(&command_buffer) {
+            self.stats.gpu_time_ns = self.stats.gpu_time_ns.saturating_add(gpu_ns);
+            self.stats.gpu_timed_frames = self.stats.gpu_timed_frames.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -679,33 +695,14 @@ impl MetalPresenter {
         Self::elapsed_add(&mut self.stats.upload_ns, upload_started);
 
         let encode_started = Instant::now();
-        let encoded =
-            objc::rc::autoreleasepool(|| -> Result<Option<metal::CommandBuffer>, GpuError> {
-                let Some(drawable) = self.window.layer.next_drawable() else {
-                    return Ok(None);
-                };
-                let pass = metal::RenderPassDescriptor::new();
-                let attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
-                    GpuError::Submission(
-                        "presenter render pass has no colour attachment 0".to_owned(),
-                    )
-                })?;
-                attachment.set_texture(Some(drawable.texture()));
-                attachment.set_load_action(metal::MTLLoadAction::Clear);
-                attachment.set_store_action(metal::MTLStoreAction::Store);
-                attachment.set_clear_color(metal::MTLClearColor::new(0.0, 0.0, 0.0, 1.0));
-
-                let command_buffer = self.queue.new_command_buffer().to_owned();
-                let encoder = command_buffer.new_render_command_encoder(pass);
-                encoder.set_render_pipeline_state(&self.pipeline);
-                encoder.set_fragment_texture(0, Some(self.sources[slot].texture_ref()));
-                encoder.set_fragment_sampler_state(0, Some(&self.sampler));
-                encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
-                encoder.end_encoding();
-                command_buffer.present_drawable(drawable);
-                command_buffer.commit();
-                Ok(Some(command_buffer))
-            })?;
+        let encoded = Self::encode_present_frame(
+            &self.window,
+            &self.queue,
+            &self.pipeline,
+            &self.sampler,
+            self.sources[slot].texture_ref(),
+            &self.render_pass,
+        )?;
 
         let Some(command_buffer) = encoded else {
             Self::elapsed_add(&mut self.stats.encode_ns, encode_started);
@@ -727,6 +724,97 @@ impl MetalPresenter {
             presented: true,
             drawable_width: drawable_size.0,
             drawable_height: drawable_size.1,
+        })
+    }
+
+    /// Present a guest GPU texture directly, without an upload or CPU readback. The source
+    /// geometry and colour format are validated first; the drawable is sampled in one render pass.
+    pub fn present_texture(&mut self, source: &MetalTexture) -> Result<PresentOutcome, GpuError> {
+        if !source.supports_presentation() {
+            return Err(GpuError::Resource(format!(
+                "texture {}x{} depth={} array={} samples={} format={:?} cannot be presented",
+                source.width(),
+                source.height(),
+                source.depth(),
+                source.array_length(),
+                source.sample_count(),
+                source.pixel_format()
+            )));
+        }
+        self.stats.submitted = self.stats.submitted.saturating_add(1);
+        let drawable_size = self.update_drawable_size();
+        if drawable_size.0 == 0 || drawable_size.1 == 0 {
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
+            self.stats.drawable_misses = self.stats.drawable_misses.saturating_add(1);
+            return Ok(PresentOutcome {
+                presented: false,
+                drawable_width: 0,
+                drawable_height: 0,
+            });
+        }
+        let slot = self.next_slot;
+        self.wait_slot_free(slot)?;
+        let encode_started = Instant::now();
+        let encoded = Self::encode_present_frame(
+            &self.window,
+            &self.queue,
+            &self.pipeline,
+            &self.sampler,
+            source.texture_ref(),
+            &self.render_pass,
+        )?;
+        let Some(command_buffer) = encoded else {
+            Self::elapsed_add(&mut self.stats.encode_ns, encode_started);
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
+            self.stats.drawable_misses = self.stats.drawable_misses.saturating_add(1);
+            return Ok(PresentOutcome {
+                presented: false,
+                drawable_width: drawable_size.0,
+                drawable_height: drawable_size.1,
+            });
+        };
+        Self::elapsed_add(&mut self.stats.encode_ns, encode_started);
+        self.stats.presented = self.stats.presented.saturating_add(1);
+        self.pending.push_back((command_buffer, slot));
+        self.next_slot = (slot + 1) % 2;
+        self.descriptor_size = drawable_size;
+        Ok(PresentOutcome {
+            presented: true,
+            drawable_width: drawable_size.0,
+            drawable_height: drawable_size.1,
+        })
+    }
+
+    fn encode_present_frame(
+        window: &WindowState,
+        queue: &metal::CommandQueue,
+        pipeline: &metal::RenderPipelineState,
+        sampler: &metal::SamplerState,
+        source: &metal::TextureRef,
+        pass: &metal::RenderPassDescriptorRef,
+    ) -> Result<Option<metal::CommandBuffer>, GpuError> {
+        objc::rc::autoreleasepool(|| {
+            let Some(drawable) = window.layer.next_drawable() else {
+                return Ok(None);
+            };
+            let attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
+                GpuError::Submission("presenter render pass has no colour attachment 0".to_owned())
+            })?;
+            attachment.set_texture(Some(drawable.texture()));
+            attachment.set_load_action(metal::MTLLoadAction::Clear);
+            attachment.set_store_action(metal::MTLStoreAction::Store);
+            attachment.set_clear_color(metal::MTLClearColor::new(0.0, 0.0, 0.0, 1.0));
+
+            let command_buffer = queue.new_command_buffer().to_owned();
+            let encoder = command_buffer.new_render_command_encoder(pass);
+            encoder.set_render_pipeline_state(pipeline);
+            encoder.set_fragment_texture(0, Some(source));
+            encoder.set_fragment_sampler_state(0, Some(sampler));
+            encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            encoder.end_encoding();
+            command_buffer.present_drawable(drawable);
+            command_buffer.commit();
+            Ok(Some(command_buffer))
         })
     }
 

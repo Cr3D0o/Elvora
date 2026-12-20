@@ -455,27 +455,36 @@ fn inflate(
 }
 
 /// Inflates `head`, then appends 16-byte-aligned continuation chunks while `stop` says so.
+/// Continuation bytes are inflated directly into the joined buffer, with no temporary Vec.
 fn joined(
     reader: &mut BinaryReader<std::fs::File>,
     streams: &[Stream],
     head: usize,
     mut merge: impl FnMut(&[u8]) -> bool,
 ) -> Result<(Vec<u8>, usize), String> {
-    let mut bytes = match inflate(reader, &streams[head])? {
-        Some(bytes) => bytes,
-        None => return Ok((Vec::new(), 1)),
-    };
+    let mut bytes = Vec::new();
+    let head_ok = carve::inflate_stream_into(reader, &streams[head], MAX_RESOURCE, &mut bytes)
+        .map_err(|error| error.to_string())?;
+    if head_ok.is_none() {
+        return Ok((Vec::new(), 1));
+    }
     let mut chunk = head;
-    while merge(&bytes) && carve::continues(streams, chunk) {
+    while (bytes.len() as u64) < MAX_RESOURCE && merge(&bytes) && carve::continues(streams, chunk) {
         let next = chunk + 1;
-        match inflate(reader, &streams[next])? {
-            Some(more) => bytes.extend_from_slice(&more),
-            None => break,
-        }
-        chunk = next;
-        if bytes.len() as u64 >= MAX_RESOURCE {
+        let remaining = MAX_RESOURCE - bytes.len() as u64;
+        let before = bytes.len();
+        let appended = carve::inflate_stream_into(reader, &streams[next], remaining, &mut bytes)
+            .map_err(|error| error.to_string())?;
+        if appended.is_none() {
+            bytes.truncate(before);
             break;
         }
+        // An XML continuation that starts a new document belongs to the next resource.
+        if xml_start(&bytes[before..]) {
+            bytes.truncate(before);
+            break;
+        }
+        chunk = next;
     }
     Ok((bytes, chunk - head + 1))
 }

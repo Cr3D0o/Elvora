@@ -8,11 +8,11 @@ use std::fmt;
 
 #[cfg(target_os = "macos")]
 pub use crate::metal_backend::{
-    MetalBackend, MetalBuffer, MetalCommandQueue, MetalCommandStatus, MetalComputePipeline,
-    MetalComputeRun, MetalFence, MetalFrame, MetalFrameRenderer, MetalFrameRendererStats,
-    MetalInfo, MetalRenderCommand, MetalResourceStorage, MetalShaderStats, MetalSubmission,
-    MetalTexture, MetalTextureSpec, MetalTextureType, ShaderCompileHandle,
-    MAX_RENDER_COMMANDS_PER_SUBMIT,
+    MetalBackend, MetalBuffer, MetalBufferCopy, MetalCommandQueue, MetalCommandStatus,
+    MetalComputePipeline, MetalComputeRun, MetalFence, MetalFrame, MetalFrameInfo,
+    MetalFrameRenderer, MetalFrameRendererStats, MetalInfo, MetalPresentedFrame,
+    MetalRenderCommand, MetalResourceStorage, MetalShaderStats, MetalSubmission, MetalTexture,
+    MetalTextureSpec, MetalTextureType, ShaderCompileHandle, MAX_RENDER_COMMANDS_PER_SUBMIT,
 };
 #[cfg(target_os = "macos")]
 pub use crate::presenter::{

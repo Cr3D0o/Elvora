@@ -15,8 +15,10 @@ engineer-days**.
   frames. It does not present a game frame.
 - The real frame source in the launcher is VORTEX, logged as **five-second report windows**, not
   per-frame samples. A five-second window cannot produce a true per-frame 1% or 0.1% low.
-- Offscreen Metal frames are real GPU work but not a game frame. `metal` 0.29 exposes no
-  `GPUStartTime`/`GPUEndTime` and there is no counter sampler or VRAM accounting.
+- Offscreen Metal frames are real GPU work but not a game frame. The `metal` 0.29 wrapper has no
+  typed GPU timestamp API, so the backend reads `GPUStartTime`/`GPUEndTime` from completed
+  command buffers through Objective-C `msg_send!`. There is still no counter sampler, GPU
+  utilisation counter or VRAM accounting.
 - The JIT has synthetic translation/execution benchmarks. It is not wired into `Engine::run`.
 - Rosetta is only an installation/relink option. There is no same-game, same-scene Rosetta run to
   compare with ARCANE.
@@ -50,15 +52,31 @@ read the clock. Register allocation is included in translation time; it is not s
 ### `arcane profile`
 
 ```sh
-arcane profile frames [--frames <n>] [--width <n>] [--height <n>] [--json] [--overhead]
+arcane profile frames [--frames <n>] [--width <n>] [--height <n>] [--json] [--overhead] [--no-readback]
 arcane profile jit [--iterations <n>] [--optimization none|basic] [--adaptive] [--json]
 arcane profile compare <before.json> <after.json> [--allow-config] [--json]
 ```
 
-`frames` uses the real reusable Metal frame renderer on an Apple-silicon Metal device. It performs
-five warm-up frames, one reference correctness render, then times each measured frame including
-submit, completion wait and CPU readback. It records submit/wait/readback nanoseconds and actual
-allocation counts. GPU execution time, utilisation and VRAM are **null** with a reason.
+`frames` uses the reusable Metal frame renderer on an Apple-silicon Metal device. It performs
+five warm-up frames, checks the centre pixel of the first measured frame against an independent
+one-shot reference render in default mode, then times each measured frame.
+By default the measured interval includes submit, completion wait and CPU readback into
+one reusable `Vec<u8>`; `--no-readback` omits the CPU copy and still waits for GPU completion
+(only the separate one-shot reference render is checked in that mode).
+It records separate CPU submit/wait/readback nanoseconds and actual allocation/reuse counts
+(target, buffer, queue, render pass, readback allocations and readback reuses). GPU execution
+time is the mean of completed command-buffer `GPUStartTime`→`GPUEndTime` intervals over the
+measured frames that report valid timestamps, with `gpu_timed_frames` and `measured_frames`
+recording coverage and a reliability note when coverage is partial. When no frame reports valid
+timestamps, GPU time stays `null` and `unavailable_reason` says why. A derived synchronization
+wait (CPU wait minus GPU execution) is emitted only when every measured frame has a GPU
+timestamp. GPU utilisation and VRAM remain **null** with a reason.
+
+A `MetalFrameRenderer` keeps one owned render-pass descriptor, one target, one queue and one
+staging buffer; `wait_into`/`render_into` reuse a caller buffer instead of allocating a new pixel
+`Vec` each frame. `MetalPresenter` likewise keeps one owned render-pass descriptor and reports its
+own GPU execution time and render-pass allocation count. `MetalBackend` trims its hot shader
+cache when system memory pressure is reported.
 
 `jit` runs `mov rax,5; add rax,3; ret` through the existing JIT. It measures one cold run, one
 compile/hot run, 5,000 hot runs by default, and a paired timing-off/timing-on loop. It reports
@@ -76,11 +94,52 @@ superiority claim. A missing field stays `null`; it is never zero-filled.
 
 ## Measurements
 
-Hardware: Apple M3, 64×64 offscreen target, release build, macOS 27.2.1, Elvora 0.1.0.
+Hardware: Apple M3, release build, macOS 27.2.1, Elvora 0.1.0.
 
-### Offscreen Metal frame probe
+### Performance optimisation pass (2026-12-20)
 
-10,000 measured frames, 5 warm-up frames:
+256×256 offscreen target, 300 measured frames per run, one warm-up and three samples in
+`benchmarks/xbox-runtime/results/2026-12-20-performance-optimisation.json`:
+
+| Metric (median) | `profile-frames` | `profile-frames-noreadback` |
+|---|---:|---:|
+| Mean frame time | 0.380 ms | 0.346 ms |
+| p50 / p95 frame time | 0.294 / 0.753 ms | 0.269 / 0.714 ms |
+| Mean synthetic FPS | 2,629.808 | 2,889.263 |
+| CPU submit | 8.285 µs | 8.787 µs |
+| CPU completion wait | 345.319 µs | 337.222 µs |
+| CPU readback | 28.954 µs | 0 (omitted) |
+| GPU command-buffer execution | 74.293 µs | 73.330 µs |
+| Process RSS | 18.89 MB | 18.43 MB |
+| Peak footprint | 65.09 MB | 64.90 MB |
+| Target / buffer / queue / render-pass allocations | 1 / 2 / 1 / 1 | 1 / 2 / 1 / 1 |
+| Readback allocations / reuses | 1 / 304 | 0 / 0 |
+
+GPU timestamps were valid for all 300 measured frames. Completion wait is about 91% of the mean
+frame, while GPU execution is about 74 µs (20% of the frame), so the probe is classified as
+**synchronization-bound** with real GPU execution reported separately. GPU execution is
+`GPUEndTime − GPUStartTime` for the command buffer; it does not include queue latency or CPU
+readback. The one readback allocation is reused for all 305 warm-up and measured frames.
+
+Startup, loading and asset streaming were also recorded with one warm-up and three samples:
+
+| Profile | Result (median) | Memory (max RSS / peak footprint) | Swap delta |
+| --- | --- | ---: | ---: |
+| `xbox-load` | load 80 ms | 135.23 / 128.24 MB | 0 MB |
+| `xbox-map` | 0.05 s real | 193.95 / 188.40 MB | 0 MB |
+| `xbox-start-50m` | 50M instructions in 5,502 ms; 8,807,649 instructions/s; probe 42 ms; Metal 35 ms; load 99 ms; total 5,676 ms | 232.42 / 222.54 MB | 0 MB |
+| `asset-load` | 32 assets, 393,104 inflated bytes, 512 requests coalesced to 480, 0.03 s | 4.75 / 3.97 MB | 0 MB |
+
+Memory stays within run-to-run noise of the saved pre-change records; no load or rendering
+speedup is claimed. `total_ms` and throughput now include `probe_ms` and `metal_ms`, so the
+startup throughput value is about 1–3% lower than the earlier load+execute-only total while
+remaining above the 8,000,000 instructions/s floor. `xbox-start` prints `probe_ms` and
+`metal_ms` on the `astrix:` line, and `xbox-load` prints `astrix:` when `--execute` is not
+requested. System swap stayed at its 478.69 MB baseline before, during and after every sample.
+
+### Earlier 64×64 offscreen Metal frame probe (CPU-only timing)
+
+10,000 measured frames, 5 warm-up frames (before command-buffer GPU timestamps were added):
 
 | Metric | Result |
 |---|---:|
@@ -149,34 +208,41 @@ normal path avoids this cost. This is instrumentation overhead, not game profili
 
 ## Bottleneck results
 
-- The offscreen Metal probe returns **unknown**, not synchronization-bound. The synchronous
-  completion wait is 0.360 ms of the 0.374 ms frame (96.5%), but `metal` 0.29 has no GPU timestamp,
-  so the probe cannot separate synchronization from GPU execution. The wait is reported as an
-  observation only. CPU submit plus readback is 3.5%, below the 60% CPU-execution threshold. The
-  table above is one 10,000-frame run; repeat runs stay in the same range.
-- GPU execution time, GPU utilisation and shader compilation time are missing, so a GPU-bound
-  diagnosis is not possible.
-- The JIT report correctly returns **unknown**: it has CPU phase evidence but no frame time and no
+- The 2026-12-20 256×256 offscreen probe is classified as **synchronization-bound**: completion
+  wait is 90% of the mean frame, while separately measured GPU execution is 75 µs (20%). CPU
+  submit plus readback is about 10%, below the 60% CPU-execution threshold. The result still
+  describes an offscreen synthetic triangle, not a game frame.
+- GPU utilisation, per-pass GPU breakdown and shader compilation time remain missing, so a
+  utilisation-based GPU-bound diagnosis is not possible; command-buffer execution time and
+  derived synchronization wait are now measured.
+- The JIT report returns **unknown**: it has CPU phase evidence but no frame time and no
   GPU/synchronization evidence.
 - No real game bottleneck is classified.
 
 ## Tests
 
-- `arcane-runtime --lib`: **16 passed**.
-- `arcane --lib`/CLI tests: **33 passed**, including option bounds, null GPU fields, 0.1% refusal,
-  comparison gates for sample/iteration counts, CPU identity and engine version, and the real JIT
-  fixture.
-- `arcane-cpu --lib`: **289 passed, 13 ignored**; the 13 are release benchmark probes.
-- `arcane-platform --lib`: **66 passed**.
-- `cargo test --workspace`: passed.
-- `cargo clippy -p arcane-platform -p arcane-xbox -p arcane-runtime -p arcane-cpu -p arcane --all-targets -- -D warnings`: passed.
-- `cargo fmt --all --check`: passed.
-- `arcane profile frames --frames 20 --json`: passed and produced a schema-valid report.
-- `arcane profile jit --iterations 1000 --json`: passed and returned `rax=8`.
-- `arcane profile compare` compatible frame and JIT reports: passed; mismatched workloads and
-  configurations are refused unless `--allow-config` is explicit.
-- `swift test --filter PerformanceLabTests` and `swift test --filter VXLiveStatsTests`: passed. The
-  Swift performance model and five-second VX-window tests were not changed.
+- `cargo test -p arcane-platform`: **98 passed**; includes GPU timestamp validation,
+  reusable readback/render-pass allocation tests and pressure trim of the hot shader cache.
+- `cargo test -p arcane-runtime performance`: **12 passed**; includes `PhaseStats` validation,
+  percentiles and empty/negative/non-finite rejection.
+- `cargo test -p arcane profile::tests`: **9 passed**; includes separate GPU timing, `--no-readback`
+  and JSON schema options. `metrics::tests`: **2 passed**; `total_ms` includes probe and Metal
+  phases.
+- `cargo test -p arcane-xbox memory_pressure`: **1 passed**; the device-state test covers pressure
+  cache clearing and paused caching until normal pressure returns.
+- `cargo clippy -p arcane -p arcane-platform -p arcane-runtime -p arcane-xbox --all-targets -- -D warnings`: passed.
+- Release build of `arcane` and `xbox-assets`: passed.
+- `arcane profile frames --frames 5 --width 64 --height 64 --json` and the same with
+  `--no-readback`: passed, with GPU timestamps reported as available.
+- `arcane gpu-bench --frames 120 --width 256 --height 256`: passed; reusable and readback-free
+  loops kept target/buffer/queue/render-pass allocations at 1/2/1/1 and reported GPU time.
+- `python3 benchmarks/xbox-runtime/measure.py`: seven profiles, one warm-up and three samples,
+  saved to `benchmarks/xbox-runtime/results/2026-12-20-performance-optimisation.json`.
+- `measure.py --check` accepts both older saved records and the new record; render checks enforce
+  readback, allocation/reuse and GPU-timestamp invariants, and `--profiles` limits a check to the
+  selected profiles.
+- Prior measurements in this document were recorded before this pass; earlier workspace and
+  Swift test results remain in the repository history.
 
 ## Missing metrics and limitations
 
@@ -184,13 +250,15 @@ normal path avoids this cost. This is instrumentation overhead, not game profili
   synthetic offscreen results.
 - VORTEX data remains five-second report windows. Its 1% low is not a per-frame 1% low.
 - No Rosetta run. `rosetta.available` is false and no number is fabricated.
-- No GPU timestamps, utilisation, VRAM or Metal counter sampling; `metal` 0.29 lacks the timestamp
-  API. CPU `wait_ns` is not GPU time.
+- No GPU utilisation, per-pass GPU breakdown, VRAM or Metal counter sampling. Command-buffer
+  `GPUStartTime`/`GPUEndTime` execution time is available on this Metal device and is reported
+  separately; CPU `wait_ns` includes queue latency and is not GPU time.
 - No separate register-allocation, SIMD execution, thread-scheduling or allocator timing. Register
   allocation is inside translation; the others are absent.
 - The JIT fixture has no persistent cache, so cached-versus-uncached comparison is not exposed.
-- The profiler does not yet hook the Metal presenter, a game command list or the VORTEX process;
-  `gpu-present` reports its own CPU upload/encode/wait counters separately.
+- `profile frames` does not hook the Metal presenter, a game command list or the VORTEX process;
+  `gpu-present` reports its own CPU upload/encode/wait counters plus GPU time and render-pass
+  allocations separately. Presented game frames remain unmeasured.
 - The comparison is descriptive; it has no bootstrap interval and never produces a superiority
   verdict. It refuses different sample/iteration counts, CPU brands, architectures and engine
   versions; a default 300-frame synthetic run is also shorter than five seconds, so it is marked as
@@ -202,8 +270,8 @@ normal path avoids this cost. This is instrumentation overhead, not game profili
 1. Hook the native `MetalPresenter` and a real per-frame timestamp source into the profiler; keep a
    synthetic basis distinct from a presented game frame.
 2. Add a supported VORTEX frame trace or per-frame hook so 1%/0.1% lows have per-frame evidence.
-3. Add Metal counter sampling and, if the wrapper permits, command-buffer GPU time; never infer
-   GPU time from CPU wait.
+3. Add Metal counter sampling for utilisation and per-pass breakdown; keep command-buffer GPU
+   execution time separate and never infer GPU time from CPU wait.
 4. Run identical game, scene, settings and build on ARCANE and Rosetta; only then publish a
    comparison with intervals.
 5. Add cached-versus-uncached and Basic-versus-None suites to the JIT report, with repeated runs and
@@ -216,7 +284,9 @@ normal path avoids this cost. This is instrumentation overhead, not game profili
 cd elvora-launcher/rust
 cargo test --workspace
 cargo run --release -p arcane -- profile frames --frames 10000 --json
+cargo run --release -p arcane -- profile frames --frames 300 --no-readback --json
 cargo run --release -p arcane -- profile frames --frames 300 --overhead --json
+cargo run --release -p arcane -- gpu-bench --frames 120 --width 256 --height 256
 cargo run --release -p arcane -- profile jit --iterations 5000 --json
 cargo run --release -p arcane -- profile jit --iterations 5000 --optimization none --json
 cargo run --release -p arcane -- profile compare before.json after.json --json

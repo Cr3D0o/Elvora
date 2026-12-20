@@ -10,7 +10,6 @@
 
 use crate::rpf::{self, Header};
 use binary_reader::{BinaryReader, ReadError};
-use flate2::read::ZlibDecoder;
 use flate2::{Decompress, FlushDecompress, Status};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
@@ -538,31 +537,114 @@ impl Carve {
     }
 }
 
+/// Appends the inflated bytes of one indexed stream to `output`, inflating directly from the
+/// archive in buffered steps. Compressed bytes are never copied into a temporary `Vec`, and
+/// decompressed bytes go straight into `output`. The output is pre-sized from the stream's
+/// indexed inflated length, and on failure, truncation or cap overflow `output` is left exactly
+/// as it was. `Ok(None)` means the stream is invalid or truncated, has no zlib end marker, is
+/// too large to store, or would exceed `max_inflated`.
+pub fn inflate_stream_into<S: Read + Seek>(
+    reader: &mut BinaryReader<S>,
+    stream: &Stream,
+    max_inflated: u64,
+    output: &mut Vec<u8>,
+) -> Result<Option<()>, ReadError> {
+    let start = output.len();
+    if start as u64 > max_inflated || stream.stored == 0 || stream.stored > MAX_STORED_STREAM {
+        return Ok(None);
+    }
+    let Some(end) = stream.offset.checked_add(stream.stored) else {
+        return Ok(None);
+    };
+    if end > reader.len() {
+        return Ok(None);
+    }
+    let remaining = max_inflated - start as u64;
+    // Reserve from the indexed length, capped so corrupt metadata cannot request a huge buffer
+    // up front. The inflater still grows normally if the real output is larger.
+    let reserve = stream.inflated.min(remaining).min(32 << 20) as usize;
+    output.reserve(reserve);
+    let mut input = vec![0_u8; INFLATE_CHUNK];
+    let mut decompressor = Decompress::new(true);
+    let mut from = stream.offset;
+    // Start with a small writable window that fits the indexed length, then grow it up to one
+    // chunk so corrupt metadata understating the inflated size cannot cause byte-wise loops.
+    let mut grow_cap = stream.inflated.clamp(1, INFLATE_CHUNK as u64) as usize;
+    while from < end {
+        let take = (end - from).min(input.len() as u64) as usize;
+        reader.read_exact_at(from, &mut input[..take])?;
+        let mut consumed_chunk = 0usize;
+        loop {
+            let before_in = decompressor.total_in();
+            let before_out = decompressor.total_out();
+            let produced_so_far = (output.len() - start) as u64;
+            let room = remaining.saturating_sub(produced_so_far);
+            // One extra byte lets an inflater that would exceed the cap produce output and be
+            // detected instead of silently stopping exactly at the cap.
+            let grow = room.saturating_add(1).min(grow_cap as u64) as usize;
+            let out_start = output.len();
+            output.resize(out_start + grow, 0);
+            let status = match decompressor.decompress(
+                &input[consumed_chunk..take],
+                &mut output[out_start..],
+                FlushDecompress::None,
+            ) {
+                Ok(status) => status,
+                Err(error) => {
+                    output.truncate(start);
+                    return Err(ReadError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        error.to_string(),
+                    )));
+                }
+            };
+            let produced = (decompressor.total_out() - before_out) as usize;
+            let consumed = (decompressor.total_in() - before_in) as usize;
+            output.truncate(out_start + produced);
+            if (output.len() - start) as u64 > remaining {
+                output.truncate(start);
+                return Ok(None);
+            }
+            consumed_chunk += consumed;
+            match status {
+                Status::StreamEnd => {
+                    // The indexed stored extent ends with this stream's end marker. Trailing
+                    // stored bytes after StreamEnd are not part of the compressed stream.
+                    return Ok(Some(()));
+                }
+                _ if produced == 0 && consumed == 0 => {
+                    if consumed_chunk >= take {
+                        break;
+                    }
+                    output.truncate(start);
+                    return Ok(None);
+                }
+                _ => grow_cap = grow_cap.saturating_mul(2).min(INFLATE_CHUNK),
+            }
+        }
+        from += take as u64;
+    }
+    // Stored bytes ended without a zlib end marker: the stream is truncated or corrupt.
+    output.truncate(start);
+    Ok(None)
+}
+
 /// Inflates one indexed stream again, without carrying it during the walk.
 pub fn inflate_stream<S: Read + Seek>(
     reader: &mut BinaryReader<S>,
     stream: &Stream,
     max_inflated: u64,
 ) -> Result<Option<Vec<u8>>, ReadError> {
-    if stream.stored == 0 || stream.stored > MAX_STORED_STREAM {
-        return Ok(None);
-    }
-    let mut stored = vec![0u8; stream.stored as usize];
-    reader.read_exact_at(stream.offset, &mut stored)?;
-    let mut decoder = ZlibDecoder::new(&stored[..]);
     let mut output = Vec::new();
-    decoder
-        .by_ref()
-        .take(max_inflated + 1)
-        .read_to_end(&mut output)?;
-    if output.len() as u64 > max_inflated {
-        return Ok(None);
+    match inflate_stream_into(reader, stream, max_inflated, &mut output)? {
+        Some(()) => Ok(Some(output)),
+        None => Ok(None),
     }
-    Ok(Some(output))
 }
 
 /// Inflates several consecutive streams and joins them in archive order, capped at
-/// `max_inflated` bytes; `None` when the cap or a stream's own limit is exceeded.
+/// `max_inflated` bytes; `None` when the cap or a stream's own limit is exceeded. Each part is
+/// inflated directly into the joined buffer, with no temporary per-stream allocation.
 pub fn inflate_run<S: Read + Seek>(
     reader: &mut BinaryReader<S>,
     streams: &[Stream],
@@ -572,12 +654,11 @@ pub fn inflate_run<S: Read + Seek>(
     if total > max_inflated {
         return Ok(None);
     }
-    let mut joined = Vec::with_capacity(total as usize);
+    let mut joined = Vec::with_capacity(total.min(256 << 20) as usize);
     for stream in streams {
         let remaining = max_inflated - joined.len() as u64;
-        match inflate_stream(reader, stream, remaining)? {
-            Some(bytes) => joined.extend_from_slice(&bytes),
-            None => return Ok(None),
+        if inflate_stream_into(reader, stream, remaining, &mut joined)?.is_none() {
+            return Ok(None);
         }
     }
     Ok(Some(joined))
@@ -741,6 +822,77 @@ mod tests {
         assert!(carved
             .index_tsv()
             .contains(&format!("0x{:X}\t", carved.streams[0].offset)));
+    }
+
+    #[test]
+    fn inflate_stream_into_appends_directly_and_leaves_output_unchanged_on_cap() {
+        let (bytes, _, _) = archive();
+        let length = bytes.len() as u64;
+        let parsed = header(length, 0x80, 0x10);
+        let mut reader = BinaryReader::new(Cursor::new(bytes)).unwrap();
+        let carved = carve(&mut reader, &parsed, 0).unwrap();
+        let mut output = Vec::with_capacity(64);
+        output.extend_from_slice(b"prefix:");
+        let position = output.as_ptr();
+        assert_eq!(
+            inflate_stream_into(&mut reader, &carved.streams[0], 1 << 20, &mut output).unwrap(),
+            Some(())
+        );
+        assert_eq!(output, b"prefix:hello");
+        assert_eq!(
+            output.as_ptr(),
+            position,
+            "appending into pre-sized output does not reallocate"
+        );
+
+        let before = output.clone();
+        assert_eq!(
+            inflate_stream_into(&mut reader, &carved.streams[1], 4, &mut output).unwrap(),
+            None,
+            "8 inflated bytes do not fit in a 4-byte cap"
+        );
+        assert_eq!(output, before, "cap refusal leaves the output untouched");
+        assert_eq!(
+            inflate_stream_into(&mut reader, &carved.streams[1], 20, &mut output).unwrap(),
+            Some(())
+        );
+        assert_eq!(output, b"prefix:helloworld!!!");
+
+        let invalid = Stream {
+            offset: 0,
+            stored: 1 << 30,
+            inflated: 1,
+            kind: "other",
+        };
+        let before = output.clone();
+        assert_eq!(
+            inflate_stream_into(&mut reader, &invalid, 1 << 20, &mut output).unwrap(),
+            None
+        );
+        assert_eq!(output, before);
+    }
+
+    #[test]
+    fn inflate_stream_into_rejects_truncated_zlib_without_touching_output() {
+        let (bytes, _, _) = archive();
+        let length = bytes.len() as u64;
+        let parsed = header(length, 0x80, 0x10);
+        let mut reader = BinaryReader::new(Cursor::new(bytes)).unwrap();
+        let carved = carve(&mut reader, &parsed, 0).unwrap();
+        let mut truncated = carved.streams[1].clone();
+        truncated.stored -= 2;
+        let mut output = b"keep:".to_vec();
+        let before = output.clone();
+        assert_eq!(
+            inflate_stream_into(&mut reader, &truncated, 1 << 20, &mut output).unwrap(),
+            None,
+            "a valid prefix without the zlib end marker is not accepted"
+        );
+        assert_eq!(output, before);
+        assert_eq!(
+            inflate_stream(&mut reader, &truncated, 1 << 20).unwrap(),
+            None
+        );
     }
 
     #[test]
