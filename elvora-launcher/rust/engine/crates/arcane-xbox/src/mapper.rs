@@ -1,8 +1,9 @@
 //! A real host mapper for an Xbox PE32+ image.
 //!
-//! The mapper takes the validated [`MemoryPlan`] and the image bytes, reserves one anonymous
-//! host arena, copies each section's file bytes, zero-fills the BSS tail, and applies protection
-//! at the **host** page size. The guest page is 4 KiB while Apple silicon uses 16 KiB host pages,
+//! The mapper takes the validated [`MemoryPlan`] and the image bytes or mapped file, reserves one
+//! anonymous host arena, installs each section's file bytes, zero-fills the BSS tail, and applies
+//! protections at the **host** page size. The guest page is 4 KiB while Apple silicon uses 16 KiB
+//! host pages,
 //! so a protection change is coalesced per host page and the coalescing is explicit:
 //!
 //! * Pages that agree keep their own protection.
@@ -18,8 +19,9 @@
 //! Guest addresses are translated by subtracting the image's preferred base, so the mapping
 //! works whether or not the host could place the reservation at that exact address.
 
+use crate::section_stream::{SectionStream, STREAM_COPY_CHUNK};
 use arcane_cpu::{CpuError, Memory};
-use arcane_mem::{GuestArena, Protection};
+use arcane_mem::{GuestArena, MappedFile, Protection};
 use std::fmt;
 use xbox_detect::memory::{MemoryPlan, Region, GUEST_PAGE_SIZE};
 
@@ -145,9 +147,45 @@ impl fmt::Debug for MappedImage {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ImageSource<'a> {
+    Bytes(&'a [u8]),
+    File(&'a MappedFile),
+}
+
+impl ImageSource<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::File(file) => file.len(),
+        }
+    }
+}
+
 /// Reserves, loads and protects `plan` from `image_bytes`.
 pub fn map(
     image_bytes: &[u8],
+    plan: &MemoryPlan,
+    options: MapOptions,
+) -> Result<MappedImage, MapError> {
+    map_source(ImageSource::Bytes(image_bytes), plan, options)
+}
+
+/// Reserves, loads and protects `plan` by streaming section bytes from `file`.
+///
+/// Only the image headers and directory tables are touched through `file`'s read-only mapping.
+/// File-backed sections and the verification pass use one bounded reusable buffer with positioned
+/// reads, so their mapped pages do not become resident.
+pub fn map_file(
+    file: &MappedFile,
+    plan: &MemoryPlan,
+    options: MapOptions,
+) -> Result<MappedImage, MapError> {
+    map_source(ImageSource::File(file), plan, options)
+}
+
+fn map_source(
+    source: ImageSource<'_>,
     plan: &MemoryPlan,
     options: MapOptions,
 ) -> Result<MappedImage, MapError> {
@@ -195,6 +233,7 @@ pub fn map(
     let mut mapped = Vec::with_capacity(plan.regions.len());
     let mut loaded_bytes = 0_u64;
     let mut zero_fill_bytes = 0_u64;
+    let mut stream = SectionStream::new();
     for region in &plan.regions {
         let start = offset_of(region.start)?;
         let size = usize::try_from(region.end - region.start)
@@ -206,18 +245,33 @@ pub fn map(
             let need = region.file_size;
             let available = file_start
                 .checked_add(usize::try_from(need).unwrap_or(usize::MAX))
-                .map(|end| end <= image_bytes.len())
+                .map(|end| end <= source.len())
                 .unwrap_or(false);
             if !available {
                 return Err(MapError::ShortFile {
                     region: region.name.clone(),
                     need: file_offset + need,
-                    have: image_bytes.len(),
+                    have: source.len(),
                 });
             }
             let copy_len = size.min(usize::try_from(need).unwrap_or(usize::MAX));
-            let source = &image_bytes[file_start..file_start + copy_len];
-            arena.write(start, copy_len)?.copy_from_slice(source);
+            match source {
+                ImageSource::Bytes(bytes) => {
+                    let file_bytes = &bytes[file_start..file_start + copy_len];
+                    arena.write(start, copy_len)?.copy_from_slice(file_bytes);
+                }
+                ImageSource::File(file) => {
+                    copy_file_section(
+                        &mut stream,
+                        file,
+                        file_start,
+                        copy_len,
+                        &mut arena,
+                        start,
+                        &region.name,
+                    )?;
+                }
+            }
             loaded_bytes += copy_len as u64;
             let bss = size.saturating_sub(copy_len);
             if bss > 0 {
@@ -296,8 +350,36 @@ pub fn map(
         loaded_bytes,
         zero_fill_bytes,
     };
-    image.verify(image_bytes)?;
+    match source {
+        ImageSource::Bytes(image_bytes) => image.verify(image_bytes)?,
+        ImageSource::File(file) => image.verify_file(file, &mut stream)?,
+    }
     Ok(image)
+}
+
+fn copy_file_section(
+    stream: &mut SectionStream,
+    file: &MappedFile,
+    file_start: usize,
+    copy_len: usize,
+    arena: &mut GuestArena,
+    start: usize,
+    region: &str,
+) -> Result<(), MapError> {
+    let mut done = 0_usize;
+    while done < copy_len {
+        let take = (copy_len - done).min(STREAM_COPY_CHUNK);
+        let at = file_start
+            .checked_add(done)
+            .and_then(|at| u64::try_from(at).ok())
+            .ok_or_else(|| MapError::Memory(format!("region {region} file offset is too large")))?;
+        let chunk = stream
+            .read_chunk(file, at, take)
+            .map_err(|error| MapError::Memory(format!("cannot read region {region}: {error}")))?;
+        arena.write(start + done, take)?.copy_from_slice(chunk);
+        done += take;
+    }
+    Ok(())
 }
 
 /// Groups guest 4 KiB pages into host pages and decides each host page's protection.
@@ -460,9 +542,12 @@ impl MappedImage {
             .map_err(|error| MapError::Memory(error.to_string()))
     }
 
-    /// Re-reads every region and checks the image is exactly what was copied: file bytes for the
-    /// backed part, zeros for the BSS tail.
-    fn verify(&self, image_bytes: &[u8]) -> Result<(), MapError> {
+    /// Re-reads every region and compares it with the source, checking the BSS tail is zero.
+    fn verify_with(
+        &self,
+        source_len: usize,
+        mut matches: impl FnMut(&MappedRegion, usize, &[u8]) -> Result<bool, MapError>,
+    ) -> Result<(), MapError> {
         for region in &self.regions {
             let offset = self
                 .translate(region.guest_start)
@@ -479,13 +564,13 @@ impl MappedImage {
             if backed > 0 {
                 let file_start = usize::try_from(region.file_offset.unwrap_or(0))
                     .map_err(|_| MapError::Verification("a file offset is too large".to_owned()))?;
-                let file_end = file_start
+                file_start
                     .checked_add(backed)
-                    .filter(|end| *end <= image_bytes.len())
+                    .filter(|end| *end <= source_len)
                     .ok_or_else(|| {
                         MapError::Verification(format!("{} reads past the image", region.name))
                     })?;
-                if mapped[..backed] != image_bytes[file_start..file_end] {
+                if !matches(region, file_start, &mapped[..backed])? {
                     return Err(MapError::Verification(format!(
                         "{} does not match the image bytes",
                         region.name
@@ -500,6 +585,39 @@ impl MappedImage {
             }
         }
         Ok(())
+    }
+
+    /// Re-reads every region and checks the image is exactly what was copied: file bytes for the
+    /// backed part, zeros for the BSS tail.
+    fn verify(&self, image_bytes: &[u8]) -> Result<(), MapError> {
+        self.verify_with(image_bytes.len(), |_, file_start, mapped| {
+            Ok(mapped == &image_bytes[file_start..file_start + mapped.len()])
+        })
+    }
+
+    /// Re-reads every region and checks it against the file, streaming through the same bounded
+    /// buffer as loading so verification does not fault the mapped sections back into RSS.
+    fn verify_file(&self, file: &MappedFile, stream: &mut SectionStream) -> Result<(), MapError> {
+        self.verify_with(file.len(), |region, file_start, mapped| {
+            let mut done = 0_usize;
+            while done < mapped.len() {
+                let take = (mapped.len() - done).min(STREAM_COPY_CHUNK);
+                let at = file_start
+                    .checked_add(done)
+                    .and_then(|at| u64::try_from(at).ok())
+                    .ok_or_else(|| {
+                        MapError::Verification("a file offset is too large".to_owned())
+                    })?;
+                let chunk = stream
+                    .read_chunk(file, at, take)
+                    .map_err(|error| MapError::Verification(format!("{}: {error}", region.name)))?;
+                if &mapped[done..done + take] != chunk {
+                    return Ok(false);
+                }
+                done += take;
+            }
+            Ok(true)
+        })
     }
 
     /// A short, deterministic report of the mapping. It names guest and host protections and
@@ -853,6 +971,109 @@ mod tests {
     }
 
     #[test]
+    fn map_file_streams_a_section_larger_than_one_chunk() {
+        let len = STREAM_COPY_CHUNK * 2 + 123;
+        let mapped_len = (len as u64 + 0xfff) & !0xfff;
+        let data: Vec<u8> = (0..len)
+            .map(|index| ((index * 13 + 7) % 251) as u8)
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "arcane-mapper-large-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).expect("fixture");
+        let path = folder.join("large.bin");
+        std::fs::write(&path, &data).expect("write");
+        let file = MappedFile::open(&path).expect("map fixture");
+        let large_plan = MemoryPlan {
+            image_base: BASE,
+            entry: BASE,
+            image_size: mapped_len,
+            reservation_size: 0x40_0000,
+            guest_page_size: xbox_detect::memory::GUEST_PAGE_SIZE,
+            allocation_granularity: xbox_detect::memory::ALLOCATION_GRANULARITY,
+            tls_directory: None,
+            relocation_directory: None,
+            regions: vec![Region {
+                name: "large".to_owned(),
+                start: BASE,
+                end: BASE + mapped_len,
+                protection: PlanProtection::ReadOnly,
+                file_offset: Some(0),
+                file_size: len as u64,
+                zero_fill: mapped_len - len as u64,
+            }],
+        };
+
+        let image = map_file(&file, &large_plan, MapOptions::default()).expect("map file");
+        assert_eq!(image.loaded_bytes(), len as u64);
+        assert_eq!(image.zero_fill_bytes(), mapped_len - len as u64);
+        assert_eq!(image.read(BASE, len).expect("file bytes"), data.as_slice());
+        let zero_tail = image
+            .read(BASE + len as u64, (mapped_len - len as u64) as usize)
+            .expect("zero tail");
+        assert!(zero_tail.iter().all(|byte| *byte == 0));
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn map_file_verification_detects_a_changed_image() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "arcane-mapper-verify-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).expect("fixture");
+        let path = folder.join("fixture.bin");
+        std::fs::write(&path, image_bytes()).expect("write");
+        let file = MappedFile::open(&path).expect("map fixture");
+        let mut image =
+            map_file(&file, &three_sections(), MapOptions::default()).expect("map file");
+        let changed = image.translate(BASE + 0x4000).expect("translate data");
+        image.arena.write(changed, 1).expect("tamper data")[0] ^= 0xff;
+
+        let mut stream = SectionStream::new();
+        let error = image.verify_file(&file, &mut stream).unwrap_err();
+        assert!(matches!(error, MapError::Verification(_)), "{error}");
+        assert!(error.to_string().contains(".data"), "{error}");
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn map_file_rejects_a_region_larger_than_the_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "arcane-mapper-short-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).expect("fixture");
+        let path = folder.join("short.bin");
+        std::fs::write(&path, vec![0_u8; 0x800]).expect("write");
+        let file = MappedFile::open(&path).expect("map fixture");
+        let short = plan(vec![section(
+            ".text",
+            0x1000,
+            0x1000,
+            PlanProtection::ReadExecute,
+            Some((0x600, 0x400)),
+            0xc00,
+        )]);
+        let error = map_file(&file, &short, MapOptions::default()).unwrap_err();
+        assert!(matches!(error, MapError::ShortFile { .. }), "{error}");
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
     fn guest_code_runs_from_the_mapped_image() {
         // mov eax, 42; hlt at the mapped entry.
         let mut bytes = image_bytes();
@@ -912,8 +1133,13 @@ mod tests {
             .expect("read")
             .expect("pe");
         let plan = xbox_detect::memory::plan(&parsed).expect("plan");
-        let mut image = map(&bytes, &plan, MapOptions::default()).expect("map");
+        let file = MappedFile::open(&path).expect("map file");
+        let mut image = map_file(&file, &plan, MapOptions::default()).expect("map");
         assert_eq!(image.entry(), BASE + 0x1000);
+        assert_eq!(
+            image.read(BASE + 0x1000, 3).expect("entry"),
+            &bytes[0x200..0x203]
+        );
         let entry = image.entry();
         let run = Interpreter::new()
             .execute(&mut image, entry)

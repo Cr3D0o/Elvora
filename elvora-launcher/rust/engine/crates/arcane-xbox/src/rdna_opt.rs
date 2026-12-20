@@ -7,13 +7,12 @@
 //! copy propagation, dead-move elimination, coordinate simplification, and wait/ordering
 //! folding. MSL is emitted from the optimized IR.
 
-use crate::graphics::{RdnaProgram, TranslateError};
-use crate::shader::S_ENDPGM;
+use crate::shader::{RdnaProgram, TranslateError, S_ENDPGM};
 use std::collections::{HashMap, HashSet};
 
 /// A source or destination value in the supported instruction group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Value {
+enum Value {
     Scalar(u8),
     Vector(u8),
     Constant(u32),
@@ -21,14 +20,14 @@ pub enum Value {
 
 /// A restricted coordinate expression. Only integer shift-add expressions are decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Expr {
+enum Expr {
     Value(Value),
     ShiftLeft { value: Box<Expr>, bits: u32 },
     Add { left: Box<Expr>, right: Box<Expr> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitKind {
+enum WaitKind {
     Lgkm,
     Vm,
 }
@@ -37,7 +36,7 @@ pub enum WaitKind {
 /// `Endpgm` describe hardware operations that become bindings, implicit Metal ordering, or the
 /// kernel boundary rather than emitted MSL statements.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IrInst {
+enum IrInst {
     ScalarLoadX16 {
         dst_base: u8,
         addr_base: u8,
@@ -73,7 +72,7 @@ pub enum IrInst {
         dmask: u8,
         dim: u8,
         unorm: bool,
-        /// Copy-propagated per-channel sources, filled by [`propagate_copies`].
+        /// Copy-propagated per-channel sources, filled by copy propagation.
         sources: [Option<Value>; 4],
     },
     Endpgm,
@@ -94,7 +93,7 @@ pub struct OptimizationStats {
     pub passes: &'static [&'static str],
 }
 
-pub const PASSES: &[&str] = &[
+const PASSES: &[&str] = &[
     "decode",
     "copy_propagation",
     "dead_move_elimination",
@@ -272,7 +271,7 @@ fn decode_mimg(w0: u32, w1: u32) -> Result<ImageFields, usize> {
 ///
 /// The sequence, registers, descriptors, modifiers, and terminator are all checked. The
 /// first word outside the supported group is reported as [`TranslateError::Unsupported`].
-pub fn decode_gta_image_copy(program: &RdnaProgram) -> Result<Vec<IrInst>, TranslateError> {
+fn decode_gta_image_copy(program: &RdnaProgram) -> Result<Vec<IrInst>, TranslateError> {
     if program.instruction_count() == 0 {
         return Err(TranslateError::NoInstructions);
     }
@@ -462,7 +461,7 @@ fn resolve_expr(expr: &mut Expr, copies: &HashMap<u8, Value>) {
 }
 
 /// Substitutes `v_mov_b32` copies into later consumers, including the image-store channels.
-pub fn propagate_copies(ir: &mut [IrInst]) {
+fn propagate_copies(ir: &mut [IrInst]) {
     let mut copies: HashMap<u8, Value> = HashMap::new();
     for inst in ir.iter_mut() {
         match inst {
@@ -514,7 +513,7 @@ fn collect_expr_vectors(expr: &Expr, live: &mut HashSet<u8>) {
 }
 
 /// Removes `v_mov_b32` instructions whose destination is never read by a later instruction.
-pub fn eliminate_dead_moves(ir: &mut Vec<IrInst>, stats: &mut OptimizationStats) {
+fn eliminate_dead_moves(ir: &mut Vec<IrInst>, stats: &mut OptimizationStats) {
     let mut live: HashSet<u8> = HashSet::new();
     let mut keep = vec![true; ir.len()];
     for index in (0..ir.len()).rev() {
@@ -619,7 +618,7 @@ fn simplify_expr(expr: Expr, folds: &mut usize) -> Expr {
 /// Folds coordinate identities (`<< 0`, `+ 0`, constant shift/add) and counts only actual
 /// expression changes. A coordinate already in compact shift-add form is left unchanged and
 /// adds nothing to the metric.
-pub fn simplify_coordinates(ir: &mut [IrInst], stats: &mut OptimizationStats) {
+fn simplify_coordinates(ir: &mut [IrInst], stats: &mut OptimizationStats) {
     for inst in ir.iter_mut() {
         if let IrInst::Compute { expr, .. } = inst {
             let mut folds = 0;
@@ -631,7 +630,7 @@ pub fn simplify_coordinates(ir: &mut [IrInst], stats: &mut OptimizationStats) {
 
 /// Removes explicit `s_waitcnt` instructions. Metal command order supplies the ordering the
 /// two waits requested, so they become no emitted statements.
-pub fn fold_waits(ir: &mut Vec<IrInst>, stats: &mut OptimizationStats) {
+fn fold_waits(ir: &mut Vec<IrInst>, stats: &mut OptimizationStats) {
     ir.retain(|inst| {
         if matches!(inst, IrInst::Wait { .. }) {
             stats.waits_folded += 1;
@@ -807,7 +806,7 @@ pub fn optimize_gta_image_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graphics::GTA_IMAGE_COPY_WORDS;
+    use crate::shader::GTA_IMAGE_COPY_WORDS;
 
     fn real_program() -> RdnaProgram {
         RdnaProgram::parse(&GTA_IMAGE_COPY_WORDS).expect("real image-copy words")

@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         [command] if command == "selftest" => selftest(),
         [command] if command == "gpu-info" => gpu_info(),
         [command] if command == "gpu-triangle" => gpu_triangle(),
+        [command] if command == "gpu-commands" => gpu_commands(),
         [command, rest @ ..] if command == "gpu-present" => gpu_present(rest),
         [command, rest @ ..] if command == "gpu-bench" => gpu_bench(rest),
         [command, rest @ ..] if command == "gpu-shader-bench" => gpu_shader_bench(rest),
@@ -69,6 +70,7 @@ fn usage() -> ExitCode {
          arcane selftest\n       \
          arcane gpu-info   (initialise ARCANE's Metal device and report it)\n       \
          arcane gpu-triangle   (render one offscreen triangle through Metal and read it back)\n       \
+         arcane gpu-commands   (run translated clear/draw display lists on a two-target Metal ring)\n       \
          arcane gpu-present [--frames <n>] [--width <n>] [--height <n>] [--no-vsync] [--title <text>]\n       \
          (windowed Metal presenter with synthetic test frames; 0 frames runs until closed)\n       \
          arcane gpu-bench [--frames <n>] [--width <n>] [--height <n>] [--no-compare]\n       \
@@ -233,6 +235,141 @@ fn gpu_triangle() -> ExitCode {
 
 #[cfg(not(target_os = "macos"))]
 fn gpu_triangle() -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({
+            "available": false,
+            "backend": "metal",
+            "frames": 0,
+            "error": "Metal is only available on macOS",
+        })
+    );
+    ExitCode::FAILURE
+}
+
+/// Run two translated D3D12.X-shaped display lists through the real Metal display-list ring.
+/// This is an offscreen two-target probe: no window, drawable, title content or FPS claim.
+#[cfg(target_os = "macos")]
+fn gpu_commands() -> ExitCode {
+    use arcane_platform::gpu::Vec2;
+    use arcane_xbox::graphics::{lower_metal, CommandList};
+    let backend = match MetalBackend::initialize() {
+        Ok(backend) => backend,
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": false,
+                    "backend": "metal",
+                    "frames": 0,
+                    "error": error.to_string(),
+                })
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let device = backend.info().name.clone();
+    let backend = Arc::new(backend);
+    let outcome = (|| -> Result<_, arcane_platform::gpu::GpuError> {
+        let mut renderer = MetalFrameRenderer::new_swapchain(backend, 32, 32, 2)?;
+        let first_list = CommandList::new()
+            .clear(Rgba8::BLACK)
+            .draw(
+                [
+                    Vec2 { x: 2.0, y: 2.0 },
+                    Vec2 { x: 28.0, y: 2.0 },
+                    Vec2 { x: 2.0, y: 28.0 },
+                ],
+                Rgba8::RED,
+            )
+            .draw(
+                [
+                    Vec2 { x: 8.0, y: 8.0 },
+                    Vec2 { x: 28.0, y: 8.0 },
+                    Vec2 { x: 8.0, y: 28.0 },
+                ],
+                Rgba8::rgb(0, 0, 255),
+            );
+        let first = lower_metal(&mut renderer, &first_list)?;
+        let second_list = CommandList::new().draw(
+            [
+                Vec2 { x: 12.0, y: 12.0 },
+                Vec2 { x: 20.0, y: 12.0 },
+                Vec2 { x: 12.0, y: 20.0 },
+            ],
+            Rgba8::rgb(0, 128, 0),
+        );
+        let second = lower_metal(&mut renderer, &second_list)?;
+        Ok((
+            first,
+            second,
+            first_list.len() + second_list.len(),
+            renderer.stats(),
+        ))
+    })();
+    match outcome {
+        Ok((first, second, commands, stats)) => {
+            let red = first.pixel(5, 5).unwrap_or_default();
+            let blue = first.pixel(10, 10).unwrap_or_default();
+            let outside = first.pixel(30, 30).unwrap_or_default();
+            let green = second.pixel(14, 14).unwrap_or_default();
+            let fresh_background = second.pixel(2, 2).unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": true,
+                    "backend": "metal",
+                    "device": device,
+                    "width": 32,
+                    "height": 32,
+                    "frames": 2,
+                    "draws": first.draws + second.draws,
+                    "commands": commands,
+                    "ring_targets": stats.target_allocations,
+                    "target_allocations": stats.target_allocations,
+                    "buffer_allocations": stats.buffer_allocations,
+                    "status": first.status.label(),
+                    "samples": {
+                        "red": red,
+                        "blue_overlap": blue,
+                        "outside": outside,
+                        "green": green,
+                        "fresh_background": fresh_background,
+                    },
+                })
+            );
+            let ok = red == [255, 0, 0, 255]
+                && blue == [0, 0, 255, 255]
+                && outside == [0, 0, 0, 255]
+                && green == [0, 128, 0, 255]
+                && fresh_background == [0, 0, 0, 255]
+                && stats.target_allocations == 2;
+            if !ok {
+                eprintln!(
+                    "the Metal display-list probe completed with unexpected pixels or targets"
+                );
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": true,
+                    "backend": "metal",
+                    "device": device,
+                    "frames": 0,
+                    "error": error.to_string(),
+                })
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_commands() -> ExitCode {
     println!(
         "{}",
         serde_json::json!({

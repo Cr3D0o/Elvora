@@ -10,6 +10,7 @@ use crate::exports::{self, ExportError, ExportIndex};
 use crate::imports::{self, ImportError, ImportOptions, ImportReport};
 use crate::pe_view::PeView;
 use crate::relocations::{self, RelocationError, RelocationOptions, RelocationReport};
+use crate::section_stream::{SectionStream, StreamError};
 use crate::support::{self, SupportOptions, SupportReport, SupportWindow};
 use crate::tls::{TlsError, TlsLayout, TlsRegistry};
 use arcane_cpu::{CpuError, GuestState, Interpreter, Memory};
@@ -24,10 +25,6 @@ use xbox_detect::pe;
 
 /// Bytes reserved beyond the image for TLS, thread stacks and the GDK heap.
 const EXTRA_SPACE: u64 = 0x2_0000;
-
-/// Chunk size for streaming section bytes from a file into guest memory. The buffer is reused
-/// across sections, so the loader never keeps a full image copy on the host heap.
-const STREAM_COPY_CHUNK: usize = 1024 * 1024;
 
 /// The GDK heap reserved inside the guest space when an image is loaded. Allocations the guest
 /// receives from `XMemVirtualAlloc` live here, so the guest can dereference them directly.
@@ -938,7 +935,7 @@ fn load_with_file(
     // Every section is writable while the loader installs bytes and patches addresses.
     let mut mapped_sections = Vec::with_capacity(plan.regions.len());
     let mut mapped_bytes = 0_u64;
-    let mut stream_buffer: Option<Vec<u8>> = None;
+    let mut stream = SectionStream::new();
     for region in &plan.regions {
         let len = region.end - region.start;
         let file_range = match (region.file_offset, region.file_size) {
@@ -979,20 +976,14 @@ fn load_with_file(
         )?;
         if let Some((file_offset, file_size)) = file_range {
             if let Some(file) = file {
-                let buffer = stream_buffer.get_or_insert_with(|| vec![0_u8; STREAM_COPY_CHUNK]);
-                let mut done = 0_usize;
-                while done < file_size {
-                    let take = (file_size - done).min(buffer.len());
-                    let at = file_offset.checked_add(done).ok_or_else(|| {
-                        LoadError::Plan(format!("region {} file offset overflows", region.name))
-                    })?;
-                    file.read_exact_at(at as u64, &mut buffer[..take])
-                        .map_err(|error| {
+                stream
+                    .copy(file, file_offset, file_size, &mut space, guest)
+                    .map_err(|error| match error {
+                        StreamError::Io(error) => {
                             LoadError::Io(format!("cannot read region {}: {error}", region.name))
-                        })?;
-                    space.write(guest + done as u64, &buffer[..take])?;
-                    done += take;
-                }
+                        }
+                        StreamError::Space(error) => LoadError::Space(error),
+                    })?;
             } else {
                 let content = view.slice(file_offset, file_size).ok_or_else(|| {
                     LoadError::Plan(format!("region {} reads past the image file", region.name))
@@ -1033,7 +1024,7 @@ fn load_with_file(
 
     // Map the DLLs that ship beside the title into this same space. They must be present before
     // the title's IAT is written, because a shipped export is what an import binds to.
-    let support = support::load(
+    let support = support::load_with_stream(
         &mut space,
         &mut exports,
         &image.imports,
@@ -1045,6 +1036,7 @@ fn load_with_file(
         },
         options.probe_unresolved,
         &mut tls_modules,
+        &mut stream,
     );
 
     // Count every import before mapping the stub page. The title can declare hundreds of imports;

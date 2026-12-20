@@ -1,8 +1,10 @@
-//! Read-only extraction of one real GTA VI RDNA shader from `shaders.rpf`.
+//! RDNA shader extraction and the shared shader program and error types.
 //!
 //! The archive table of contents is enciphered, so the existing `xbox-detect` RPF9 carver
 //! indexes its zlib streams by archive offset. This module locates one known shader page,
-//! inflates it, and extracts the bounded RDNA code body. It never writes to the game directory
+//! inflates it, and extracts the bounded RDNA code body. It also owns [`RdnaProgram`],
+//! [`ShaderError`], [`TranslateError`] and the verified [`GTA_IMAGE_COPY_WORDS`] used by both
+//! the optimizer and the graphics lowering boundary. It never writes to the game directory
 //! and it does not claim that the running title requested the asset: the current title path
 //! stops at `CreateCommandAllocator` before command lists or pipeline state exist.
 
@@ -24,6 +26,126 @@ pub const GTA_SHADER_CODE_OFFSET: usize = GTA_SHADER_RECORD_OFFSET + GTA_SHADER_
 pub const GTA_SHADER_CODE_BYTES: usize = 64;
 pub const GTA_SHADER_CODE_WORDS: usize = GTA_SHADER_CODE_BYTES / 4;
 pub const S_ENDPGM: u32 = 0xBF81_0000;
+
+/// No real shader is longer than this many 32-bit words; a longer scan is a broken blob.
+pub const MAX_PROGRAM_WORDS: usize = 1 << 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderError {
+    Empty,
+    Unterminated,
+    TooLong,
+}
+
+impl fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the shader blob is empty"),
+            Self::Unterminated => f.write_str("the shader blob has no s_endpgm terminator"),
+            Self::TooLong => write!(
+                f,
+                "the shader blob is longer than {MAX_PROGRAM_WORDS} words"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShaderError {}
+
+/// An RDNA shader binary as 32-bit instruction words, terminator included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RdnaProgram {
+    words: Vec<u32>,
+}
+
+impl RdnaProgram {
+    /// Splits `words` at `s_endpgm`. Bytes after the terminator are ignored, matching the
+    /// hardware's view of a shader.
+    pub fn parse(words: &[u32]) -> Result<Self, ShaderError> {
+        if words.is_empty() {
+            return Err(ShaderError::Empty);
+        }
+        if words.len() > MAX_PROGRAM_WORDS {
+            return Err(ShaderError::TooLong);
+        }
+        let Some(end) = words.iter().position(|word| *word == S_ENDPGM) else {
+            return Err(ShaderError::Unterminated);
+        };
+        Ok(Self {
+            words: words[..=end].to_vec(),
+        })
+    }
+
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Instructions before the terminator.
+    pub fn instruction_count(&self) -> usize {
+        self.words.len().saturating_sub(1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslateError {
+    Shader(ShaderError),
+    /// The program contains only `s_endpgm`; there is no shader body to translate.
+    NoInstructions,
+    /// The first word this translator cannot lower.
+    Unsupported {
+        index: usize,
+        word: u32,
+    },
+}
+
+impl fmt::Display for TranslateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shader(error) => write!(f, "{error}"),
+            Self::NoInstructions => f.write_str(
+                "the RDNA program contains no instructions before s_endpgm; there is no shader \
+                 body to translate",
+            ),
+            Self::Unsupported { index, word } => write!(
+                f,
+                "RDNA instruction {index} (0x{word:08x}) is outside the one GTA VI image-copy \
+                 operation group translated by Part 6; no guessed Metal lowering was emitted"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TranslateError {}
+
+/// The exact RDNA instruction stream of the first translated GTA VI shader: a 2D image copy
+/// from `shaders.rpf` stream 477. It is deliberately one recognised operation group, not a
+/// general RDNA decoder. Words are little-endian dwords and include `s_endpgm`.
+pub const GTA_IMAGE_COPY_WORDS: [u32; 16] = [
+    0xF410_0204, // s_load_dwordx16 s[8:23], s[8:9], null
+    0xFA00_0000, // scalar-address literal for the descriptor load
+    0xD746_0002, // v_lshl_add_u32 v2, s5, 3, v0
+    0x0401_0605,
+    0xD746_0003, // v_lshl_add_u32 v3, s6, 3, v1
+    0x0405_0606,
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF000_1108, // image_load v4, v[2:3], s[8:15], dim:2D, unorm
+    0x0002_0402,
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0x7E0A_0304, // v_mov_b32 v5, v4
+    0x7E0C_0304, // v_mov_b32 v6, v4
+    0x7E0E_0304, // v_mov_b32 v7, v4
+    0xF020_1F08, // image_store v[4:7], v[2:3], s[16:23], dmask:0xf, dim:2D, unorm
+    0x0004_0402,
+    S_ENDPGM,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaderStage {

@@ -4,6 +4,8 @@
 //!
 //! * A D3D12.X-shaped command list (clear, draw) is lowered onto the engine's [`GpuBackend`], so
 //!   a translated command stream produces real pixels on any backend, including the software one.
+//! * On macOS the same command list lowers to an ordered Metal display list with reusable
+//!   per-target buffers and real GPU pixels; clear and draw order is preserved.
 //! * An RDNA program container is parsed by finding the `s_endpgm` terminator, with a bounded
 //!   scan and an explicit "unterminated" error.
 //! * One real GTA VI RDNA image-copy operation group is decoded into IR, optimized by real
@@ -16,9 +18,14 @@
 //! emits a guessed shader for the rest of the instruction set.
 
 use crate::rdna_opt::optimize_gta_image_copy;
-use crate::shader::S_ENDPGM;
+pub use crate::shader::{
+    RdnaProgram, ShaderError, TranslateError, GTA_IMAGE_COPY_WORDS, MAX_PROGRAM_WORDS,
+};
 use arcane_platform::gpu::{GpuBackend, GpuError, Rgba8, Vec2};
-use std::fmt;
+#[cfg(target_os = "macos")]
+use arcane_platform::gpu::{
+    MetalFrame, MetalFrameRenderer, MetalRenderCommand, MAX_RENDER_COMMANDS_PER_SUBMIT,
+};
 
 /// One translated graphics command.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,131 +76,74 @@ pub fn lower(gpu: &mut dyn GpuBackend, list: &CommandList) -> Result<usize, GpuE
     Ok(list.commands.len())
 }
 
-/// No real shader is longer than this many 32-bit words; a longer scan is a broken blob.
-pub const MAX_PROGRAM_WORDS: usize = 1 << 16;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShaderError {
-    Empty,
-    Unterminated,
-    TooLong,
+/// Lower a translated command list onto a real Metal renderer and return the completed frame.
+/// Pixel-space vertices in [`Command::Draw`] are converted to Metal clip space; commands stay
+/// in the recorded order and the target keeps earlier pixels for draw runs without a clear.
+#[cfg(target_os = "macos")]
+pub fn lower_metal(
+    renderer: &mut MetalFrameRenderer,
+    list: &CommandList,
+) -> Result<MetalFrame, GpuError> {
+    let commands = metal_commands(list, renderer.width(), renderer.height())?;
+    renderer.render_commands(&commands)
 }
 
-impl fmt::Display for ShaderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("the shader blob is empty"),
-            Self::Unterminated => f.write_str("the shader blob has no s_endpgm terminator"),
-            Self::TooLong => write!(
-                f,
-                "the shader blob is longer than {MAX_PROGRAM_WORDS} words"
-            ),
+/// Convert a D3D12.X-shaped command list to Metal display-list commands. This is pure so the
+/// coordinate conversion and limits can be tested without a Metal device.
+#[cfg(target_os = "macos")]
+fn metal_commands(
+    list: &CommandList,
+    width: u32,
+    height: u32,
+) -> Result<Vec<MetalRenderCommand>, GpuError> {
+    if width == 0 || height == 0 {
+        return Err(GpuError::InvalidSize(width, height));
+    }
+    if list.commands.is_empty() {
+        return Err(GpuError::Submission(
+            "a render command list must contain at least one command".to_owned(),
+        ));
+    }
+    if list.commands.len() > MAX_RENDER_COMMANDS_PER_SUBMIT {
+        return Err(GpuError::Submission(format!(
+            "render command list has {} commands; the limit is {MAX_RENDER_COMMANDS_PER_SUBMIT}",
+            list.commands.len()
+        )));
+    }
+    let width = width as f32;
+    let height = height as f32;
+    let mut commands = Vec::with_capacity(list.commands.len());
+    for command in &list.commands {
+        match *command {
+            Command::Clear { color } => commands.push(MetalRenderCommand::Clear { color }),
+            Command::Draw { vertices, color } => {
+                let mut vertices_ndc = [[0.0_f32; 2]; 3];
+                for (slot, vertex) in vertices_ndc.iter_mut().zip(vertices) {
+                    if !vertex.x.is_finite() || !vertex.y.is_finite() {
+                        return Err(GpuError::Submission(
+                            "render command has a non-finite vertex".to_owned(),
+                        ));
+                    }
+                    *slot = [
+                        (vertex.x / width) * 2.0 - 1.0,
+                        1.0 - (vertex.y / height) * 2.0,
+                    ];
+                }
+                commands.push(MetalRenderCommand::DrawTriangle {
+                    vertices_ndc,
+                    color,
+                });
+            }
         }
     }
+    Ok(commands)
 }
-
-impl std::error::Error for ShaderError {}
-
-/// An RDNA shader binary as 32-bit instruction words, terminator included.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RdnaProgram {
-    words: Vec<u32>,
-}
-
-impl RdnaProgram {
-    /// Splits `words` at `s_endpgm`. Bytes after the terminator are ignored, matching the
-    /// hardware's view of a shader.
-    pub fn parse(words: &[u32]) -> Result<Self, ShaderError> {
-        if words.is_empty() {
-            return Err(ShaderError::Empty);
-        }
-        if words.len() > MAX_PROGRAM_WORDS {
-            return Err(ShaderError::TooLong);
-        }
-        let Some(end) = words.iter().position(|word| *word == S_ENDPGM) else {
-            return Err(ShaderError::Unterminated);
-        };
-        Ok(Self {
-            words: words[..=end].to_vec(),
-        })
-    }
-
-    pub fn words(&self) -> &[u32] {
-        &self.words
-    }
-
-    pub fn len(&self) -> usize {
-        self.words.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
-    }
-
-    /// Instructions before the terminator.
-    pub fn instruction_count(&self) -> usize {
-        self.words.len().saturating_sub(1)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TranslateError {
-    Shader(ShaderError),
-    /// The program contains only `s_endpgm`; there is no shader body to translate.
-    NoInstructions,
-    /// The first word this translator cannot lower.
-    Unsupported {
-        index: usize,
-        word: u32,
-    },
-}
-
-impl fmt::Display for TranslateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Shader(error) => write!(f, "{error}"),
-            Self::NoInstructions => f.write_str(
-                "the RDNA program contains no instructions before s_endpgm; there is no shader \
-                 body to translate",
-            ),
-            Self::Unsupported { index, word } => write!(
-                f,
-                "RDNA instruction {index} (0x{word:08x}) is outside the one GTA VI image-copy \
-                 operation group translated by Part 6; no guessed Metal lowering was emitted"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TranslateError {}
-
-/// The exact RDNA instruction stream of the first translated GTA VI shader: a 2D image copy
-/// from `shaders.rpf` stream 477. It is deliberately one recognised operation group, not a
-/// general RDNA decoder. Words are little-endian dwords and include `s_endpgm`.
-pub const GTA_IMAGE_COPY_WORDS: [u32; 16] = [
-    0xF410_0204, // s_load_dwordx16 s[8:23], s[8:9], null
-    0xFA00_0000, // scalar-address literal for the descriptor load
-    0xD746_0002, // v_lshl_add_u32 v2, s5, 3, v0
-    0x0401_0605,
-    0xD746_0003, // v_lshl_add_u32 v3, s6, 3, v1
-    0x0405_0606,
-    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-    0xF000_1108, // image_load v4, v[2:3], s[8:15], dim:2D, unorm
-    0x0002_0402,
-    0xBF8C_3F70, // s_waitcnt vmcnt(0)
-    0x7E0A_0304, // v_mov_b32 v5, v4
-    0x7E0C_0304, // v_mov_b32 v6, v4
-    0x7E0E_0304, // v_mov_b32 v7, v4
-    0xF020_1F08, // image_store v[4:7], v[2:3], s[16:23], dmask:0xf, dim:2D, unorm
-    0x0004_0402,
-    S_ENDPGM,
-];
 
 /// Emits optimized Metal Shading Language for the one GTA VI image-copy programme selected by
 /// Part 6.
 ///
-/// [`crate::rdna_opt::decode_gta_image_copy`] decodes the verified hardware instruction group
-/// into IR and validates every register, descriptor, and field. The optimizer propagates the
+/// The optimizer decodes the verified hardware instruction group into IR and validates every
+/// register, descriptor, and field. The optimizer propagates the
 /// three `v_mov_b32` copies into the store, removes the dead moves, normalizes the two
 /// shift-add tile coordinates, and folds the two `s_waitcnt` barriers into Metal's implicit
 /// ordering. Every other instruction is rejected by index and word instead of being
@@ -278,6 +228,7 @@ impl PipelinePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shader::S_ENDPGM;
     use arcane_platform::gpu::SoftwareGpu;
 
     #[test]
@@ -433,6 +384,73 @@ mod tests {
         assert!(msl.contains("return v;"));
         // Braces balance, so the source is syntactically whole.
         assert_eq!(msl.matches('{').count(), msl.matches('}').count());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_lowering_matches_the_software_clear_and_draw_samples() {
+        use arcane_platform::gpu::MetalBackend;
+        use std::sync::Arc;
+        let backend = Arc::new(MetalBackend::initialize_in_memory().expect("test Metal device"));
+        let mut renderer =
+            MetalFrameRenderer::new(backend, 16, 16).expect("Metal command renderer");
+        let list = CommandList::new().clear(Rgba8::BLACK).draw(
+            [
+                Vec2::new(1.0, 1.0),
+                Vec2::new(14.0, 1.0),
+                Vec2::new(1.0, 14.0),
+            ],
+            Rgba8::RED,
+        );
+        let metal = lower_metal(&mut renderer, &list).expect("Metal lowering");
+        let mut software = SoftwareGpu::new(16, 16).expect("software gpu");
+        assert_eq!(lower(&mut software, &list).expect("software lowering"), 2);
+        assert_eq!(metal.draws, 1);
+        for (x, y) in [(2, 2), (5, 5), (14, 14), (15, 15)] {
+            let software_pixel = software
+                .framebuffer()
+                .pixel(x, y)
+                .map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a]);
+            assert_eq!(
+                metal.pixel(x, y),
+                software_pixel,
+                "Metal and software differ at ({x}, {y})"
+            );
+        }
+        assert_eq!(metal.pixel(2, 2), Some([255, 0, 0, 255]));
+        assert_eq!(metal.pixel(15, 15), Some([0, 0, 0, 255]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_lowering_rejects_empty_oversized_and_non_finite_lists() {
+        assert!(matches!(
+            metal_commands(&CommandList::new(), 16, 16),
+            Err(GpuError::Submission(_))
+        ));
+        let mut list = CommandList::new().clear(Rgba8::BLACK);
+        list.commands.resize(
+            MAX_RENDER_COMMANDS_PER_SUBMIT + 1,
+            Command::Clear {
+                color: Rgba8::BLACK,
+            },
+        );
+        assert!(matches!(
+            metal_commands(&list, 16, 16),
+            Err(GpuError::Submission(_))
+        ));
+        let list = CommandList::new().draw(
+            [
+                Vec2::new(f32::NAN, 1.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(1.0, 1.0),
+            ],
+            Rgba8::RED,
+        );
+        assert!(matches!(
+            metal_commands(&list, 16, 16),
+            Err(GpuError::Submission(_))
+        ));
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod mapper;
 pub(crate) mod pe_view;
 pub mod rdna_opt;
 pub mod relocations;
+pub(crate) mod section_stream;
 pub mod shader;
 #[cfg(target_os = "macos")]
 pub mod shader_probe;
@@ -75,8 +76,9 @@ impl std::error::Error for StartupError {}
 
 /// Reads, plans and maps one PE32+ image into a fresh host arena.
 ///
-/// Mapping is a host operation: it reserves anonymous memory, copies section bytes and applies
-/// protections. It still does not run the title; execution is a separate, explicit step.
+/// Mapping is a host operation: it reserves anonymous memory, streams section bytes through a
+/// reusable buffer and applies protections. It still does not run the title; execution is a
+/// separate, explicit step.
 pub fn map_image(
     path: &Path,
     options: mapper::MapOptions,
@@ -88,7 +90,7 @@ pub fn map_image(
         ))
     })?;
     let bytes = file.as_slice();
-    let parsed = xbox_detect::pe::read_path(path)
+    let parsed = xbox_detect::pe::read_bytes(bytes)
         .map_err(|error| StartupError::Io(error.to_string()))?
         .ok_or_else(|| {
             StartupError::NotAConsoleImage(format!(
@@ -98,7 +100,7 @@ pub fn map_image(
         })?;
     let plan = xbox_detect::memory::plan(&parsed)
         .map_err(|error| StartupError::Plan(error.to_string()))?;
-    mapper::map(bytes, &plan, options).map_err(StartupError::Map)
+    mapper::map_file(&file, &plan, options).map_err(StartupError::Map)
 }
 
 #[cfg(test)]

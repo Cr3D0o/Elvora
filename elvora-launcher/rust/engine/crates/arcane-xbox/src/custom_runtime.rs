@@ -1,19 +1,26 @@
 //! Custom runtime layer: a real GPU page manager and a deterministic diagnostic probe.
 //!
-//! The manager owns 64 KiB GPU pages backed by zeroed host memory, a buddy allocator over
-//! 2 MiB regions, and a GPU virtual-address page table that supports remapping and aliases.
-//! Residency is tracked against an [`ResidencyPolicy`] soft limit. On Apple silicon the backing
-//! is unified memory, so an eviction here is logical (the page stops being counted as resident
-//! and keeps its backing); it is not VRAM spill and does not reduce physical RAM use.
+//! The manager owns 64 KiB GPU pages, a buddy allocator over 2 MiB regions, and a GPU
+//! virtual-address page table that supports remapping and aliases. When a Metal backend is
+//! attached on macOS, each allocated page owns a real shared `MTLBuffer`; otherwise its backing
+//! is zeroed host memory. Mapping reads and writes go through that backing, so Metal sees the
+//! bytes written through a page mapping. Residency is tracked against an [`ResidencyPolicy`]
+//! soft limit. On Apple silicon shared Metal buffers and host memory are both unified memory,
+//! so an eviction here is logical (the page stops being counted as resident and keeps its
+//! backing); it is not VRAM spill and does not reduce physical RAM use.
 //!
 //! The manager is also the single owner of GDK physical-page sections and their 4 KiB frame
 //! numbers used by `XMemAllocatePhysicalPages`/`XMemFreePhysicalPages`. [`crate::gdk`] maps the
 //! guest-space backing for those sections and keeps guest `XMemMapPhysicalPages` unsupported
 //! rather than faking aliases with snapshots.
 
+#[cfg(target_os = "macos")]
+use arcane_platform::gpu::{MetalBackend, MetalBuffer, MetalResourceStorage};
 use arcane_platform::residency::ResidencyPolicy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 
 /// One GPU page, matching the 64 KiB physical-page granularity used by the GDK boundary.
 pub const GPU_PAGE_BYTES: usize = 0x1_0000;
@@ -91,6 +98,8 @@ pub enum PageError {
     StalePhysicalReservation,
     AddressOverflow,
     OutOfMemory,
+    /// A Metal shared-buffer page allocation or CPU mapping failed.
+    MetalBacking(String),
     InvalidProbePolicy,
     ProbeFailed(&'static str),
 }
@@ -134,6 +143,9 @@ impl fmt::Display for PageError {
             }
             Self::AddressOverflow => f.write_str("the GPU virtual address range overflows"),
             Self::OutOfMemory => f.write_str("the page manager cannot allocate more host memory"),
+            Self::MetalBacking(message) => {
+                write!(f, "Metal shared page backing failed: {message}")
+            }
             Self::InvalidProbePolicy => {
                 f.write_str("the probe needs a residency policy with a 3-page soft limit")
             }
@@ -153,6 +165,9 @@ pub struct GpuPageStats {
     pub physical_pages: usize,
     /// Allocated pages currently counted as resident.
     pub resident_pages: usize,
+    /// Allocated pages backed by real Metal shared buffers, including logically evicted pages
+    /// because their shared buffer remains allocated until the page is freed.
+    pub metal_backing_pages: usize,
     /// Allocated pages that have at least one virtual mapping.
     pub mapped_physical: usize,
     /// Virtual page mappings (a physical page mapped twice counts twice).
@@ -177,9 +192,129 @@ pub struct GpuPageStats {
     pub free_blocks: usize,
 }
 
+enum PageBacking {
+    Host(Box<[u8]>),
+    #[cfg(target_os = "macos")]
+    Metal(MetalBuffer),
+}
+
+impl PageBacking {
+    fn zeroed_host() -> Result<Self, PageError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(GPU_PAGE_BYTES)
+            .map_err(|_| PageError::OutOfMemory)?;
+        bytes.resize(GPU_PAGE_BYTES, 0);
+        Ok(Self::Host(bytes.into_boxed_slice()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metal_contents(buffer: &MetalBuffer) -> Result<*mut u8, PageError> {
+        buffer
+            .contents()
+            .map(|contents| contents.cast::<u8>())
+            .ok_or_else(|| {
+                PageError::MetalBacking(
+                    "the shared Metal page buffer has no CPU-visible contents".to_owned(),
+                )
+            })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn zeroed_metal(metal: &MetalBackend) -> Result<Self, PageError> {
+        let buffer = metal
+            .allocate_buffer(GPU_PAGE_BYTES as u64, MetalResourceStorage::Shared)
+            .map_err(|error| PageError::MetalBacking(error.to_string()))?;
+        if !buffer.is_shared() || buffer.len() < GPU_PAGE_BYTES as u64 {
+            return Err(PageError::MetalBacking(
+                "Metal did not return a shared page-sized buffer".to_owned(),
+            ));
+        }
+        let contents = Self::metal_contents(&buffer)?;
+        // The shared Metal buffer owns at least GPU_PAGE_BYTES of valid CPU-writable storage.
+        unsafe {
+            std::ptr::write_bytes(contents, 0, GPU_PAGE_BYTES);
+        }
+        Ok(Self::Metal(buffer))
+    }
+
+    fn copy_out(&self, offset: usize, out: &mut [u8]) -> Result<(), PageError> {
+        debug_assert!(offset + out.len() <= GPU_PAGE_BYTES);
+        match self {
+            Self::Host(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
+            #[cfg(target_os = "macos")]
+            Self::Metal(buffer) => {
+                let contents = Self::metal_contents(buffer)?;
+                // The shared buffer owns at least GPU_PAGE_BYTES of valid CPU-readable storage.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        contents.add(offset),
+                        out.as_mut_ptr(),
+                        out.len(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_in(&mut self, offset: usize, bytes: &[u8]) -> Result<(), PageError> {
+        debug_assert!(offset + bytes.len() <= GPU_PAGE_BYTES);
+        match self {
+            Self::Host(backing) => backing[offset..offset + bytes.len()].copy_from_slice(bytes),
+            #[cfg(target_os = "macos")]
+            Self::Metal(buffer) => {
+                let contents = Self::metal_contents(buffer)?;
+                // The shared buffer owns at least GPU_PAGE_BYTES of valid CPU-writable storage.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        contents.add(offset),
+                        bytes.len(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_metal(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Self::Metal(_))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+}
+
+impl fmt::Debug for PageBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(bytes) => f.debug_tuple("Host").field(&bytes.len()).finish(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(buffer) => f.debug_tuple("Metal").field(&buffer.len()).finish(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MetalPageDevice(Arc<MetalBackend>);
+
+#[cfg(target_os = "macos")]
+impl fmt::Debug for MetalPageDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalPageDevice")
+            .field("device", &self.0.info().name)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 struct PhysicalPage {
-    backing: Option<Box<[u8]>>,
+    backing: Option<PageBacking>,
     resident: bool,
     pinned: bool,
     map_count: u32,
@@ -352,6 +487,8 @@ impl GdkPhysicalSection {
 pub struct GpuPageManager {
     policy: ResidencyPolicy,
     va_base: u64,
+    #[cfg(target_os = "macos")]
+    metal: Option<MetalPageDevice>,
     pages: Vec<PhysicalPage>,
     regions: Vec<Region>,
     reservations: Vec<Reservation>,
@@ -375,6 +512,8 @@ impl GpuPageManager {
         Self {
             policy,
             va_base: va_base & PAGE_MASK,
+            #[cfg(target_os = "macos")]
+            metal: None,
             pages: Vec::new(),
             regions: Vec::new(),
             reservations: Vec::new(),
@@ -401,10 +540,53 @@ impl GpuPageManager {
         self.va_base
     }
 
+    /// Creates an empty manager whose allocated pages use real Metal shared buffers.
+    #[cfg(target_os = "macos")]
+    pub fn new_with_metal(policy: ResidencyPolicy, va_base: u64, metal: Arc<MetalBackend>) -> Self {
+        let mut manager = Self::new(policy, va_base);
+        manager.metal = Some(MetalPageDevice(metal));
+        manager
+    }
+
+    /// Attaches `metal` for this manager's pages. Existing host-backed pages are converted to
+    /// shared Metal buffers with their bytes copied across; if a conversion allocation fails,
+    /// that page keeps its host backing and future pages still use Metal.
+    #[cfg(target_os = "macos")]
+    pub fn set_metal_backend(&mut self, metal: Arc<MetalBackend>) {
+        for index in 0..self.pages.len() {
+            let converted =
+                if let Some(PageBacking::Host(host)) = self.pages[index].backing.as_ref() {
+                    let mut converted = match PageBacking::zeroed_metal(&metal) {
+                        Ok(backing) => backing,
+                        Err(_) => continue,
+                    };
+                    if converted.copy_in(0, host).is_err() {
+                        continue;
+                    }
+                    Some(converted)
+                } else {
+                    None
+                };
+            if let Some(converted) = converted {
+                self.pages[index].backing = Some(converted);
+            }
+        }
+        self.metal = Some(MetalPageDevice(metal));
+    }
+
+    fn allocate_page_backing(&self) -> Result<PageBacking, PageError> {
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = &self.metal {
+            return PageBacking::zeroed_metal(&metal.0);
+        }
+        PageBacking::zeroed_host()
+    }
+
     /// Allocates one contiguous, aligned power-of-two physical run of at most one region.
     ///
-    /// Every page gets zeroed host backing and is initially resident (subject to the soft
-    /// budget). The soft cap never refuses this allocation; unresolvable overage is counted.
+    /// Every page gets zeroed backing (a real Metal shared buffer when a Metal backend is
+    /// attached, otherwise host memory) and is initially resident (subject to the soft budget).
+    /// The soft cap never refuses this allocation; unresolvable overage is counted.
     pub fn allocate_physical(&mut self, pages: usize) -> Result<Vec<PhysicalPageId>, PageError> {
         if pages == 0 || !pages.is_power_of_two() {
             return Err(PageError::InvalidPageCount);
@@ -417,12 +599,7 @@ impl GpuPageManager {
             .try_reserve_exact(pages)
             .map_err(|_| PageError::OutOfMemory)?;
         for _ in 0..pages {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(GPU_PAGE_BYTES)
-                .map_err(|_| PageError::OutOfMemory)?;
-            bytes.resize(GPU_PAGE_BYTES, 0);
-            backings.push(bytes.into_boxed_slice());
+            backings.push(self.allocate_page_backing()?);
         }
         let order = pages.trailing_zeros() as usize;
         let (region_index, offset) = self.take_free_block(order)?;
@@ -541,6 +718,16 @@ impl GpuPageManager {
         Ok(self.page(page)?.resident)
     }
 
+    /// The real shared Metal buffer that backs `page`, or `None` for a host-backed page.
+    #[cfg(target_os = "macos")]
+    pub fn metal_buffer(&self, page: PhysicalPageId) -> Result<Option<&MetalBuffer>, PageError> {
+        let entry = self.page(page)?;
+        Ok(match entry.backing.as_ref() {
+            Some(PageBacking::Metal(buffer)) => Some(buffer),
+            _ => None,
+        })
+    }
+
     pub fn is_pinned(&self, page: PhysicalPageId) -> Result<bool, PageError> {
         Ok(self.page(page)?.pinned)
     }
@@ -553,15 +740,19 @@ impl GpuPageManager {
     pub fn stats(&self) -> GpuPageStats {
         let mut physical_pages = 0_usize;
         let mut resident_pages = 0_usize;
+        let mut metal_backing_pages = 0_usize;
         let mut mapped_physical = 0_usize;
         let mut pinned_pages = 0_usize;
         for page in &self.pages {
-            if page.backing.is_none() {
+            let Some(backing) = page.backing.as_ref() else {
                 continue;
-            }
+            };
             physical_pages += 1;
             if page.resident {
                 resident_pages += 1;
+            }
+            if backing.is_metal() {
+                metal_backing_pages += 1;
             }
             if page.map_count > 0 {
                 mapped_physical += 1;
@@ -580,6 +771,7 @@ impl GpuPageManager {
             region_bytes: GPU_REGION_BYTES as u64,
             physical_pages,
             resident_pages,
+            metal_backing_pages,
             mapped_physical,
             mappings: self.mappings.len(),
             pinned_pages,
@@ -1173,9 +1365,9 @@ impl GpuPageManager {
             let index = mapping.pfn as usize;
             let backing = self.pages[index]
                 .backing
-                .as_deref()
+                .as_ref()
                 .ok_or(PageError::PageNotAllocated(mapping.pfn))?;
-            out[copied..copied + chunk].copy_from_slice(&backing[offset..offset + chunk]);
+            backing.copy_out(offset, &mut out[copied..copied + chunk])?;
             copied += chunk;
             address = address
                 .checked_add(chunk as u64)
@@ -1200,7 +1392,7 @@ impl GpuPageManager {
                 .backing
                 .as_mut()
                 .ok_or(PageError::PageNotAllocated(mapping.pfn))?;
-            backing[offset..offset + chunk].copy_from_slice(&bytes[copied..copied + chunk]);
+            backing.copy_in(offset, &bytes[copied..copied + chunk])?;
             copied += chunk;
             address = address
                 .checked_add(chunk as u64)
@@ -1217,169 +1409,147 @@ fn align_up(value: u64, align: u64) -> Result<u64, PageError> {
         .ok_or(PageError::AddressOverflow)
 }
 
-/// The custom runtime facade used by the app diagnostic. It holds no global state; each probe
-/// builds fresh managers so a run cannot leak residency or mapping state into another run.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CustomRuntime;
-
-impl CustomRuntime {
-    pub const fn new() -> Self {
-        Self
-    }
-
-    pub const fn gpu_page_bytes(&self) -> usize {
-        GPU_PAGE_BYTES
-    }
-
-    /// Runs the deterministic GPU page-manager scenario with `policy` and `va_base`.
-    ///
-    /// The scenario needs a policy whose soft limit is exactly three pages, used to force one
-    /// logical eviction, one LRU eviction that skips a pinned page, one restore with intact data
-    /// and one soft overflow when every resident page is pinned. It returns a compact report.
-    pub fn page_manager_probe(policy: ResidencyPolicy, va_base: u64) -> Result<String, PageError> {
-        if policy.soft_limit_bytes() != 3 * PAGE_BYTES {
-            return Err(PageError::InvalidProbePolicy);
-        }
-
-        // Phase 1: buddy split/coalesce on a fresh manager with budgeting disabled so residency
-        // trimming does not obscure allocator layout.
-        let mut allocator = GpuPageManager::new(ResidencyPolicy::disabled(), va_base);
-        let high = allocator.allocate_physical(16)?;
-        let middle = allocator.allocate_physical(8)?;
-        allocator.free_physical(&middle)?;
-        allocator.free_physical(&high)?;
-        let full = allocator.allocate_physical(PAGES_PER_REGION)?;
-        let allocator_stats = allocator.stats();
-        if allocator_stats.regions != 1 || full.len() != PAGES_PER_REGION {
-            return Err(PageError::ProbeFailed(
-                "freed buddy blocks did not coalesce into one full region",
-            ));
-        }
-
-        // Phase 2: mappings, aliases, protection, remap, budget eviction and overflow.
-        let mut manager = GpuPageManager::new(policy, va_base);
-        let run = manager.allocate_physical(2)?;
-        let va_a = manager.reserve_va(2, 2)?;
-        let va_b = manager.reserve_va(2, 2)?;
-        manager.map_va(va_a, &run, PageProtection::ReadWrite)?;
-        manager.map_va(va_b, &run, PageProtection::ReadWrite)?;
-
-        let va_ro = manager.reserve_va(1, 1)?;
-        manager.map_va(va_ro, &[run[0]], PageProtection::ReadOnly)?;
-        if !matches!(
-            manager.write_va(va_ro, &[0xA5]),
-            Err(PageError::ReadOnly(address)) if address == va_ro
-        ) {
-            return Err(PageError::ProbeFailed(
-                "a read-only mapping did not refuse a write",
-            ));
-        }
-        let mut zero = [0_u8; 1];
-        manager.read_va(va_ro, &mut zero)?;
-        if zero != [0] {
-            return Err(PageError::ProbeFailed("a new physical page was not zeroed"));
-        }
-        manager.unmap_va(va_ro, 1)?;
-        manager.release_va(va_ro)?;
-
-        let va_remap = manager.reserve_va(1, 1)?;
-        manager.map_va(va_remap, &[run[0]], PageProtection::ReadWrite)?;
-        manager.map_va(va_remap, &[run[1]], PageProtection::ReadWrite)?;
-        if manager.map_count(run[0])? != 2 || manager.map_count(run[1])? != 3 {
-            return Err(PageError::ProbeFailed(
-                "remapping did not update both page map counts",
-            ));
-        }
-        manager.unmap_va(va_remap, 1)?;
-        manager.release_va(va_remap)?;
-
-        let pattern: Vec<u8> = (0..GPU_PAGE_BYTES * 2)
-            .map(|index| ((index * 7 + 3) % 251) as u8)
-            .collect();
-        manager.write_va(va_a, &pattern)?;
-        let mut mirrored = vec![0_u8; pattern.len()];
-        manager.read_va(va_b, &mut mirrored)?;
-        if mirrored != pattern {
-            return Err(PageError::ProbeFailed(
-                "a virtual alias did not observe the written bytes",
-            ));
-        }
-
-        let pinned = manager.allocate_physical(1)?;
-        manager.pin_page(pinned[0])?;
-        let extra = manager.allocate_physical(1)?;
-        if manager.stats().evictions != 1
-            || manager.is_resident(run[0])?
-            || !manager.is_resident(run[1])?
-            || !manager.is_resident(pinned[0])?
-        {
-            return Err(PageError::ProbeFailed(
-                "soft-budget admission did not evict the LRU unpinned page",
-            ));
-        }
-        let _ = extra;
-
-        let mut restored = [0_u8; 1];
-        manager.read_va(va_b, &mut restored)?;
-        let stats = manager.stats();
-        if restored[0] != pattern[0]
-            || stats.restores != 1
-            || stats.faults != 1
-            || stats.evictions != 2
-            || !manager.is_resident(run[0])?
-            || manager.is_resident(run[1])?
-        {
-            return Err(PageError::ProbeFailed(
-                "the evicted alias page did not restore intact bytes under LRU pressure",
-            ));
-        }
-
-        manager.pin_page(run[0])?;
-        manager.pin_page(extra[0])?;
-        let overflow = manager.allocate_physical(1)?;
-        let _ = overflow;
-        if !matches!(manager.free_physical(&run), Err(PageError::PageMapped(_))) {
-            return Err(PageError::ProbeFailed(
-                "freeing a mapped physical page was not refused",
-            ));
-        }
-        let stats = manager.stats();
-        if stats.overflow_events != 1 || stats.peak_overflow_bytes != PAGE_BYTES {
-            return Err(PageError::ProbeFailed(
-                "pinned overage did not record the soft overflow",
-            ));
-        }
-
-        Ok(format!(
-            "runtime=custom-gpu-pager v1 page_bytes={GPU_PAGE_BYTES} region_bytes={GPU_REGION_BYTES} buddy=split+coalesce aliases={} mapped={} mapped_physical={} resident={} resident_bytes={} peak_resident_bytes={} pinned={} budget={} soft_limit={} evictions={} evicted_bytes={} restores={} faults={} overflow_events={} overflow_peak_bytes={} regions={} free_blocks={} protection=refused remap=ok free_mapped=refused scope=logical-unified-memory",
-            manager.map_count(run[0])?,
-            stats.mappings,
-            stats.mapped_physical,
-            stats.resident_pages,
-            stats.resident_bytes,
-            stats.peak_resident_bytes,
-            stats.pinned_pages,
-            stats.budget_bytes,
-            stats.soft_limit_bytes,
-            stats.evictions,
-            stats.evicted_bytes,
-            stats.restores,
-            stats.faults,
-            stats.overflow_events,
-            stats.peak_overflow_bytes,
-            stats.regions,
-            stats.free_blocks,
-        ))
-    }
-
-    pub fn probe(&self, policy: ResidencyPolicy, va_base: u64) -> Result<String, PageError> {
-        Self::page_manager_probe(policy, va_base)
-    }
-}
-
-/// Convenience wrapper around [`CustomRuntime::page_manager_probe`].
+/// Runs the deterministic GPU page-manager scenario with `policy` and `va_base`.
+///
+/// Each call builds fresh managers, so a run cannot leak residency or mapping state into
+/// another run. The scenario needs a policy whose soft limit is exactly three pages, used to
+/// force one logical eviction, one LRU eviction that skips a pinned page, one restore with
+/// intact data and one soft overflow when every resident page is pinned. It returns a compact
+/// report.
 pub fn page_manager_probe(policy: ResidencyPolicy, va_base: u64) -> Result<String, PageError> {
-    CustomRuntime::page_manager_probe(policy, va_base)
+    if policy.soft_limit_bytes() != 3 * PAGE_BYTES {
+        return Err(PageError::InvalidProbePolicy);
+    }
+
+    // Phase 1: buddy split/coalesce on a fresh manager with budgeting disabled so residency
+    // trimming does not obscure allocator layout.
+    let mut allocator = GpuPageManager::new(ResidencyPolicy::disabled(), va_base);
+    let high = allocator.allocate_physical(16)?;
+    let middle = allocator.allocate_physical(8)?;
+    allocator.free_physical(&middle)?;
+    allocator.free_physical(&high)?;
+    let full = allocator.allocate_physical(PAGES_PER_REGION)?;
+    let allocator_stats = allocator.stats();
+    if allocator_stats.regions != 1 || full.len() != PAGES_PER_REGION {
+        return Err(PageError::ProbeFailed(
+            "freed buddy blocks did not coalesce into one full region",
+        ));
+    }
+
+    // Phase 2: mappings, aliases, protection, remap, budget eviction and overflow.
+    let mut manager = GpuPageManager::new(policy, va_base);
+    let run = manager.allocate_physical(2)?;
+    let va_a = manager.reserve_va(2, 2)?;
+    let va_b = manager.reserve_va(2, 2)?;
+    manager.map_va(va_a, &run, PageProtection::ReadWrite)?;
+    manager.map_va(va_b, &run, PageProtection::ReadWrite)?;
+
+    let va_ro = manager.reserve_va(1, 1)?;
+    manager.map_va(va_ro, &[run[0]], PageProtection::ReadOnly)?;
+    if !matches!(
+        manager.write_va(va_ro, &[0xA5]),
+        Err(PageError::ReadOnly(address)) if address == va_ro
+    ) {
+        return Err(PageError::ProbeFailed(
+            "a read-only mapping did not refuse a write",
+        ));
+    }
+    let mut zero = [0_u8; 1];
+    manager.read_va(va_ro, &mut zero)?;
+    if zero != [0] {
+        return Err(PageError::ProbeFailed("a new physical page was not zeroed"));
+    }
+    manager.unmap_va(va_ro, 1)?;
+    manager.release_va(va_ro)?;
+
+    let va_remap = manager.reserve_va(1, 1)?;
+    manager.map_va(va_remap, &[run[0]], PageProtection::ReadWrite)?;
+    manager.map_va(va_remap, &[run[1]], PageProtection::ReadWrite)?;
+    if manager.map_count(run[0])? != 2 || manager.map_count(run[1])? != 3 {
+        return Err(PageError::ProbeFailed(
+            "remapping did not update both page map counts",
+        ));
+    }
+    manager.unmap_va(va_remap, 1)?;
+    manager.release_va(va_remap)?;
+
+    let pattern: Vec<u8> = (0..GPU_PAGE_BYTES * 2)
+        .map(|index| ((index * 7 + 3) % 251) as u8)
+        .collect();
+    manager.write_va(va_a, &pattern)?;
+    let mut mirrored = vec![0_u8; pattern.len()];
+    manager.read_va(va_b, &mut mirrored)?;
+    if mirrored != pattern {
+        return Err(PageError::ProbeFailed(
+            "a virtual alias did not observe the written bytes",
+        ));
+    }
+
+    let pinned = manager.allocate_physical(1)?;
+    manager.pin_page(pinned[0])?;
+    let extra = manager.allocate_physical(1)?;
+    if manager.stats().evictions != 1
+        || manager.is_resident(run[0])?
+        || !manager.is_resident(run[1])?
+        || !manager.is_resident(pinned[0])?
+    {
+        return Err(PageError::ProbeFailed(
+            "soft-budget admission did not evict the LRU unpinned page",
+        ));
+    }
+    let _ = extra;
+
+    let mut restored = [0_u8; 1];
+    manager.read_va(va_b, &mut restored)?;
+    let stats = manager.stats();
+    if restored[0] != pattern[0]
+        || stats.restores != 1
+        || stats.faults != 1
+        || stats.evictions != 2
+        || !manager.is_resident(run[0])?
+        || manager.is_resident(run[1])?
+    {
+        return Err(PageError::ProbeFailed(
+            "the evicted alias page did not restore intact bytes under LRU pressure",
+        ));
+    }
+
+    manager.pin_page(run[0])?;
+    manager.pin_page(extra[0])?;
+    let overflow = manager.allocate_physical(1)?;
+    let _ = overflow;
+    if !matches!(manager.free_physical(&run), Err(PageError::PageMapped(_))) {
+        return Err(PageError::ProbeFailed(
+            "freeing a mapped physical page was not refused",
+        ));
+    }
+    let stats = manager.stats();
+    if stats.overflow_events != 1 || stats.peak_overflow_bytes != PAGE_BYTES {
+        return Err(PageError::ProbeFailed(
+            "pinned overage did not record the soft overflow",
+        ));
+    }
+
+    Ok(format!(
+        "runtime=custom-gpu-pager v1 page_bytes={GPU_PAGE_BYTES} region_bytes={GPU_REGION_BYTES} buddy=split+coalesce aliases={} mapped={} mapped_physical={} resident={} resident_bytes={} peak_resident_bytes={} pinned={} budget={} soft_limit={} evictions={} evicted_bytes={} restores={} faults={} overflow_events={} overflow_peak_bytes={} regions={} free_blocks={} protection=refused remap=ok free_mapped=refused scope=logical-unified-memory",
+        manager.map_count(run[0])?,
+        stats.mappings,
+        stats.mapped_physical,
+        stats.resident_pages,
+        stats.resident_bytes,
+        stats.peak_resident_bytes,
+        stats.pinned_pages,
+        stats.budget_bytes,
+        stats.soft_limit_bytes,
+        stats.evictions,
+        stats.evicted_bytes,
+        stats.restores,
+        stats.faults,
+        stats.overflow_events,
+        stats.peak_overflow_bytes,
+        stats.regions,
+        stats.free_blocks,
+    ))
 }
 
 #[cfg(test)]
@@ -1814,7 +1984,7 @@ mod tests {
 
     #[test]
     fn custom_runtime_probe_reports_the_expected_scenario() {
-        let report = CustomRuntime::page_manager_probe(small_policy(), VA_BASE).expect("probe");
+        let report = page_manager_probe(small_policy(), VA_BASE).expect("probe");
         assert!(report.starts_with("runtime=custom-gpu-pager v1 "));
         for field in [
             "page_bytes=65536",
@@ -1840,13 +2010,137 @@ mod tests {
         ] {
             assert!(report.contains(field), "missing {field} in: {report}");
         }
-        let runtime = CustomRuntime::new();
-        assert_eq!(runtime.gpu_page_bytes(), GPU_PAGE_BYTES);
-        assert_eq!(runtime.probe(small_policy(), VA_BASE), Ok(report.clone()));
         assert_eq!(page_manager_probe(small_policy(), VA_BASE), Ok(report));
         assert_eq!(
-            CustomRuntime::page_manager_probe(ResidencyPolicy::disabled(), VA_BASE),
+            page_manager_probe(ResidencyPolicy::disabled(), VA_BASE),
             Err(PageError::InvalidProbePolicy)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_shared_pages_show_mapping_writes_in_metal_bytes() {
+        use arcane_platform::gpu::MetalBackend;
+        use std::sync::Arc;
+
+        let Ok(backend) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping Metal page-backing test: this Mac has no Metal device");
+            return;
+        };
+        let mut manager =
+            GpuPageManager::new_with_metal(ResidencyPolicy::disabled(), VA_BASE, Arc::new(backend));
+        let pages = manager.allocate_physical(1).expect("physical page");
+        assert_eq!(manager.stats().metal_backing_pages, 1);
+        let va = manager.reserve_va(1, 1).expect("reserve");
+        manager
+            .map_va(va, &pages, PageProtection::ReadWrite)
+            .expect("map");
+
+        let pattern: Vec<u8> = (0..GPU_PAGE_BYTES)
+            .map(|index| ((index * 29 + 11) % 251) as u8)
+            .collect();
+        manager.write_va(va, &pattern).expect("write mapping");
+        let tail = [0x11, 0x22, 0x33, 0x44];
+        manager
+            .write_va(va + (GPU_PAGE_BYTES as u64) - 4, &tail)
+            .expect("tail write");
+
+        let buffer = manager
+            .metal_buffer(pages[0])
+            .expect("page lookup")
+            .expect("Metal shared buffer backing");
+        assert!(buffer.is_shared());
+        assert!(buffer.len() >= GPU_PAGE_BYTES as u64);
+        assert_ne!(buffer.gpu_address(), 0);
+        let contents = buffer.contents().expect("CPU-visible shared contents");
+        // The Metal buffer owns at least GPU_PAGE_BYTES of valid shared storage.
+        let metal_bytes =
+            unsafe { std::slice::from_raw_parts(contents.cast::<u8>(), GPU_PAGE_BYTES) };
+        assert_eq!(
+            &metal_bytes[..GPU_PAGE_BYTES - 4],
+            &pattern[..GPU_PAGE_BYTES - 4]
+        );
+        assert_eq!(&metal_bytes[GPU_PAGE_BYTES - 4..], &tail);
+
+        let mut readback = vec![0_u8; GPU_PAGE_BYTES];
+        manager.read_va(va, &mut readback).expect("read mapping");
+        assert_eq!(
+            &readback[..GPU_PAGE_BYTES - 4],
+            &pattern[..GPU_PAGE_BYTES - 4]
+        );
+        assert_eq!(&readback[GPU_PAGE_BYTES - 4..], &tail);
+
+        // Freeing the page drops its shared Metal buffer.
+        manager.unmap_va(va, 1).expect("unmap");
+        manager.release_va(va).expect("release");
+        manager.free_physical(&pages).expect("free");
+        assert_eq!(manager.stats().metal_backing_pages, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_shared_pages_survive_logical_eviction_and_late_attach() {
+        use arcane_platform::gpu::MetalBackend;
+        use std::sync::Arc;
+
+        let Ok(backend) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping Metal page-backing test: this Mac has no Metal device");
+            return;
+        };
+        let backend = Arc::new(backend);
+
+        // A page allocated before the backend is attached is converted with its bytes intact.
+        let mut late = GpuPageManager::new(ResidencyPolicy::disabled(), VA_BASE);
+        let pages = late.allocate_physical(1).expect("host page");
+        let va = late.reserve_va(1, 1).expect("reserve");
+        late.map_va(va, &pages, PageProtection::ReadWrite)
+            .expect("map");
+        let pattern: Vec<u8> = (0..GPU_PAGE_BYTES)
+            .map(|index| ((index * 17 + 5) % 251) as u8)
+            .collect();
+        late.write_va(va, &pattern).expect("host write");
+        assert_eq!(late.stats().metal_backing_pages, 0);
+        late.set_metal_backend(Arc::clone(&backend));
+        assert_eq!(late.stats().metal_backing_pages, 1);
+        let buffer = late
+            .metal_buffer(pages[0])
+            .expect("page lookup")
+            .expect("converted Metal shared buffer");
+        let contents = buffer.contents().expect("shared contents");
+        let metal_bytes =
+            unsafe { std::slice::from_raw_parts(contents.cast::<u8>(), GPU_PAGE_BYTES) };
+        assert_eq!(metal_bytes, pattern.as_slice());
+
+        // Logical eviction keeps the shared buffer allocated; a read faults it back with data.
+        let policy = ResidencyPolicy::new(2 * PAGE_BYTES, PAGE_BYTES, PAGE_BYTES);
+        let mut manager = GpuPageManager::new_with_metal(policy, VA_BASE, backend);
+        let first = manager.allocate_physical(1).expect("first page");
+        let first_va = manager.reserve_va(1, 1).expect("first reserve");
+        manager
+            .map_va(first_va, &first, PageProtection::ReadWrite)
+            .expect("first map");
+        manager.write_va(first_va, &pattern).expect("first write");
+        let second = manager.allocate_physical(1).expect("second page");
+        let stats = manager.stats();
+        assert_eq!(stats.evictions, 1);
+        assert_eq!(stats.resident_pages, 1);
+        assert_eq!(stats.metal_backing_pages, 2);
+        assert!(!manager.is_resident(first[0]).expect("first state"));
+
+        let mut restored = vec![0_u8; GPU_PAGE_BYTES];
+        manager.read_va(first_va, &mut restored).expect("restore");
+        assert_eq!(restored, pattern);
+        let stats = manager.stats();
+        assert_eq!(stats.restores, 1);
+        assert_eq!(stats.faults, 1);
+        assert_eq!(stats.metal_backing_pages, 2);
+        assert!(manager
+            .metal_buffer(first[0])
+            .expect("first lookup")
+            .is_some());
+        assert!(manager
+            .metal_buffer(second[0])
+            .expect("second lookup")
+            .is_some());
     }
 }

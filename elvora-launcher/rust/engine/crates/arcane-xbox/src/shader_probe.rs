@@ -5,9 +5,8 @@
 //! exercised by Elvora's app diagnostic and shared Metal backend, not a guest asset request or a
 //! title-requested draw. No game file is written.
 
-use crate::graphics::{RdnaProgram, TranslateError};
 use crate::rdna_opt::optimize_gta_image_copy;
-use crate::shader::read_gta_shader;
+use crate::shader::{read_gta_shader, RdnaProgram, TranslateError};
 use arcane_platform::gpu::{
     MetalBackend, MetalResourceStorage, MetalTextureSpec, MetalTextureType,
 };
@@ -291,7 +290,7 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::graphics::GTA_IMAGE_COPY_WORDS;
+    use crate::shader::GTA_IMAGE_COPY_WORDS;
     use arcane_platform::gpu::{MetalResourceStorage, MetalTextureSpec, MetalTextureType};
 
     #[test]

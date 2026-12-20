@@ -22,6 +22,7 @@ use crate::gdk;
 use crate::imports::{self, ImportOptions, ImportReport};
 use crate::pe_view::PeView;
 use crate::relocations::{self, RelocationOptions};
+use crate::section_stream::SectionStream;
 use crate::tls::TlsRegistry;
 use arcane_mem::{GuestSpace, Protection, RegionKind};
 use std::collections::HashSet;
@@ -249,6 +250,8 @@ struct Loader<'a> {
     /// The process-wide TLS table. An image installs its template and index here after its
     /// sections are protected, so a failed image never leaves an index behind.
     tls: &'a mut TlsRegistry,
+    /// The title loader's reusable section read buffer, shared across every loaded image.
+    stream: &'a mut SectionStream,
 }
 
 /// Maps every support image the requested modules name, in dependency order.
@@ -263,6 +266,28 @@ pub fn load(
     probe_unresolved: bool,
     tls: &mut TlsRegistry,
 ) -> SupportReport {
+    let mut stream = SectionStream::new();
+    load_with_stream(
+        space,
+        index,
+        requested,
+        options,
+        probe_unresolved,
+        tls,
+        &mut stream,
+    )
+}
+
+/// The loader-internal entry point, sharing the title loader's section stream buffer.
+pub(crate) fn load_with_stream(
+    space: &mut GuestSpace,
+    index: &mut ExportIndex,
+    requested: &[String],
+    options: &SupportOptions,
+    probe_unresolved: bool,
+    tls: &mut TlsRegistry,
+    stream: &mut SectionStream,
+) -> SupportReport {
     if options.search.is_empty() {
         return SupportReport::default();
     }
@@ -276,6 +301,7 @@ pub fn load(
         loaded: HashSet::new(),
         bump: None,
         tls,
+        stream,
     };
     for module in requested {
         loader.load_module(module, 0);
@@ -440,7 +466,8 @@ impl Loader<'_> {
                 .checked_add(region.start - plan.image_base)
                 .ok_or_else(|| ("map", format!("region {} overflows the guest", region.name)))?;
             let label = format!("{key} {}", region.name);
-            // The section is mapped zero-filled and the file's backing bytes are copied into it.
+            // The section is mapped zero-filled and its file bytes are streamed into it through
+            // the shared bounded buffer, so the mapped file's section pages never become resident.
             // A host buffer the size of the declared virtual section would let an untrusted image
             // ask for a multi-gigabyte allocation before anything is validated.
             let mapped_region = match self.space.map(
@@ -477,7 +504,10 @@ impl Loader<'_> {
                             format!("region {} reads past the image file", region.name),
                         )
                     })?;
-                if let Err(error) = self.space.write(mapped_region.start, &bytes[start..end]) {
+                if let Err(error) =
+                    self.stream
+                        .copy(&file, start, end - start, self.space, mapped_region.start)
+                {
                     self.unmap(&mapped);
                     return Err(("map", format!("cannot install {}: {error}", region.name)));
                 }
@@ -874,13 +904,21 @@ mod tests {
             window: None,
             install_tls: false,
         };
-        let report = load(
+        let mut stream = SectionStream::new();
+        let buffer = stream.chunk_pointer();
+        let report = load_with_stream(
             &mut space,
             &mut index,
             &["FIXTURE.DLL".to_owned()],
             &options,
             false,
             &mut TlsRegistry::new(),
+            &mut stream,
+        );
+        assert_eq!(
+            stream.chunk_pointer(),
+            buffer,
+            "support loading reuses the caller's stream buffer"
         );
         assert_eq!(report.images.len(), 1, "{}", report.render());
         let image = &report.images[0];

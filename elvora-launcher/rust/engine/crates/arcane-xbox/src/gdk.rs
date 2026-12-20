@@ -966,10 +966,12 @@ impl Gdk {
     }
 
     /// Installs the one Metal device created by `xbox-start`. The D3D12.X device object retains
-    /// this Arc; a device create call never creates a second `MTLDevice`.
+    /// this Arc, and the GPU page manager uses the same device for shared page buffers; a device
+    /// create call never creates a second `MTLDevice`.
     #[cfg(target_os = "macos")]
     pub fn set_metal_backend(&mut self, metal: Arc<MetalBackend>) {
         let info = metal.info();
+        self.gpu_pages.set_metal_backend(Arc::clone(&metal));
         self.d3d12.set_metal(metal);
         let override_text = std::env::var(GPU_BUDGET_OVERRIDE_ENV).ok();
         let budget = resolve_budget_bytes(
@@ -3878,11 +3880,11 @@ impl Gdk {
     /// memory or a title GPU workload; on macOS the installed device budget is appended as
     /// informational `device_budget=` when available.
     pub fn custom_runtime_probe(&self) -> Result<String, String> {
-        use crate::custom_runtime::{CustomRuntime, DEFAULT_GPU_VA_BASE, GPU_PAGE_BYTES};
+        use crate::custom_runtime::{page_manager_probe, DEFAULT_GPU_VA_BASE, GPU_PAGE_BYTES};
         let page = GPU_PAGE_BYTES as u64;
         let policy = arcane_platform::residency::ResidencyPolicy::new(4 * page, page, 2 * page);
-        let report = CustomRuntime::page_manager_probe(policy, DEFAULT_GPU_VA_BASE)
-            .map_err(|error| error.to_string())?;
+        let report =
+            page_manager_probe(policy, DEFAULT_GPU_VA_BASE).map_err(|error| error.to_string())?;
         #[cfg(target_os = "macos")]
         {
             let budget = self.d3d12.status().residency.budget_bytes;
@@ -9703,6 +9705,29 @@ mod tests {
         assert_eq!(failed.value, 0);
         assert_eq!(gdk.gpu_page_manager().gdk_physical_section_count(), 1);
         assert_eq!(gdk.gpu_page_manager().gdk_live_physical_pages(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn set_metal_backend_gives_managed_pages_shared_metal_backing() {
+        let Ok(metal) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping GDK Metal page-backing test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = gdk();
+        gdk.set_metal_backend(Arc::new(metal));
+        let pages = gdk
+            .gpu_pages
+            .allocate_physical(1)
+            .expect("managed physical page");
+        assert_eq!(gdk.gpu_page_manager().stats().metal_backing_pages, 1);
+        assert!(
+            gdk.gpu_pages
+                .metal_buffer(pages[0])
+                .expect("page lookup")
+                .is_some(),
+            "Gdk::set_metal_backend must give allocate_physical pages Metal shared backing"
+        );
     }
 
     #[test]
