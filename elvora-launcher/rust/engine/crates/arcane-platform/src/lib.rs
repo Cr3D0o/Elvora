@@ -10,6 +10,9 @@ pub mod audio;
 pub mod fs;
 pub mod gpu;
 pub mod input;
+#[cfg(target_os = "macos")]
+pub mod memory_pressure;
+pub mod residency;
 pub mod shader_cache;
 
 #[cfg(target_os = "macos")]

@@ -1,12 +1,21 @@
 import Darwin
 import Foundation
 
-/// The native Xbox path: ARCANE's read-only `xbox-stages` report and its bounded native
-/// `xbox-start` attempt. The start maps and binds the title, runs its TLS callbacks and guest entry
-/// for a fixed instruction budget, and reports the first exact stop. The engine has a genuine
-/// Metal-backed D3D12.X device and resource backend, but presents no frame, writes no game file
-/// and never starts VIctory.
+/// The native Xbox path: ARCANE's read-only `xbox-stages` report, its bounded `xbox-start` check
+/// and its resumable `xbox-start --session` Play session. The Rust engine maps and binds the title,
+/// runs TLS callbacks and guest code, and reports its exact stop. It has a genuine Metal-backed
+/// D3D12.X device and resource backend, but presents no frame and writes no game file.
 public enum ArcanePlay {
+    /// Elvora launch exception (2026-12-20): Xbox Play starts the custom built Rust ARCANE
+    /// session even while compatibility is partial and no frame is presented. `Report.isPlayable`
+    /// stays strict; this flag only permits the native launch and never promotes compatibility.
+    public static let allowsNativeLaunchWithoutFullCompatibility = true
+
+    /// True when the launch exception turns a completed native start report into a native session
+    /// result instead of a launch failure. It never changes compatibility status or `isPlayable`.
+    public static func nativeLaunchExceptionAllows(_ report: Report) -> Bool {
+        allowsNativeLaunchWithoutFullCompatibility && report.executed
+    }
     /// A report is text on a pipe: anything past this is not a report, and is cut rather than
     /// held in memory whole.
     public static let largestReport = 8 << 20
@@ -24,6 +33,12 @@ public enum ArcanePlay {
 
     /// The first native-start milestone runs the real entry for this many guest instructions.
     public static let defaultStartInstructions = 10_000_000
+    /// Default slice budget for a native Play session. Short slices keep Stop and its exact final
+    /// report responsive; the session keeps resuming slices until the user stops it.
+    public static let defaultSessionSliceInstructions = 1_000_000
+    /// Grace period after `run.requestStop()` before the child is terminated. A cold slice can
+    /// take a few seconds, so this must outlast one slice to preserve the final report.
+    public static let stopFallbackDelay: TimeInterval = 15
 
     /// Diagnostic-only budget for reaching GTA VI's D3D12.X device call through the app. The
     /// normal Play path keeps `defaultStartInstructions`; only an explicit environment opt-in
@@ -161,12 +176,22 @@ public enum ArcanePlay {
     public final class Run: @unchecked Sendable {
         private let lock = NSLock()
         private var process: Process?
+        private var pid: Int32?
+        private var input: Pipe?
+        private var stopRequested = false
         private var cancelled = false
         private var timedOut = false
         private var overflow = false
         private var readFailed = false
 
         public init() {}
+
+        /// The native child's process ID while the run is attached, for status snapshots.
+        public var processIdentifier: Int32? {
+            lock.lock()
+            defer { lock.unlock() }
+            return pid
+        }
 
         public func cancel() {
             lock.lock()
@@ -178,17 +203,65 @@ public enum ArcanePlay {
         }
 
         /// False when the run was cancelled while the process was starting.
+        /// Writes `stop` to the session's standard input, then terminates it if it does not end.
+        public func requestStop() {
+            lock.lock()
+            stopRequested = true
+            let process = self.process
+            let input = self.input
+            lock.unlock()
+            if let input {
+                _ = try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            }
+            if let process { scheduleStopFallback(process) }
+        }
+
+        private func scheduleStopFallback(_ process: Process) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + ArcanePlay.stopFallbackDelay) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let current = self.process === process
+                self.lock.unlock()
+                if current, process.isRunning { ArcanePlay.stop(process) }
+            }
+        }
+
         fileprivate func attach(_ process: Process) -> Bool {
             lock.lock()
-            defer { lock.unlock() }
-            guard !cancelled else { return false }
+            guard !cancelled else {
+                lock.unlock()
+                return false
+            }
             self.process = process
+            pid = process.processIdentifier
+            let stop = stopRequested
+            lock.unlock()
+            if stop { scheduleStopFallback(process) }
             return true
+        }
+
+        fileprivate func attachInput(_ pipe: Pipe) {
+            lock.lock()
+            guard !cancelled else {
+                lock.unlock()
+                return
+            }
+            input = pipe
+            let stop = stopRequested
+            lock.unlock()
+            // A stop is best effort: a session that already ended must not raise SIGPIPE.
+            let fd = pipe.fileHandleForWriting.fileDescriptor
+            _ = fcntl(fd, F_SETNOSIGPIPE, 1)
+            if stop {
+                _ = try? pipe.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            }
         }
 
         fileprivate func detach() {
             lock.lock()
             process = nil
+            pid = nil
+            input = nil
             lock.unlock()
         }
 
@@ -456,6 +529,134 @@ public enum ArcanePlay {
         guard !text.isEmpty else {
             throw Failure("ARCANE said nothing",
                           "The native start exited without a report.")
+        }
+        return parse(text, executed: true)
+    }
+
+    /// Runs `arcane xbox-start <title> --execute <n> --session`: the custom built Rust Xbox Play
+    /// session. ARCANE resumes guest state slice by slice and runs until `stop` arrives on standard
+    /// input, a guest stop occurs, the entry returns, `run.cancel()` runs or `timeout` expires.
+    /// `onOutput` receives complete output lines as they arrive. The result reports the exact stop
+    /// and never claims a frame; `Report.isPlayable` stays strict.
+    public static func play(title: URL, engine: URL? = nil,
+                            instructions: Int = defaultSessionSliceInstructions,
+                            timeout: TimeInterval? = nil, run: Run? = nil,
+                            onOutput: @escaping @Sendable (String) -> Void = { _ in }) throws -> Report {
+        guard instructions > 0 else {
+            throw Failure("ARCANE start needs an instruction budget",
+                          "The native start needs at least one guest instruction.")
+        }
+        let manager = FileManager.default
+        guard let tool = engine ?? ArcaneEngine.locate() else {
+            throw Failure("ARCANE is missing",
+                          "Build the engine with scripts/build-rust.sh or set ELVORA_ENGINE.")
+        }
+        guard manager.fileExists(atPath: tool.path) else {
+            throw Failure("ARCANE is missing",
+                          "No engine was found at \(tool.path).")
+        }
+        guard manager.isExecutableFile(atPath: tool.path) else {
+            throw Failure("ARCANE is not executable",
+                          "The engine at \(tool.path) is not executable.")
+        }
+        guard manager.fileExists(atPath: title.path) else {
+            throw Failure("The Xbox title cannot be read",
+                          "The image at \(title.path) is no longer there.")
+        }
+        guard manager.isReadableFile(atPath: title.path) else {
+            throw Failure("The Xbox title cannot be read",
+                          "The image at \(title.path) is not readable.")
+        }
+
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = ["xbox-start", title.path, "--execute", String(instructions), "--session"]
+        let output = Pipe()
+        let input = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        process.standardInput = input
+
+        do {
+            try process.run()
+        } catch {
+            throw Failure("ARCANE could not start",
+                          "\(tool.path): \(error.localizedDescription)")
+        }
+
+        let state = run ?? Run()
+        guard state.attach(process) else {
+            state.detach()
+            stop(process)
+            process.waitUntilExit()
+            throw Failure("ARCANE start was stopped",
+                          "The native session was cancelled before it could read the title.")
+        }
+        state.attachInput(input)
+        var watchdog: DispatchWorkItem?
+        if let timeout {
+            let item = DispatchWorkItem { state.timeOut() }
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + max(0.1, timeout), execute: item)
+            watchdog = item
+        }
+        defer {
+            watchdog?.cancel()
+            state.detach()
+        }
+
+        var data = Data()
+        var pending = Data()
+        let fd = output.fileHandleForReading.fileDescriptor
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while !state.didTimeOut, !state.wasCancelled {
+            // `read(upToCount:)` on a pipe waits for a full buffer or EOF; a raw read returns
+            // each line as soon as ARCANE writes it, so Play can stream and stop promptly.
+            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                state.failedToRead()
+                break
+            }
+            let chunk = Data(buffer[0..<count])
+            data.append(chunk)
+            if data.count > largestReport {
+                data = Data(data.suffix(largestReport))
+            }
+            pending.append(chunk)
+            while let newline = pending.firstIndex(of: 0x0A) {
+                let end = pending.index(after: newline)
+                onOutput(String(decoding: pending[..<end], as: UTF8.self))
+                pending.removeSubrange(..<end)
+            }
+        }
+        if !pending.isEmpty {
+            onOutput(String(decoding: pending, as: UTF8.self))
+        }
+        process.waitUntilExit()
+
+        let text = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if state.didReadFail {
+            throw Failure("ARCANE output could not be read", "The engine's report pipe failed before it finished.")
+        }
+        if state.wasCancelled {
+            throw Failure("ARCANE start was stopped", "The native session was cancelled.")
+        }
+        if state.didTimeOut {
+            let seconds = max(1, Int((timeout ?? 1).rounded()))
+            throw Failure("ARCANE took too long",
+                          "The native session took longer than \(seconds) seconds and was stopped"
+                          + (text.isEmpty ? "." : ":\n\n\(text)"))
+        }
+        guard process.terminationStatus == 0 else {
+            throw Failure("ARCANE could not run this title",
+                          text.isEmpty ? "ARCANE stopped with status \(process.terminationStatus)." : text)
+        }
+        guard !text.isEmpty else {
+            throw Failure("ARCANE said nothing",
+                          "The native session exited without a report.")
         }
         return parse(text, executed: true)
     }

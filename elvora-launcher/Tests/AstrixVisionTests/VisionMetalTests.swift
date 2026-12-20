@@ -204,6 +204,44 @@ final class VisionMetalTests: XCTestCase {
         XCTAssertGreaterThan(count, 0)
     }
 
+    func testStopDuringInFlightProcessIsSafeAndIgnoresLateFrames() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(), "Metal is unavailable")
+        let pipeline = try XCTUnwrap(VisionMetalPipeline(device: device))
+        pipeline.onPresent = { frame in frame.release() }
+
+        for index in 0..<4 {
+            let buffer = try pixelBuffer(width: 160, height: 96,
+                                         bytes: movingBox(width: 160, height: 96, x: 16 + index * 4))
+            pipeline.process(VisionFrame(pixelBuffer: buffer,
+                                         timestamp: CMTime(value: CMTimeValue(index), timescale: 30),
+                                         sequence: UInt64(index), sceneCut: false))
+        }
+
+        let racingBuffer = try pixelBuffer(width: 160, height: 96,
+                                           bytes: movingBox(width: 160, height: 96, x: 40))
+        let processed = expectation(description: "the racing process call returned")
+        DispatchQueue.global().async {
+            pipeline.process(VisionFrame(pixelBuffer: racingBuffer,
+                                         timestamp: CMTime(value: 4, timescale: 30),
+                                         sequence: 4, sceneCut: false))
+            processed.fulfill()
+        }
+        pipeline.stop()
+        wait(for: [processed], timeout: 3)
+        let stopped = pipeline.sample()
+
+        let lateBuffer = try pixelBuffer(width: 160, height: 96,
+                                         bytes: movingBox(width: 160, height: 96, x: 48))
+        pipeline.process(VisionFrame(pixelBuffer: lateBuffer,
+                                     timestamp: CMTime(value: 5, timescale: 30),
+                                     sequence: 5, sceneCut: false))
+        Thread.sleep(forTimeInterval: 0.05)
+        let afterLateFrame = pipeline.sample()
+        XCTAssertEqual(afterLateFrame.sourceFrames, stopped.sourceFrames)
+        XCTAssertEqual(afterLateFrame.generatedFrames, stopped.generatedFrames)
+        XCTAssertGreaterThanOrEqual(afterLateFrame.droppedFrames, stopped.droppedFrames)
+    }
+
     // MARK: - Metal helpers
 
     private func movingBox(width: Int, height: Int, x: Int) -> [UInt8] {

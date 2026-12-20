@@ -25,6 +25,10 @@ use xbox_detect::pe;
 /// Bytes reserved beyond the image for TLS, thread stacks and the GDK heap.
 const EXTRA_SPACE: u64 = 0x2_0000;
 
+/// Chunk size for streaming section bytes from a file into guest memory. The buffer is reused
+/// across sections, so the loader never keeps a full image copy on the host heap.
+const STREAM_COPY_CHUNK: usize = 1024 * 1024;
+
 /// The GDK heap reserved inside the guest space when an image is loaded. Allocations the guest
 /// receives from `XMemVirtualAlloc` live here, so the guest can dereference them directly.
 pub const DEFAULT_GDK_HEAP: u64 = 8 * 1024 * 1024;
@@ -867,6 +871,10 @@ impl Memory for LoadedXbox {
         self.fetch_uncached(address, out)
     }
 
+    fn executable_epoch_handle(&self) -> Option<Arc<AtomicU64>> {
+        Some(Arc::clone(&self.executable_epoch))
+    }
+
     fn shared_space(&self) -> Option<Arc<SharedSpace>> {
         Some(Arc::clone(&self.space))
     }
@@ -874,19 +882,30 @@ impl Memory for LoadedXbox {
 
 /// Reads a PE from `path`, plans it and loads it.
 pub fn load_path(path: &Path, options: LoadOptions) -> Result<LoadedXbox, LoadError> {
-    let bytes = std::fs::read(path)
+    let file = arcane_mem::MappedFile::open(path)
         .map_err(|error| LoadError::Io(format!("cannot read {}: {error}", path.display())))?;
-    let image = xbox_detect::pe::read_bytes(&bytes)
+    let bytes = file.as_slice();
+    let image = xbox_detect::pe::read_bytes(bytes)
         .map_err(|error| LoadError::Io(error.to_string()))?
         .ok_or_else(|| LoadError::Plan(format!("{} is not a PE image", path.display())))?;
     let plan =
         xbox_detect::memory::plan(&image).map_err(|error| LoadError::Plan(error.to_string()))?;
-    load(&bytes, &image, &plan, options)
+    load_with_file(bytes, Some(&file), &image, &plan, options)
 }
 
 /// Maps, relocates, binds and protects an image whose plan has already been validated.
 pub fn load(
     bytes: &[u8],
+    image: &pe::Image,
+    plan: &MemoryPlan,
+    options: LoadOptions,
+) -> Result<LoadedXbox, LoadError> {
+    load_with_file(bytes, None, image, plan, options)
+}
+
+fn load_with_file(
+    bytes: &[u8],
+    file: Option<&arcane_mem::MappedFile>,
     image: &pe::Image,
     plan: &MemoryPlan,
     options: LoadOptions,
@@ -919,17 +938,22 @@ pub fn load(
     // Every section is writable while the loader installs bytes and patches addresses.
     let mut mapped_sections = Vec::with_capacity(plan.regions.len());
     let mut mapped_bytes = 0_u64;
+    let mut stream_buffer: Option<Vec<u8>> = None;
     for region in &plan.regions {
         let len = region.end - region.start;
-        let content = match (region.file_offset, region.file_size) {
+        let file_range = match (region.file_offset, region.file_size) {
             (Some(offset), size) if size > 0 => {
                 let start = usize::try_from(offset)
                     .map_err(|_| LoadError::Plan("a file offset is too large".to_owned()))?;
                 let size = usize::try_from(size)
                     .map_err(|_| LoadError::Plan("a region file size is too large".to_owned()))?;
-                Some(view.slice(start, size).ok_or_else(|| {
-                    LoadError::Plan(format!("region {} reads past the image file", region.name))
-                })?)
+                if view.slice(start, size).is_none() {
+                    return Err(LoadError::Plan(format!(
+                        "region {} reads past the image file",
+                        region.name
+                    )));
+                }
+                Some((start, size))
             }
             _ => None,
         };
@@ -953,9 +977,29 @@ pub fn load(
             &region.name,
             None,
         )?;
-        if let Some(content) = content {
-            space.write(guest, content)?;
-            mapped_bytes += content.len() as u64;
+        if let Some((file_offset, file_size)) = file_range {
+            if let Some(file) = file {
+                let buffer = stream_buffer.get_or_insert_with(|| vec![0_u8; STREAM_COPY_CHUNK]);
+                let mut done = 0_usize;
+                while done < file_size {
+                    let take = (file_size - done).min(buffer.len());
+                    let at = file_offset.checked_add(done).ok_or_else(|| {
+                        LoadError::Plan(format!("region {} file offset overflows", region.name))
+                    })?;
+                    file.read_exact_at(at as u64, &mut buffer[..take])
+                        .map_err(|error| {
+                            LoadError::Io(format!("cannot read region {}: {error}", region.name))
+                        })?;
+                    space.write(guest + done as u64, &buffer[..take])?;
+                    done += take;
+                }
+            } else {
+                let content = view.slice(file_offset, file_size).ok_or_else(|| {
+                    LoadError::Plan(format!("region {} reads past the image file", region.name))
+                })?;
+                space.write(guest, content)?;
+            }
+            mapped_bytes += file_size as u64;
         }
         mapped_sections.push(mapped);
     }
@@ -1512,13 +1556,26 @@ pub(crate) mod tests {
 
         let mut before = [0_u8; 4];
         loaded.fetch(address, &mut before).expect("warm cache");
+        let loaded_epoch = loaded
+            .executable_epoch_handle()
+            .expect("loaded memory exposes an epoch");
+        let loaded_epoch_before = loaded_epoch.load(Ordering::Acquire);
         loaded
             .space
             .with(|space| space.protect(address, text.len, Protection::ReadWrite))
             .expect("space")
             .expect("make code writable");
         let mut memory = ThreadMemory(Arc::clone(&loaded.space));
+        let thread_epoch = memory
+            .executable_epoch_handle()
+            .expect("thread memory exposes an epoch");
+        assert!(Arc::ptr_eq(&loaded_epoch, &thread_epoch));
         memory.write(address, &[0x90]).expect("thread code write");
+        assert!(loaded_epoch.load(Ordering::Acquire) > loaded_epoch_before);
+        assert_eq!(
+            loaded_epoch.load(Ordering::Acquire),
+            thread_epoch.load(Ordering::Acquire)
+        );
         loaded
             .space
             .with(|space| space.protect(address, text.len, Protection::ReadExecute))

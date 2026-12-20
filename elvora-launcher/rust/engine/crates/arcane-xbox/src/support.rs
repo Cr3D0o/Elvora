@@ -389,16 +389,17 @@ impl Loader<'_> {
         path: &Path,
         depth: usize,
     ) -> Result<(), (&'static str, String)> {
-        let bytes = std::fs::read(path).map_err(|error| {
+        let file = arcane_mem::MappedFile::open(path).map_err(|error| {
             (
                 "validate",
                 format!("cannot read {}: {error}", path.display()),
             )
         })?;
-        let image = pe::read_bytes(&bytes)
+        let bytes = file.as_slice();
+        let image = pe::read_bytes(bytes)
             .map_err(|error| ("validate", error.to_string()))?
             .ok_or_else(|| ("validate", "the file is not a PE image".to_owned()))?;
-        let view = PeView::new(&bytes, &image);
+        let view = PeView::new(bytes, &image);
         let characteristics = view
             .file_characteristics()
             .ok_or_else(|| ("validate", "the COFF header is not readable".to_owned()))?;

@@ -194,7 +194,7 @@ enum GameState: Equatable {
     case installing(step: Installer.Step, fraction: Double)
     case failed(String)
     case installed(outdated: Bool)
-    /// An Xbox Series title: recognised in the library, which Elvora has no runtime to start.
+    /// An Xbox Series title: recognised in the library; Play starts the native ARCANE session.
     case xbox
     case starting
     case running
@@ -238,6 +238,20 @@ struct XboxVXState: Equatable {
     var cache: VXCacheState? = nil
     /// False while the first fault-tracked run uses the prefix to seed wide-store lists.
     var cacheApplied: Bool? = nil
+
+    var isLive: Bool { phase == .starting || phase == .running || phase == .stopping }
+}
+
+/// One native Play session of an Xbox title in the custom built Rust ARCANE launcher.
+struct XboxNativeState: Equatable {
+    enum Phase: Equatable {
+        case starting, running, stopping, stopped, failed
+    }
+
+    let gameID: String
+    var phase: Phase
+    var status: String
+    var output: String?
 
     var isLive: Bool { phase == .starting || phase == .running || phase == .stopping }
 }
@@ -661,11 +675,18 @@ final class AppModel: ObservableObject {
     var xboxPlayFailureGameID: String?
     private var xboxReportTask: Task<Void, Never>?
     private var xboxReportRun: XboxPreflight.Run?
-    /// The ARCANE native-start report of the selected Xbox title, while its panel is open.
+    /// The ARCANE bounded native-start report of the selected Xbox title, while its panel is open.
     @Published var xboxArcane: XboxArcaneState?
     private var xboxArcaneTask: Task<Void, Never>?
     private var xboxArcaneRun: ArcanePlay.Run?
-    /// VORTEX's run of the selected Xbox title.
+    /// The live native ARCANE Xbox Play session. It is the custom built Rust launcher; the old
+    /// external VIctory/VORTEX Play route is no longer called.
+    @Published var xboxNative: XboxNativeState?
+    private var xboxNativeRun: ArcanePlay.Run?
+    private var xboxNativeTask: Task<Void, Never>?
+    /// The native session child's process ID for the local control snapshot.
+    var xboxNativeProcessIdentifier: Int32? { xboxNativeRun?.processIdentifier }
+    /// VORTEX's legacy run state, kept for its performance evidence and migration tests.
     @Published var xboxVX: XboxVXState?
     /// The title's recorded pipeline selection and the bounded warm derived from it. It is a
     /// separate local phase: it never starts the title and never calls the runtime's host prebuild.
@@ -1220,7 +1241,7 @@ final class AppModel: ObservableObject {
                     FileHandle.standardError.write(Data("ARCANE diagnostic: not a game folder\n".utf8))
                     return
                 }
-                self.playViaArcane(game)
+                self.runArcaneCheck(game)
             }
         }
         if persists { startControllers() }
@@ -1990,9 +2011,6 @@ final class AppModel: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             self.backdropID = nil
             self.measureSelected()
-            if let game = self.selectedGame, game.xbox != nil {
-                self.refreshVXPreparationProgress(for: game)
-            }
         }
     }
 
@@ -2898,12 +2916,16 @@ final class AppModel: ObservableObject {
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
         case .xbox:
-            // Play starts VORTEX. A second press while it is live opens its panel,
-            // where Stop and the runtime's own log are.
-            if let victory = xboxVX, victory.gameID == game.id, victory.isLive {
-                openXboxRuntime(game)
+            // Play starts the custom built Rust ARCANE Xbox session. A second press while it is
+            // live opens its panel, where Stop and the exact stop report are.
+            if let native = xboxNative, native.isLive {
+                if native.gameID == game.id {
+                    openXboxRuntime(game)
+                } else {
+                    show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill")
+                }
             } else {
-                playViaVX(game)
+                playViaArcane(game)
             }
         case .installing where isPreparing(game): promotePreparation(game)
         // An unlock asked for stops without being lost: Pause, then Resume (the small Cancel
@@ -5109,8 +5131,159 @@ final class AppModel: ObservableObject {
     /// Starts an Xbox title with the bundled ARCANE engine for a bounded guest-instruction budget.
     /// This executes the real entry and TLS path, reports the exact stop, and never claims a frame.
     /// It stages no game file and never falls back to the separate VIctory runtime.
-    func playViaArcane(_ game: Game) {
+    /// Starts Xbox Play in the custom built Rust ARCANE session. Elvora's launch exception allows
+    /// this native launch even while compatibility is partial and no frame is presented;
+    /// `Report.isPlayable` stays strict, and this path never calls the external VIctory/VORTEX launcher.
+    @discardableResult
+    func playViaArcane(_ game: Game) -> Bool {
+        guard ArcanePlay.allowsNativeLaunchWithoutFullCompatibility else {
+            xboxPlayFailure = T.text(.xboxArcaneFailed)
+            xboxPlayFailureGameID = game.id
+            show(T.text(.xboxArcaneFailed), symbol: "exclamationmark.triangle.fill")
+            openXboxReport(game)
+            return false
+        }
+        if let active = running?.game ?? starting {
+            show(T.format(.gameCloseFirst, active.name), symbol: "xmark.app")
+            return false
+        }
         if xboxVX?.isLive == true {
+            show(T.text(.xboxVXStopFirst), symbol: "exclamationmark.triangle.fill")
+            return false
+        }
+        guard let image = game.xbox else {
+            xboxPlayFailure = "The image has no readable executable for ARCANE to start."
+            xboxPlayFailureGameID = game.id
+            show(T.text(.xboxArcaneFailed), symbol: "exclamationmark.triangle.fill")
+            openXboxReport(game)
+            return false
+        }
+        let id = game.id
+        if let native = xboxNative, native.isLive {
+            if native.gameID == id { openXboxRuntime(game) }
+            else { show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill") }
+            return false
+        }
+        guard xboxNativeTask == nil, xboxNativeRun == nil else {
+            show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill")
+            return false
+        }
+        xboxReportTask?.cancel()
+        xboxReportRun?.cancel()
+        xboxReportTask = nil
+        xboxReportRun = nil
+        xboxArcaneTask?.cancel()
+        xboxArcaneRun?.cancel()
+        xboxArcaneTask = nil
+        xboxArcaneRun = nil
+        xboxPlayFailure = nil
+        xboxPlayFailureGameID = nil
+        let title = image.path
+        let run = ArcanePlay.Run()
+        xboxNativeRun = run
+        xboxNative = XboxNativeState(gameID: id, phase: .starting,
+                                     status: T.text(.xboxPlayNativeStarting), output: nil)
+        let instructions = ArcanePlay.defaultSessionSliceInstructions
+        xboxNativeTask = Task { [weak self] in
+            let onOutput: @Sendable (String) -> Void = { chunk in
+                Task { @MainActor [weak self] in
+                    self?.receiveArcaneOutput(chunk, id: id)
+                }
+            }
+            let outcome = await Task.detached(priority: .userInitiated) { () -> XboxArcaneOutcome in
+                do {
+                    return .report(try ArcanePlay.play(title: title, instructions: instructions,
+                                                       run: run, onOutput: onOutput))
+                } catch {
+                    let message = (error as? ArcanePlay.Failure)?.message ?? error.localizedDescription
+                    return .failure(message)
+                }
+            }.value
+            guard !Task.isCancelled, let self, self.xboxNative?.gameID == id,
+                  self.xboxNativeRun === run else { return }
+            let wasStopping = self.xboxNative?.phase == .stopping
+            self.xboxNativeRun = nil
+            self.xboxNativeTask = nil
+            switch outcome {
+            case .report(let report):
+                self.xboxArcane = XboxArcaneState(gameID: id, status: report.summary,
+                                                 output: report.output, isInspecting: false)
+                if report.isPlayable {
+                    self.xboxNative?.phase = .stopped
+                    self.xboxNative?.status = report.summary
+                    self.xboxNative?.output = report.output
+                    self.show(T.text(.xboxArcaneReady), symbol: "checkmark.seal")
+                } else if ArcanePlay.nativeLaunchExceptionAllows(report) {
+                    // Elvora's native launch exception: the session ran and stopped honestly
+                    // without full compatibility or a frame; this is not a launch failure.
+                    self.xboxNative?.phase = .stopped
+                    self.xboxNative?.status = report.summary
+                    self.xboxNative?.output = report.output
+                    self.show(wasStopping ? T.text(.xboxPlayNativeStopped) : T.text(.xboxNativeSessionEnded),
+                              symbol: "stop.circle")
+                } else {
+                    self.xboxNative?.phase = .failed
+                    self.xboxNative?.status = report.summary
+                    self.xboxNative?.output = report.output
+                    self.xboxPlayFailure = report.summary
+                    self.xboxPlayFailureGameID = id
+                    self.show(T.text(.xboxArcaneBlocked), symbol: "exclamationmark.triangle.fill")
+                    self.openXboxReport(game)
+                }
+            case .failure(let message):
+                if wasStopping {
+                    self.xboxNative?.phase = .stopped
+                    self.xboxNative?.status = T.text(.xboxPlayNativeStopped)
+                    self.show(T.text(.xboxPlayNativeStopped), symbol: "stop.circle")
+                } else {
+                    self.xboxNative?.phase = .failed
+                    self.xboxNative?.status = message
+                    self.xboxPlayFailure = message
+                    self.xboxPlayFailureGameID = id
+                    self.show(T.text(.xboxArcaneFailed), symbol: "exclamationmark.triangle.fill")
+                    self.openXboxReport(game)
+                }
+            }
+        }
+        return true
+    }
+
+    /// Receives one output line of the live native session and updates the visible state.
+    private func receiveArcaneOutput(_ chunk: String, id: String) {
+        guard var state = xboxNative, state.gameID == id, state.isLive else { return }
+        let combined = (state.output ?? "") + chunk
+        state.output = String(combined.suffix(8_000))
+        if state.phase == .starting, chunk.contains("session: ready") || chunk.contains("session: slice") {
+            state.phase = .running
+            state.status = T.text(.xboxPlayNativeRunning)
+        }
+        xboxNative = state
+    }
+
+    /// Asks the native ARCANE Xbox session to stop after its current instruction slice.
+    func stopArcanePlay(_ game: Game) {
+        guard let state = xboxNative, state.gameID == game.id, state.isLive, state.phase != .stopping else { return }
+        xboxNative?.phase = .stopping
+        xboxNative?.status = T.text(.xboxPlayNativeStopping)
+        xboxNativeRun?.requestStop()
+    }
+
+    /// Stops a live native session immediately when the launcher quits.
+    func cancelArcanePlayOnQuit() {
+        xboxNativeRun?.cancel()
+        xboxNativeRun = nil
+        xboxNativeTask?.cancel()
+        xboxNativeTask = nil
+        if let native = xboxNative, native.isLive {
+            xboxNative?.phase = .stopped
+            xboxNative?.status = T.text(.xboxPlayNativeStopped)
+        }
+    }
+
+    /// Runs the bounded ARCANE diagnostic check, separate from Play. It executes a fixed budget
+    /// and shows the exact stop; it never opens a native Play session.
+    func runArcaneCheck(_ game: Game) {
+        if xboxVX?.isLive == true || xboxNative?.isLive == true {
             show(T.text(.xboxVXStopFirst), symbol: "exclamationmark.triangle.fill")
             return
         }
@@ -5183,7 +5356,7 @@ final class AppModel: ObservableObject {
     }
 
     func recheckArcane(_ game: Game) {
-        playViaArcane(game)
+        runArcaneCheck(game)
     }
 
     /// Stops the native start, including its `xbox-start` child, when the launcher quits.
@@ -5209,7 +5382,6 @@ final class AppModel: ObservableObject {
     /// Opens an Xbox title's panel and runs the preflight built into the app on it.
     func openXboxReport(_ game: Game) {
         xboxReport = XboxReportState(gameID: game.id)
-        refreshVXReadiness(game)
         open(.xboxReport)
         readXboxReport(game)
     }
@@ -5217,14 +5389,20 @@ final class AppModel: ObservableObject {
     /// Opens the panel while the runtime is live without running the bundled preflight on a title
     /// that is already using the CPU and GPU.
     func openXboxRuntime(_ game: Game) {
-        xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxVXPreflightSkipped))
-        refreshVXReadiness(game)
+        let skipped = xboxNative?.isLive == true || xboxArcane?.isInspecting == true
+            ? T.text(.xboxNativePreflightSkipped)
+            : T.text(.xboxVXPreflightSkipped)
+        xboxReport = XboxReportState(gameID: game.id, text: skipped)
         open(.xboxReport)
     }
 
     /// Reads the title with `xbox-compat`, off the main thread; a second run stops the first.
     func readXboxReport(_ game: Game) {
         // A report scan must not run while any Xbox title is playing, even another title.
+        if xboxNative?.isLive == true || xboxArcane?.isInspecting == true {
+            xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxNativePreflightSkipped))
+            return
+        }
         if xboxVX?.isLive == true {
             xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxVXPreflightSkipped))
             return

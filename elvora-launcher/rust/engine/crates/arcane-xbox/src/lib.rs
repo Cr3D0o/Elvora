@@ -9,6 +9,7 @@
 //! * [`support`] maps the DLLs shipped beside the title into the same guest space and [`exports`]
 //!   indexes their export tables, so an import binds to real guest code instead of a probe.
 
+pub mod custom_runtime;
 #[cfg(target_os = "macos")]
 pub mod d3d12;
 pub mod dispatch;
@@ -19,6 +20,7 @@ pub mod imports;
 pub mod loader;
 pub mod mapper;
 pub(crate) mod pe_view;
+pub mod rdna_opt;
 pub mod relocations;
 pub mod shader;
 #[cfg(target_os = "macos")]
@@ -79,12 +81,13 @@ pub fn map_image(
     path: &Path,
     options: mapper::MapOptions,
 ) -> Result<mapper::MappedImage, StartupError> {
-    let bytes = std::fs::read(path).map_err(|error| {
+    let file = arcane_mem::MappedFile::open(path).map_err(|error| {
         StartupError::Io(format!(
             "cannot read {}: {error}",
             clean(&path.display().to_string())
         ))
     })?;
+    let bytes = file.as_slice();
     let parsed = xbox_detect::pe::read_path(path)
         .map_err(|error| StartupError::Io(error.to_string()))?
         .ok_or_else(|| {
@@ -95,7 +98,7 @@ pub fn map_image(
         })?;
     let plan = xbox_detect::memory::plan(&parsed)
         .map_err(|error| StartupError::Plan(error.to_string()))?;
-    mapper::map(&bytes, &plan, options).map_err(StartupError::Map)
+    mapper::map(bytes, &plan, options).map_err(StartupError::Map)
 }
 
 #[cfg(test)]

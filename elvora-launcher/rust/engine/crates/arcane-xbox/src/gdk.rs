@@ -5,7 +5,7 @@
 //! | module | what is real | what is not |
 //! | --- | --- | --- |
 //! | `xgameruntime` | runtime state, title id, activation counters | Xbox Live, suspend/resume |
-//! | `xmem` | a bounded guest heap with 64 KiB allocation granularity and statistics | physical-page and GPU-memory APIs |
+//! | `xmem` | a bounded guest heap with 64 KiB allocation granularity, statistics, and physical-page sections owned by the GPU page manager | GPU-memory mapping and transfer APIs |
 //! | `d3d12_xs` | call accounting and a structured refusal | device, queues, swap chains |
 //!
 //! The same layer also provides the six documented `xgameruntime.dll` API-impl exports and an
@@ -22,12 +22,16 @@
 //! guest address that the interpreter, a TLS callback and a guest thread can dereference under the
 //! space's protections.
 
+use crate::custom_runtime::{GpuPageManager, PageError, DEFAULT_GPU_VA_BASE, GPU_PAGE_BYTES};
 #[cfg(target_os = "macos")]
 use crate::d3d12::{FenceRecord, MetalBuffer, ResourceRecord};
 use arcane_cpu::Memory;
 use arcane_mem::{Protection, RegionKind, SharedSpace};
 #[cfg(target_os = "macos")]
 use arcane_platform::gpu::MetalBackend;
+#[cfg(target_os = "macos")]
+use arcane_platform::residency::resolve_budget_bytes;
+use arcane_platform::residency::ResidencyPolicy;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
@@ -43,6 +47,12 @@ pub(crate) trait GuestEventSink: Send + Sync {
     fn contains(&self, handle: u64) -> bool;
     fn signal(&self, handle: u64) -> bool;
 }
+
+/// Optional GPU working-set budget override in MiB. The default comes from Metal's
+/// `recommendedMaxWorkingSetSize`; a positive value here lets a low-memory profile or test
+/// tighten or simulate a smaller device.
+#[cfg(target_os = "macos")]
+const GPU_BUDGET_OVERRIDE_ENV: &str = "ELVORA_ARCANE_GPU_BUDGET_MB";
 
 /// Optional, environment-controlled diagnostics, matching `arcane_xbox::dispatch`.
 fn trace_enabled() -> bool {
@@ -451,29 +461,6 @@ struct FreeRun {
     size: u64,
 }
 
-/// One section of 64 KiB physical pages. The guest sees only the page numbers; the section's
-/// memory lives in the same unified guest space and remains CPU-readable through `base`.
-#[derive(Clone, Debug)]
-struct PhysicalAllocation {
-    first_page: u64,
-    pages: u64,
-    base: u64,
-    /// One entry per 64 KiB page. A page number is only live while this is true.
-    live: Vec<bool>,
-}
-
-impl PhysicalAllocation {
-    fn contains(&self, page: u64) -> bool {
-        page >= self.first_page
-            && page
-                < self
-                    .first_page
-                    .saturating_add(self.pages.saturating_mul(16))
-            && (page - self.first_page).is_multiple_of(16)
-            && self.live.get(((page - self.first_page) / 16) as usize) == Some(&true)
-    }
-}
-
 /// A guest-visible top-level window. The title needs a stable HWND and geometry before it can
 /// create a graphics device; native presentation is a separate implementation.
 #[derive(Clone, Debug)]
@@ -777,10 +764,8 @@ pub struct Gdk {
     space: Option<Arc<SharedSpace>>,
     /// GPU-scale reservations made directly in the guest space, keyed by their guest base.
     virtual_allocations: Vec<(u64, u64)>,
-    /// Physical-page sections handed out by `XMemAllocatePhysicalPages`. Page numbers count
-    /// 4 KiB frames, so a 64 KiB page is 16 frames and successive pages advance by 16.
-    physical_allocations: Vec<PhysicalAllocation>,
-    next_physical_page: u64,
+    /// Single owner of GPU pages, GDK physical-page sections and their 4 KiB frame numbers.
+    gpu_pages: GpuPageManager,
     /// Window classes registered through the ANSI/Unicode `RegisterClassEx` pair. The guest
     /// sees a stable atom; the window procedure is retained for queries and later dispatch.
     window_classes: HashMap<String, RegisteredClass>,
@@ -926,8 +911,7 @@ impl Gdk {
             virtual_memory_config: None,
             space: None,
             virtual_allocations: Vec::new(),
-            physical_allocations: Vec::new(),
-            next_physical_page: 0x10_0000,
+            gpu_pages: GpuPageManager::new(ResidencyPolicy::disabled(), DEFAULT_GPU_VA_BASE),
             window_classes: HashMap::new(),
             next_window_atom: 0x1000,
             windows: HashMap::new(),
@@ -985,7 +969,15 @@ impl Gdk {
     /// this Arc; a device create call never creates a second `MTLDevice`.
     #[cfg(target_os = "macos")]
     pub fn set_metal_backend(&mut self, metal: Arc<MetalBackend>) {
+        let info = metal.info();
         self.d3d12.set_metal(metal);
+        let override_text = std::env::var(GPU_BUDGET_OVERRIDE_ENV).ok();
+        let budget = resolve_budget_bytes(
+            info.recommended_max_working_set_size,
+            override_text.as_deref(),
+        );
+        self.d3d12
+            .set_residency_policy(ResidencyPolicy::from_budget(budget));
     }
 
     /// Installs the dispatcher's guest event table. The callback is called from a Metal
@@ -3181,73 +3173,92 @@ impl Gdk {
         } else {
             crate::d3d12::MetalResourceStorage::Private
         };
-        let (native, kind, bytes) = if desc.is_buffer() {
-            let buffer = match backend.allocate_buffer(desc.width, storage) {
-                Ok(buffer) => buffer,
-                Err(error) => {
-                    return Ok(self.d3d12_resource_failure(
-                        format!("Metal buffer allocation failed: {error}"),
-                        E_OUTOFMEMORY,
-                    ))
-                }
-            };
-            let len = buffer.len();
-            (NativeResource::Buffer(buffer), ResourceKind::Buffer, len)
-        } else {
-            let texture_type = match desc.dimension {
-                2 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D1,
-                2 => crate::d3d12::MetalTextureType::D1Array,
-                3 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D2,
-                3 => crate::d3d12::MetalTextureType::D2Array,
-                4 => crate::d3d12::MetalTextureType::D3,
-                _ => {
-                    return Ok(
-                        self.d3d12_resource_failure("resource dimension is invalid", E_INVALIDARG)
-                    )
-                }
-            };
-            let slice_count = u32::from(desc.depth_or_array.max(1));
-            let spec = crate::d3d12::MetalTextureSpec {
-                texture_type,
-                width: u32::try_from(desc.width).unwrap_or(0),
-                height: desc.height,
-                depth: if texture_type == crate::d3d12::MetalTextureType::D3 {
-                    slice_count
-                } else {
-                    1
-                },
-                mip_levels: u32::from(desc.mip_levels.max(1)),
-                array_length: if texture_type == crate::d3d12::MetalTextureType::D3 {
-                    1
-                } else {
-                    slice_count
-                },
-                sample_count: desc.sample_count.max(1),
-                pixel_format: match crate::d3d12::format_pixel_format(desc.format) {
-                    Some(format) => format,
-                    None => {
-                        return Ok(self
-                            .d3d12_resource_failure("texture format is unsupported", E_INVALIDARG))
-                    }
-                },
-                storage,
-                render_target: desc.flags & 0x3 != 0,
-                shader_write: desc.flags & 0x4 != 0,
-            };
-            let texture = match backend.allocate_texture(&spec) {
-                Ok(texture) => texture,
-                Err(error) => {
-                    return Ok(self.d3d12_resource_failure(
-                        format!("Metal texture allocation failed: {error}"),
-                        E_OUTOFMEMORY,
-                    ))
-                }
-            };
+        let key = crate::d3d12::ResourceCacheKey::new(desc, heap, storage);
+        let (native, kind, bytes) = if let Some((native, bytes)) =
+            self.d3d12.take_cached_resource(&key)
+        {
             (
-                NativeResource::Texture(texture),
-                ResourceKind::Texture,
-                desc.estimated_bytes(),
+                native,
+                if desc.is_buffer() {
+                    ResourceKind::Buffer
+                } else {
+                    ResourceKind::Texture
+                },
+                bytes,
             )
+        } else {
+            if desc.is_buffer() {
+                self.d3d12.trim_resources_for(desc.width);
+                let buffer = match backend.allocate_buffer(desc.width, storage) {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        return Ok(self.d3d12_resource_failure(
+                            format!("Metal buffer allocation failed: {error}"),
+                            E_OUTOFMEMORY,
+                        ))
+                    }
+                };
+                let len = buffer.len();
+                (NativeResource::Buffer(buffer), ResourceKind::Buffer, len)
+            } else {
+                let texture_type = match desc.dimension {
+                    2 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D1,
+                    2 => crate::d3d12::MetalTextureType::D1Array,
+                    3 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D2,
+                    3 => crate::d3d12::MetalTextureType::D2Array,
+                    4 => crate::d3d12::MetalTextureType::D3,
+                    _ => {
+                        return Ok(self
+                            .d3d12_resource_failure("resource dimension is invalid", E_INVALIDARG))
+                    }
+                };
+                let slice_count = u32::from(desc.depth_or_array.max(1));
+                let spec = crate::d3d12::MetalTextureSpec {
+                    texture_type,
+                    width: u32::try_from(desc.width).unwrap_or(0),
+                    height: desc.height,
+                    depth: if texture_type == crate::d3d12::MetalTextureType::D3 {
+                        slice_count
+                    } else {
+                        1
+                    },
+                    mip_levels: u32::from(desc.mip_levels.max(1)),
+                    array_length: if texture_type == crate::d3d12::MetalTextureType::D3 {
+                        1
+                    } else {
+                        slice_count
+                    },
+                    sample_count: desc.sample_count.max(1),
+                    pixel_format: match crate::d3d12::format_pixel_format(desc.format) {
+                        Some(format) => format,
+                        None => {
+                            return Ok(self.d3d12_resource_failure(
+                                "texture format is unsupported",
+                                E_INVALIDARG,
+                            ))
+                        }
+                    },
+                    storage,
+                    render_target: desc.flags & 0x3 != 0,
+                    shader_write: desc.flags & 0x4 != 0,
+                };
+                let estimated_bytes = desc.estimated_bytes();
+                self.d3d12.trim_resources_for(estimated_bytes);
+                let texture = match backend.allocate_texture(&spec) {
+                    Ok(texture) => texture,
+                    Err(error) => {
+                        return Ok(self.d3d12_resource_failure(
+                            format!("Metal texture allocation failed: {error}"),
+                            E_OUTOFMEMORY,
+                        ))
+                    }
+                };
+                (
+                    NativeResource::Texture(texture),
+                    ResourceKind::Texture,
+                    estimated_bytes,
+                )
+            }
         };
         if trace_enabled() {
             match &native {
@@ -3311,6 +3322,7 @@ impl Gdk {
         let record = ResourceRecord {
             refs: 1,
             kind,
+            key,
             desc,
             heap,
             mapped: None,
@@ -3852,6 +3864,33 @@ impl Gdk {
             }
         }
         result
+    }
+
+    /// The GPU page manager that owns GPU pages, GDK physical-page sections and frame numbers.
+    pub fn gpu_page_manager(&self) -> &GpuPageManager {
+        &self.gpu_pages
+    }
+
+    /// Runs the custom runtime's deterministic GPU page-manager probe with an explicit small
+    /// synthetic residency policy (four 64 KiB pages of budget, one page of headroom). It
+    /// exercises buddy allocation, GPU VA aliasing/remapping, protections, soft-budget LRU
+    /// logical eviction, restore and overflow accounting. This is manager state, not guest
+    /// memory or a title GPU workload; on macOS the installed device budget is appended as
+    /// informational `device_budget=` when available.
+    pub fn custom_runtime_probe(&self) -> Result<String, String> {
+        use crate::custom_runtime::{CustomRuntime, DEFAULT_GPU_VA_BASE, GPU_PAGE_BYTES};
+        let page = GPU_PAGE_BYTES as u64;
+        let policy = arcane_platform::residency::ResidencyPolicy::new(4 * page, page, 2 * page);
+        let report = CustomRuntime::page_manager_probe(policy, DEFAULT_GPU_VA_BASE)
+            .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "macos")]
+        {
+            let budget = self.d3d12.status().residency.budget_bytes;
+            if budget > 0 {
+                return Ok(format!("{report} device_budget={budget}"));
+            }
+        }
+        Ok(report)
     }
 
     /// App-level negative Part 6 diagnostic. It extracts the real shader, mutates one image-load
@@ -5036,10 +5075,15 @@ impl Gdk {
                     return Ok((E_FAIL, GdkStatus::Success));
                 }
                 let record = self.d3d12.take_resource(this).expect("checked resource");
-                if let Some(backing) = record.mapped {
+                let mapped = record.mapped;
+                if let Some(backing) = mapped {
                     let _ = self.virtual_free(&[backing, 0, 0]);
                 }
-                drop(record);
+                if mapped.is_none() {
+                    self.d3d12.keep_resource(record);
+                } else {
+                    drop(record);
+                }
                 self.d3d12.release();
                 self.d3d12.note(function, 0);
                 Ok((0, GdkStatus::Success))
@@ -7766,9 +7810,9 @@ impl Gdk {
     }
 
     /// Reserves a GPU-scale window in the unified guest space. This is a reservation, not a
-    /// promise that 24 GiB of host RAM is resident: anonymous pages stay zero-filled and are only
-    /// backed when the guest or the graphics backend touches them. The guest-visible base is a
-    /// real mapping the interpreter can read and write.
+    /// promise that 24 GiB of host RAM is resident: the region is lazy, so host pages are
+    /// committed only when the guest or the graphics backend touches them, and untouched pages
+    /// return zero. The guest-visible base is a real mapping the interpreter can read and write.
     fn reserve_gpu_window(&mut self, size: u64) -> Result<(u64, GdkStatus), GdkError> {
         let Some(space) = self.space.clone() else {
             return self.failed_allocation(GdkStatus::NotSupported(
@@ -7777,7 +7821,7 @@ impl Gdk {
         };
         let region = space
             .with(|space| {
-                space.allocate(
+                space.allocate_lazy(
                     size,
                     ALLOCATION_GRANULARITY,
                     Protection::ReadWrite,
@@ -8173,21 +8217,14 @@ impl Gdk {
     }
 
     /// `XMemAllocatePhysicalPages(flags, *count, *pages)`: `count` is in/out (pages wanted,
-    /// pages given) and `pages` receives 4 KiB frame numbers. The section is backed by real
-    /// memory in the unified guest space; the backing is not touched eagerly because a large
-    /// physical-page section must not become resident before it is mapped.
+    /// pages given) and `pages` receives 4 KiB frame numbers. The GPU page manager owns the
+    /// section and frame assignment; this handler maps and writes the guest backing lazily, so a
+    /// large section does not become resident before it is mapped.
     fn allocate_physical_pages(
         &mut self,
         memory: &mut dyn Memory,
         arguments: &[u64],
     ) -> Result<(u64, GdkStatus), GdkError> {
-        const PAGE_BYTES: u64 = 0x1_0000;
-        const FRAMES_PER_PAGE: u64 = 16;
-        // The title stores `page_number >> 4` in 21 bits, so the page-number field reaches
-        // 2^25 4 KiB frames (128 GiB). A 2^21-frame cap would limit the allocator to 4 GiB and
-        // reject the title's larger physical-page sections.
-        const HIGHEST_FRAME: u64 = 1 << 25;
-        const MAX_PAGES: u64 = 1 << 20;
         let count_pointer = arguments.get(1).copied().unwrap_or(0);
         let pages_pointer = arguments.get(2).copied().unwrap_or(0);
         if count_pointer == 0 || pages_pointer == 0 {
@@ -8198,23 +8235,17 @@ impl Gdk {
             .read(count_pointer, &mut raw)
             .map_err(|_| GdkError::GuestMemory(count_pointer, 8))?;
         let pages = u64::from_le_bytes(raw);
-        if pages > MAX_PAGES {
-            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
-            return Ok((0, GdkStatus::OutOfMemory));
-        }
-        let Some(bytes) = pages.checked_mul(PAGE_BYTES).filter(|bytes| *bytes > 0) else {
-            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
-            return Ok((0, GdkStatus::InvalidParameter));
+        let reservation = match self.gpu_pages.plan_gdk_physical_pages(pages) {
+            Ok(reservation) => reservation,
+            Err(PageError::InvalidPageCount) => {
+                let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+                return Ok((0, GdkStatus::InvalidParameter));
+            }
+            Err(_) => {
+                let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+                return Ok((0, GdkStatus::OutOfMemory));
+            }
         };
-        let frames = pages.saturating_mul(FRAMES_PER_PAGE);
-        let Some(next) = self.next_physical_page.checked_add(frames) else {
-            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
-            return Ok((0, GdkStatus::OutOfMemory));
-        };
-        if next > HIGHEST_FRAME {
-            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
-            return Ok((0, GdkStatus::OutOfMemory));
-        }
         let Some(space) = self.space.clone() else {
             let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
             return Ok((
@@ -8222,11 +8253,13 @@ impl Gdk {
                 GdkStatus::NotSupported("physical pages need the loaded image's guest space"),
             ));
         };
+        let page_bytes = GPU_PAGE_BYTES as u64;
+        let bytes = reservation.pages().saturating_mul(page_bytes);
         let region = space
             .with(|space| {
                 space.allocate(
                     bytes,
-                    PAGE_BYTES,
+                    page_bytes,
                     Protection::ReadWrite,
                     RegionKind::Heap,
                     "physical pages",
@@ -8237,23 +8270,21 @@ impl Gdk {
             let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
             return Ok((0, GdkStatus::OutOfMemory));
         };
-        let first = self.next_physical_page;
-        let mut numbers = Vec::with_capacity(usize::try_from(pages).unwrap_or(0));
-        for index in 0..pages {
-            numbers.push(first + index * FRAMES_PER_PAGE);
-        }
+        let numbers = reservation.frames();
         if let Err(error) = write_u64s(memory, pages_pointer, &numbers) {
             let _ = space.with(|space| space.unmap(region.start));
             let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
             return Err(error);
         }
-        self.next_physical_page = next;
-        self.physical_allocations.push(PhysicalAllocation {
-            first_page: first,
-            pages,
-            base: region.start,
-            live: vec![true; usize::try_from(pages).unwrap_or(0)],
-        });
+        if self
+            .gpu_pages
+            .commit_gdk_physical_pages(reservation, region.start)
+            .is_err()
+        {
+            let _ = space.with(|space| space.unmap(region.start));
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::OutOfMemory));
+        }
         Ok((1, GdkStatus::Success))
     }
 
@@ -8281,42 +8312,26 @@ impl Gdk {
         let Some(numbers) = read_u64s(memory, pages_pointer, count)? else {
             return Ok((0, GdkStatus::InvalidParameter));
         };
-        let mut sections = Vec::new();
-        for page in numbers {
-            if let Some(index) = self
-                .physical_allocations
-                .iter()
-                .position(|section| section.contains(page))
-            {
-                let section = &mut self.physical_allocations[index];
-                let page_index = ((page - section.first_page) / 16) as usize;
-                section.live[page_index] = false;
-                if section.live.iter().all(|live| !live) && !sections.contains(&index) {
-                    sections.push(index);
-                }
-            }
+        let space = self.space.clone();
+        let result = self
+            .gpu_pages
+            .free_gdk_physical_pages_with_unmap(&numbers, |base| {
+                space.as_ref().is_none_or(|space| {
+                    space
+                        .with(|space| space.unmap(base))
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some()
+                })
+            });
+        match result {
+            Ok(()) => Ok((1, GdkStatus::Success)),
+            Err(PageError::GdkUnmapFailed) => Ok((
+                0,
+                GdkStatus::NotSupported("the host refused to unmap a physical-page section"),
+            )),
+            Err(_) => Ok((0, GdkStatus::OutOfMemory)),
         }
-        sections.sort_unstable_by(|left, right| right.cmp(left));
-        for index in sections {
-            let section = self.physical_allocations.remove(index);
-            if let Some(space) = self.space.as_ref() {
-                let unmapped = space
-                    .with(|space| space.unmap(section.base))
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some();
-                if !unmapped {
-                    self.physical_allocations.push(section);
-                    return Ok((
-                        0,
-                        GdkStatus::NotSupported(
-                            "the host refused to unmap a physical-page section",
-                        ),
-                    ));
-                }
-            }
-        }
-        Ok((1, GdkStatus::Success))
     }
 
     fn is_free(&self, offset: u64, size: u64) -> bool {
@@ -9302,6 +9317,58 @@ mod tests {
     }
 
     #[test]
+    fn gpu_virtual_windows_commit_lazily_and_free_reclaims_the_pages() {
+        let space = std::sync::Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x40_0000).expect("space"),
+        ));
+        let mut gdk = gdk();
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let call = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0x2_0000, 0x2000_0000, 0, 0],
+            )
+            .expect("gpu reservation");
+        assert!(call.status.is_success());
+        assert_ne!(call.value, 0);
+        let base = call.value;
+        assert_eq!(
+            space.with(|space| space.stats().committed_bytes).unwrap(),
+            0,
+            "reserving a GPU window commits no guest pages"
+        );
+        memory.write(base + 0x1000, b"gpu").expect("lazy write");
+        let host_page = space.with(|space| space.host_page_size()).unwrap();
+        assert_eq!(
+            space.with(|space| space.stats().committed_bytes).unwrap(),
+            host_page,
+            "only the touched host page is committed"
+        );
+        let mut read = [0xaa_u8; 3];
+        memory.read(base + 0x1000, &mut read).expect("read back");
+        assert_eq!(&read, b"gpu");
+        let mut untouched = [0xaa_u8; 4];
+        memory
+            .read(base + 0x1_0000, &mut untouched)
+            .expect("untouched tail");
+        assert_eq!(untouched, [0_u8; 4]);
+
+        let freed = gdk
+            .call(&mut memory, "xmem.dll", "XMemVirtualFree", &[base, 0, 0])
+            .expect("gpu free");
+        assert!(freed.status.is_success());
+        assert_eq!(
+            space
+                .with(|space| { (space.stats().committed_bytes, space.regions().len(),) })
+                .unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
     fn windows_virtual_alloc_commits_zeroed_guest_pages_and_free_releases_them() {
         let mut gdk = gdk();
         let mut image = Image::new(0x100, 0x4_0000);
@@ -9420,6 +9487,245 @@ mod tests {
             .expect("free remaining pages");
         assert!(rest.status.is_success());
         assert_eq!(space.with(|space| space.regions().len()).unwrap(), 1);
+    }
+
+    #[test]
+    fn xmem_physical_pages_preserve_validation_rollback_and_manager_ownership() {
+        let space = std::sync::Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x10_0000).expect("space"),
+        ));
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let control = space
+            .with(|space| {
+                space.allocate(
+                    0x1000,
+                    0,
+                    Protection::ReadWrite,
+                    RegionKind::Custom,
+                    "test control block",
+                )
+            })
+            .expect("space lock")
+            .expect("control region")
+            .start;
+        let control_words = control + 0x100;
+
+        // Without the loaded guest space, the request is refused and consumes no frame numbers.
+        let mut detached = gdk();
+        memory.write(control, &2_u64.to_le_bytes()).expect("count");
+        let refused = detached
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemAllocatePhysicalPages",
+                &[0x180, control, control_words],
+            )
+            .expect("detached allocation");
+        assert_eq!(
+            refused.status,
+            GdkStatus::NotSupported("physical pages need the loaded image's guest space")
+        );
+        assert_eq!(refused.value, 0);
+        let mut count = [0_u8; 8];
+        memory.read(control, &mut count).expect("count write-back");
+        assert_eq!(u64::from_le_bytes(count), 0);
+        assert_eq!(
+            detached.gpu_page_manager().next_gdk_physical_frame(),
+            0x10_0000
+        );
+        assert_eq!(detached.gpu_page_manager().gdk_physical_section_count(), 0);
+
+        let mut gdk = gdk();
+        gdk.bind_guest_space(space.clone());
+
+        // Zero pages is InvalidParameter; too many pages is OutOfMemory. Neither advances frames.
+        for (requested, status) in [
+            (0_u64, GdkStatus::InvalidParameter),
+            (
+                crate::custom_runtime::GDK_MAX_PHYSICAL_PAGES + 1,
+                GdkStatus::OutOfMemory,
+            ),
+        ] {
+            memory
+                .write(control, &requested.to_le_bytes())
+                .expect("count");
+            let call = gdk
+                .call(
+                    &mut memory,
+                    "xmem.dll",
+                    "XMemAllocatePhysicalPages",
+                    &[0x180, control, control_words],
+                )
+                .expect("invalid allocation");
+            assert_eq!(call.status, status);
+            assert_eq!(call.value, 0);
+            memory.read(control, &mut count).expect("count write-back");
+            assert_eq!(u64::from_le_bytes(count), 0);
+            assert_eq!(gdk.gpu_page_manager().next_gdk_physical_frame(), 0x10_0000);
+            assert_eq!(gdk.gpu_page_manager().gdk_physical_section_count(), 0);
+        }
+
+        // A failed frame write unmaps the new region and leaves the frame counter unchanged.
+        memory.write(control, &2_u64.to_le_bytes()).expect("count");
+        gdk.call(
+            &mut memory,
+            "xmem.dll",
+            "XMemAllocatePhysicalPages",
+            &[0x180, control, 0xffff_ffff_ffff_fff0],
+        )
+        .expect_err("unwritable frame destination");
+        assert_eq!(space.with(|space| space.regions().len()).unwrap(), 1);
+        assert_eq!(gdk.gpu_page_manager().next_gdk_physical_frame(), 0x10_0000);
+        assert_eq!(gdk.gpu_page_manager().gdk_physical_section_count(), 0);
+        memory.read(control, &mut count).expect("count write-back");
+        assert_eq!(u64::from_le_bytes(count), 0);
+
+        // The first committed section still receives the original frame numbers.
+        memory.write(control, &2_u64.to_le_bytes()).expect("count");
+        let allocated = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemAllocatePhysicalPages",
+                &[0x180, control, control_words],
+            )
+            .expect("physical allocation");
+        assert!(allocated.status.is_success());
+        assert_eq!(allocated.value, 1);
+        let mut encoded = [0_u8; 16];
+        memory
+            .read(control_words, &mut encoded)
+            .expect("page numbers");
+        let numbers: Vec<u64> = encoded
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(numbers, vec![0x10_0000, 0x10_0010]);
+        assert_eq!(gdk.gpu_page_manager().gdk_physical_section_count(), 1);
+        assert_eq!(gdk.gpu_page_manager().gdk_live_physical_pages(), 2);
+        assert_eq!(gdk.gpu_page_manager().next_gdk_physical_frame(), 0x10_0020);
+
+        // The manager tracks the partial free and the last free removes the section.
+        memory
+            .write(control_words, &numbers[0].to_le_bytes())
+            .expect("first frame");
+        let first = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemFreePhysicalPages",
+                &[1, control_words],
+            )
+            .expect("partial free");
+        assert!(first.status.is_success());
+        assert_eq!(gdk.gpu_page_manager().gdk_physical_section_count(), 1);
+        assert_eq!(gdk.gpu_page_manager().gdk_live_physical_pages(), 1);
+        memory
+            .write(control_words, &numbers[1].to_le_bytes())
+            .expect("second frame");
+        let rest = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemFreePhysicalPages",
+                &[1, control_words],
+            )
+            .expect("final free");
+        assert!(rest.status.is_success());
+        assert_eq!(gdk.gpu_page_manager().gdk_physical_section_count(), 0);
+        assert_eq!(gdk.gpu_page_manager().gdk_live_physical_pages(), 0);
+        assert_eq!(space.with(|space| space.regions().len()).unwrap(), 1);
+        let empty = gdk
+            .call(&mut memory, "xmem.dll", "XMemFreePhysicalPages", &[0, 0])
+            .expect("empty free");
+        assert_eq!((empty.value, empty.status), (1, GdkStatus::Success));
+
+        // Free argument validation is unchanged: null pointer, unreadable array and oversized
+        // counts are InvalidParameter.
+        for args in [
+            [1_u64, 0],
+            [1, 0xffff_ffff_ffff_fff0],
+            [(1_u64 << 24) + 1, control_words],
+        ] {
+            let bad = gdk
+                .call(&mut memory, "xmem.dll", "XMemFreePhysicalPages", &args)
+                .expect("invalid free");
+            assert_eq!(bad.status, GdkStatus::InvalidParameter);
+            assert_eq!(bad.value, 0);
+        }
+
+        // A failed guest unmap returns the preserved NotSupported result and leaves the section
+        // in the manager with no live pages and its frame numbers still retired.
+        memory.write(control, &1_u64.to_le_bytes()).expect("count");
+        let section = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemAllocatePhysicalPages",
+                &[0x180, control, control_words],
+            )
+            .expect("section for failed unmap");
+        assert!(section.status.is_success());
+        assert_eq!(gdk.gpu_page_manager().gdk_live_physical_pages(), 1);
+        let guest_base = space
+            .with(|space| {
+                space
+                    .regions()
+                    .iter()
+                    .find(|region| region.label == "physical pages")
+                    .map(|region| region.start)
+            })
+            .expect("space lock")
+            .expect("physical region");
+        let frame =
+            crate::custom_runtime::PHYSICAL_FRAME_BASE + 2 * crate::custom_runtime::FRAMES_PER_PAGE;
+        space
+            .with(|space| space.unmap(guest_base))
+            .expect("space lock")
+            .expect("unmap externally");
+        memory
+            .write(control_words, &frame.to_le_bytes())
+            .expect("frame");
+        let failed = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemFreePhysicalPages",
+                &[1, control_words],
+            )
+            .expect("free with missing guest region");
+        assert_eq!(
+            failed.status,
+            GdkStatus::NotSupported("the host refused to unmap a physical-page section")
+        );
+        assert_eq!(failed.value, 0);
+        assert_eq!(gdk.gpu_page_manager().gdk_physical_section_count(), 1);
+        assert_eq!(gdk.gpu_page_manager().gdk_live_physical_pages(), 0);
+    }
+
+    #[test]
+    fn custom_runtime_probe_reports_the_custom_gpu_page_manager() {
+        let gdk = gdk();
+        let report = gdk.custom_runtime_probe().expect("custom runtime probe");
+        assert!(report.starts_with("runtime=custom-gpu-pager v1 "));
+        for field in [
+            "page_bytes=65536",
+            "region_bytes=2097152",
+            "buddy=split+coalesce",
+            "aliases=2",
+            "mapped=4",
+            "resident=4",
+            "evictions=2",
+            "restores=1",
+            "overflow_events=1",
+            "protection=refused",
+            "free_mapped=refused",
+            "scope=logical-unified-memory",
+        ] {
+            assert!(report.contains(field), "missing {field} in: {report}");
+        }
     }
 
     #[test]
@@ -11378,6 +11684,7 @@ mod tests {
                 .pending_submissions(),
             1
         );
+        let residency_before_deferral = gdk.d3d12_status().residency;
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -11392,6 +11699,19 @@ mod tests {
         assert!(
             gdk.d3d12.resource(buffer).is_some(),
             "the resource must stay alive while Metal work is outstanding"
+        );
+        let residency_after_deferral = gdk.d3d12_status().residency;
+        assert_eq!(
+            residency_after_deferral.cached_resources,
+            residency_before_deferral.cached_resources
+        );
+        assert_eq!(
+            residency_after_deferral.cached_bytes,
+            residency_before_deferral.cached_bytes
+        );
+        assert_eq!(
+            residency_after_deferral.reuse_hits,
+            residency_before_deferral.reuse_hits
         );
         assert_eq!(
             gdk.call(
@@ -12816,6 +13136,291 @@ mod tests {
             "repeated creates reuse the bounded guest object pool"
         );
         assert!(gdk.d3d12.resources.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_resource_cache_reuses_allocations_and_respects_soft_budget() {
+        use crate::d3d12::ResourceCacheKey;
+        let Ok(metal) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping D3D12 residency test: this Mac has no Metal device");
+            return;
+        };
+        const U: u64 = 64 << 10;
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let initial = gdk.d3d12_status().residency;
+        assert!(
+            initial.budget_bytes > 0,
+            "Metal must report a working-set budget"
+        );
+        assert!(initial.headroom_bytes > 0);
+        assert_eq!(
+            initial.soft_limit_bytes,
+            initial.budget_bytes - initial.headroom_bytes
+        );
+        // 6 units of budget, 1 unit of headroom (soft limit 5 units), 2 units of idle cache.
+        gdk.d3d12
+            .set_residency_policy(ResidencyPolicy::new(6 * U, U, 2 * U));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100],
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+        assert_ne!(device, 0);
+        image
+            .write(
+                0x1E0,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            )
+            .expect("default heap");
+        image
+            .write(0x260, &crate::d3d12::ID3D12_RESOURCE)
+            .expect("resource iid");
+
+        let create_buffer = |gdk: &mut Gdk, image: &mut Image, size: u64| -> u64 {
+            let mut desc = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+            desc[0..4].copy_from_slice(&1_u32.to_le_bytes());
+            desc[16..24].copy_from_slice(&size.to_le_bytes());
+            desc[24..28].copy_from_slice(&1_u32.to_le_bytes());
+            desc[28..30].copy_from_slice(&1_u16.to_le_bytes());
+            desc[30..32].copy_from_slice(&1_u16.to_le_bytes());
+            desc[36..40].copy_from_slice(&1_u32.to_le_bytes());
+            image.write(0x200, &desc).expect("buffer descriptor");
+            let result = gdk
+                .call(
+                    &mut *image,
+                    "d3d12_xs.dll",
+                    "D3D12CreateCommittedResource",
+                    &[device, 0x1E0, 0, 0x200, 0, 0, 0x260, 0x280],
+                )
+                .expect("create buffer");
+            assert_eq!(
+                result.value, 0,
+                "create failed: {:?}",
+                gdk.d3d12.last_resource_error
+            );
+            read_u64(image, 0x280)
+        };
+        let release = |gdk: &mut Gdk, image: &mut Image, resource: u64| {
+            assert_eq!(
+                gdk.call(
+                    &mut *image,
+                    "d3d12_xs.dll",
+                    "D3D12ResourceRelease",
+                    &[resource],
+                )
+                .expect("release")
+                .value,
+                0
+            );
+        };
+        let gpu_address = |gdk: &mut Gdk, image: &mut Image, resource: u64| -> u64 {
+            gdk.call(
+                &mut *image,
+                "d3d12_xs.dll",
+                "D3D12ResourceGetGPUVirtualAddress",
+                &[resource],
+            )
+            .expect("gpu address")
+            .value
+        };
+        let create_texture = |gdk: &mut Gdk, image: &mut Image| -> u64 {
+            let mut desc = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+            desc[0..4].copy_from_slice(&3_u32.to_le_bytes());
+            desc[16..24].copy_from_slice(&64_u64.to_le_bytes());
+            desc[24..28].copy_from_slice(&64_u32.to_le_bytes());
+            desc[28..30].copy_from_slice(&1_u16.to_le_bytes());
+            desc[30..32].copy_from_slice(&1_u16.to_le_bytes());
+            desc[32..36].copy_from_slice(&28_u32.to_le_bytes());
+            desc[36..40].copy_from_slice(&1_u32.to_le_bytes());
+            image.write(0x200, &desc).expect("texture descriptor");
+            let result = gdk
+                .call(
+                    &mut *image,
+                    "d3d12_xs.dll",
+                    "D3D12CreateCommittedResource",
+                    &[device, 0x1E0, 0, 0x200, 0, 0, 0x260, 0x280],
+                )
+                .expect("create texture");
+            assert_eq!(
+                result.value, 0,
+                "texture create failed: {:?}",
+                gdk.d3d12.last_resource_error
+            );
+            read_u64(image, 0x280)
+        };
+
+        // (a) A released buffer is kept and reused for an identical descriptor.
+        let first = create_buffer(&mut gdk, &mut image, U);
+        let first_address = gpu_address(&mut gdk, &mut image, first);
+        assert_ne!(first_address, 0);
+        assert_eq!(gdk.d3d12_status().live_native_bytes, U);
+        release(&mut gdk, &mut image, first);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.live_bytes, 0);
+        assert_eq!(status.residency.cached_resources, 1);
+        assert_eq!(status.residency.cached_bytes, U);
+
+        let reused = create_buffer(&mut gdk, &mut image, U);
+        assert_eq!(
+            gpu_address(&mut gdk, &mut image, reused),
+            first_address,
+            "an identical descriptor must reuse the cached native buffer"
+        );
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.reuse_hits, 1);
+        assert_eq!(status.residency.cached_resources, 0);
+        assert_eq!(status.residency.live_bytes, U);
+        release(&mut gdk, &mut image, reused);
+
+        // (b) A two-unit resource evicts the older one-unit cache entry under the two-unit cap.
+        let two_units = create_buffer(&mut gdk, &mut image, 2 * U);
+        release(&mut gdk, &mut image, two_units);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.evictions, 1);
+        assert_eq!(status.residency.evicted_bytes, U);
+        assert_eq!(status.residency.cached_resources, 1);
+        assert_eq!(status.residency.cached_bytes, 2 * U);
+
+        let one_unit = create_buffer(&mut gdk, &mut image, U);
+        let one_unit_address = gpu_address(&mut gdk, &mut image, one_unit);
+        assert_ne!(one_unit_address, 0);
+        release(&mut gdk, &mut image, one_unit);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.evictions, 2);
+        assert_eq!(status.residency.evicted_bytes, 3 * U);
+        assert_eq!(status.residency.cached_resources, 1);
+        assert_eq!(status.residency.cached_bytes, U);
+
+        let reused_again = create_buffer(&mut gdk, &mut image, U);
+        assert_eq!(
+            gpu_address(&mut gdk, &mut image, reused_again),
+            one_unit_address,
+            "the newest cache entry is reused"
+        );
+        assert_eq!(gdk.d3d12_status().residency.reuse_hits, 2);
+        release(&mut gdk, &mut image, reused_again);
+
+        // (c) A live allocation over the soft limit still succeeds; trimming frees the cache
+        // first and the overflow is counted rather than turned into an allocation failure.
+        let big = create_buffer(&mut gdk, &mut image, 6 * U);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.live_bytes, 6 * U);
+        assert_eq!(status.residency.soft_limit_bytes, 5 * U);
+        assert_eq!(status.residency.overflow_events, 1);
+        assert_eq!(status.residency.peak_overflow_bytes, U);
+        assert_eq!(status.residency.evictions, 3);
+        assert_eq!(status.residency.cached_resources, 0);
+        release(&mut gdk, &mut image, big);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.live_native_bytes, 0);
+        assert_eq!(status.residency.cached_resources, 0);
+        assert_eq!(status.residency.cached_bytes, 0);
+
+        // (d) Textures use the same exact-match cache and count their estimated bytes.
+        let texture_bytes = 64 * 64 * 4;
+        let texture = create_texture(&mut gdk, &mut image);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.live_native_bytes, texture_bytes);
+        assert_eq!(status.textures_live, 1);
+        release(&mut gdk, &mut image, texture);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.cached_resources, 1);
+        assert_eq!(status.residency.cached_bytes, texture_bytes);
+        let texture_again = create_texture(&mut gdk, &mut image);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.reuse_hits, 3);
+        assert_eq!(status.residency.cached_resources, 0);
+        assert_eq!(status.live_native_bytes, texture_bytes);
+        release(&mut gdk, &mut image, texture_again);
+
+        // (e) Mapped shared resources free their guest mapping and are never cached; the same
+        // descriptor is cached after an unmapped release and reused.
+        image
+            .write(
+                0x1E0,
+                &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            )
+            .expect("upload heap");
+        let mapped = create_buffer(&mut gdk, &mut image, 4096);
+        image
+            .write(0x2A0, &0_u64.to_le_bytes())
+            .expect("map sentinel");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12ResourceMap",
+                &[mapped, 0, 0, 0x2A0]
+            )
+            .expect("map shared buffer")
+            .value,
+            0
+        );
+        assert_ne!(read_u64(&image, 0x2A0), 0);
+        let hits_before = gdk.d3d12_status().residency.reuse_hits;
+        release(&mut gdk, &mut image, mapped);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.live_native_bytes, 0);
+        assert_eq!(status.residency.cached_resources, 1);
+        assert_eq!(status.residency.cached_bytes, texture_bytes);
+        assert_eq!(status.residency.reuse_hits, hits_before);
+
+        let unmapped = create_buffer(&mut gdk, &mut image, 4096);
+        let unmapped_address = gpu_address(&mut gdk, &mut image, unmapped);
+        assert_ne!(unmapped_address, 0);
+        assert_eq!(gdk.d3d12_status().residency.reuse_hits, hits_before);
+        release(&mut gdk, &mut image, unmapped);
+        assert_eq!(gdk.d3d12_status().residency.cached_resources, 2);
+        let reused_shared = create_buffer(&mut gdk, &mut image, 4096);
+        assert_eq!(
+            gpu_address(&mut gdk, &mut image, reused_shared),
+            unmapped_address
+        );
+        assert_eq!(gdk.d3d12_status().residency.reuse_hits, hits_before + 1);
+        release(&mut gdk, &mut image, reused_shared);
+
+        // Both storage modes produce a distinct cache key, and no guest handle survived release.
+        let desc = crate::d3d12::ResourceDesc::parse(&[0_u8; crate::d3d12::RESOURCE_DESC_BYTES]);
+        let heap = crate::d3d12::HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let key_private =
+            ResourceCacheKey::new(desc, heap, crate::d3d12::MetalResourceStorage::Private);
+        let key_shared =
+            ResourceCacheKey::new(desc, heap, crate::d3d12::MetalResourceStorage::Shared);
+        assert_ne!(key_private, key_shared);
+
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
+                .expect("device release")
+                .value,
+            0
+        );
+        assert!(gdk.d3d12.resources.is_empty());
+        let status = gdk.d3d12_status();
+        assert_eq!(status.residency.cached_resources, 0);
+        assert_eq!(status.residency.cached_bytes, 0);
+        assert_eq!(status.residency.live_bytes, 0);
     }
 
     #[test]

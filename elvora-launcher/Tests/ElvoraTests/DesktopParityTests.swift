@@ -110,12 +110,12 @@ final class DesktopParityTests: XCTestCase {
         XCTAssertEqual(try row(model.togetherRows(), "privacy-public-profile").detail, TChat.text(.publicProfileHint))
     }
 
-    func testSettingsNamesArcaneForPlayStationAndVortexForXbox() throws {
+    func testSettingsNamesArcaneForPlayStationAndTheNativeXboxLauncher() throws {
         let engine = try rows(try LauncherFixture.model(), "engine")
         XCTAssertEqual(engine.map(\.id), ["engineArcane", "engineVX", "engineToolkit"])
         XCTAssertEqual(try row(engine, "engineArcane").title, "ARCANE")
         XCTAssertEqual(try row(engine, "engineArcane").detail, TE.text(.engineArcaneDetail))
-        XCTAssertEqual(try row(engine, "engineVX").title, "VORTEX")
+        XCTAssertEqual(try row(engine, "engineVX").title, "ARCANE · Xbox")
         XCTAssertEqual(try row(engine, "engineVX").detail, TE.text(.engineVXDetail))
         XCTAssertEqual(try row(engine, "engineToolkit").title, "Toolkit")
     }
@@ -199,8 +199,8 @@ final class DesktopParityTests: XCTestCase {
         model.selected = 0
         model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
         let rows = model.xboxReportRows()
-        XCTAssertEqual(rows.map(\.id), ["xbox-vx", "xbox-arcane", "xbox-report", "xbox-retry", "xbox-copy"])
-        XCTAssertEqual(rows[0].title, T.text(.xboxPlayVX))
+        XCTAssertEqual(rows.map(\.id), ["xbox-play", "xbox-arcane", "xbox-report", "xbox-retry", "xbox-copy"])
+        XCTAssertEqual(rows[0].title, T.text(.xboxPlayNative))
         XCTAssertEqual(rows[1].title, T.text(.xboxCheckArcane))
         XCTAssertEqual(rows[2].title, T.text(.xboxTitle))
         XCTAssertTrue(try XCTUnwrap(rows[2].detail).hasPrefix(T.text(.xboxNotSupported)))
@@ -219,9 +219,9 @@ final class DesktopParityTests: XCTestCase {
                                            output: "F ENTRY: BLOCKED — unresolved=507\nH GFX: BLOCKED — no device\nJ RENDER: BLOCKED",
                                            isInspecting: false)
         let rows = model.xboxReportRows()
-        XCTAssertEqual(rows.map(\.id), ["xbox-vx", "xbox-arcane", "xbox-arcane-status",
+        XCTAssertEqual(rows.map(\.id), ["xbox-play", "xbox-arcane", "xbox-arcane-status",
                                         "xbox-arcane-recheck", "xbox-report", "xbox-retry", "xbox-copy"])
-        XCTAssertEqual(rows[0].title, T.text(.xboxPlayVX))
+        XCTAssertEqual(rows[0].title, T.text(.xboxPlayNative))
         XCTAssertEqual(rows[1].title, T.text(.xboxCheckArcane))
         XCTAssertEqual(rows[2].title, T.text(.xboxArcaneStages))
         XCTAssertTrue(try XCTUnwrap(rows[2].detail).contains("F ENTRY: BLOCKED"))
@@ -235,11 +235,10 @@ final class DesktopParityTests: XCTestCase {
         let game = try XCTUnwrap(model.games.first)
         model.selected = 0
         model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
-        model.xboxVX = XboxVXState(gameID: "another-title", phase: .running,
-                                             status: "running", output: nil,
-                                             performance: nil, log: nil)
+        model.xboxNative = XboxNativeState(gameID: "another-title", phase: .running,
+                                           status: "running", output: nil)
         model.readXboxReport(game)
-        XCTAssertEqual(model.xboxReport?.text, T.text(.xboxVXPreflightSkipped))
+        XCTAssertEqual(model.xboxReport?.text, T.text(.xboxNativePreflightSkipped))
         let rows = model.xboxReportRows()
         XCTAssertFalse(rows.contains { $0.id == "xbox-retry" }, "no preflight for another title")
         XCTAssertFalse(rows.contains { $0.id == "xbox-arcane" }, "no native start while a title runs")
@@ -250,13 +249,12 @@ final class DesktopParityTests: XCTestCase {
         let game = try XCTUnwrap(model.games.first)
         model.selected = 0
         model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
-        model.xboxVX = XboxVXState(gameID: game.id, phase: .stopping,
-                                             status: T.text(.xboxPlayStopping), output: nil,
-                                             performance: nil, log: nil)
+        model.xboxNative = XboxNativeState(gameID: game.id, phase: .stopping,
+                                           status: T.text(.xboxPlayNativeStopping), output: nil)
         let rows = model.xboxReportRows()
-        XCTAssertFalse(rows.contains { $0.id == "xbox-vx-stop" }, "Stop cannot run while stopping")
-        XCTAssertFalse(rows.contains { $0.id == "xbox-arcane" }, "the native diagnostic waits")
-        XCTAssertFalse(rows.contains { $0.id == "xbox-retry" }, "no preflight while the runtime is live")
+        XCTAssertFalse(rows.contains { $0.id == "xbox-native-stop" }, "Stop cannot run while stopping")
+        XCTAssertFalse(rows.contains { $0.id == "xbox-arcane" }, "the native check waits")
+        XCTAssertFalse(rows.contains { $0.id == "xbox-retry" }, "no preflight while the session is live")
     }
 
     func testTheXboxPanelShowsOnlyTheArcaneStatusWhileInspecting() throws {
@@ -273,5 +271,25 @@ final class DesktopParityTests: XCTestCase {
         XCTAssertEqual(rows[0].detail, T.text(.xboxArcaneChecking))
         XCTAssertEqual(rows[1].title, T.text(.xboxArcaneCancel))
         guard case .action = rows[1].kind else { return XCTFail("Cancel is an action") }
+    }
+
+    func testTheXboxPanelOffersStopForTheNativeArcaneSession() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        model.xboxNative = XboxNativeState(gameID: game.id, phase: .running,
+                                           status: T.text(.xboxPlayNativeRunning),
+                                           output: "session: ready — fixture")
+        let rows = model.xboxReportRows()
+        XCTAssertEqual(rows.map(\.id), ["xbox-native-status", "xbox-native-stop", "xbox-report", "xbox-copy"])
+        XCTAssertEqual(rows[0].title, T.text(.xboxPlayNativeRunning))
+        XCTAssertEqual(rows[1].title, T.text(.xboxPlayNativeStop))
+        XCTAssertNil(rows.first { $0.id == "xbox-play" }, "Play is not offered twice while running")
+        guard case .action = rows[1].kind else { return XCTFail("Stop is an action") }
+        let snapshot = model.controlSnapshot()
+        XCTAssertEqual(snapshot.games.first { $0.id == game.id }?.state, "running")
+        XCTAssertEqual(snapshot.running?.gameID, game.id)
+        XCTAssertFalse(snapshot.stopping)
     }
 }

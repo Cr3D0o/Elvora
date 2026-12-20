@@ -63,14 +63,14 @@ extension AppModel {
 
     // MARK: Rows
 
-    /// Settings → Engine: ARCANE owns PlayStation and VORTEX owns Xbox. The toolkit row reports the
-    /// relinker the PlayStation path needs; VORTEX's row names its separate GPL VIctory process.
+    /// Settings → Engine: ARCANE owns PlayStation and the native Rust Xbox session launcher. The
+    /// toolkit row reports the relinker the PlayStation path needs; legacy VORTEX data is evidence only.
     func engineRows() -> [PanelRow] {
         var rows = [
             PanelRow(id: "engineArcane", title: ConsoleEngine.arcane.name, detail: TE.text(.engineArcaneDetail),
                      symbol: "gearshape.2", kind: .info(ArcaneEngine.version ?? "—")),
-            PanelRow(id: "engineVX", title: ConsoleEngine.vx.name, detail: TE.text(.engineVXDetail),
-                     symbol: "xbox.logo", kind: .info("VIctory · external GPL process"), wraps: true),
+            PanelRow(id: "engineVX", title: "ARCANE · Xbox", detail: TE.text(.engineVXDetail),
+                     symbol: "xbox.logo", kind: .info("Native Rust session"), wraps: true),
         ]
         if let graphics = arcaneGraphics {
             var detail: String

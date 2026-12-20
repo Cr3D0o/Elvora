@@ -35,6 +35,8 @@ if ! is_safe_version_token "$version"; then
 fi
 
 "$root/scripts/build-rust.sh" >/dev/null
+astrix="$root/rust/target/release/libelvora_astrix.a"
+[ -f "$astrix" ] || { echo "the Rust ASTRIX Vision engine library was not built" >&2; exit 1; }
 swift build -c "$configuration" --product Elvora
 swift build -c "$configuration" --product elvora-cli
 swift build -c "$configuration" --product elvora-tool

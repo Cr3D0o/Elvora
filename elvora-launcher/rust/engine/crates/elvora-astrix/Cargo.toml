@@ -1,0 +1,17 @@
+[package]
+name = "elvora-astrix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ASTRIX Vision: native Rust Metal frame-generation engine"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block = "0.1"
+metal = "0.29"
+objc = "0.2.7"

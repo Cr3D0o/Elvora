@@ -374,10 +374,10 @@ extension AppModel {
             let truncated = manifest.truncated ? " · first-pass cap reached, tail omitted" : ""
             manifestDetail = "\(manifest.keys.count) key(s) · mode \(manifest.mode) · fingerprint \(manifest.shortFingerprint)\(truncated). The selection is archived only after a clean exit."
         } else {
-            manifestDetail = "No recorded selection yet. Record one clean VORTEX run; the launcher keeps the runtime's early-pipeline order and never warms the full catalogue."
+            manifestDetail = "No recorded selection. VORTEX is retired from Xbox Play; legacy manifest data is read-only and Xbox Play uses native ARCANE."
         }
         var rows = [PanelRow(id: "performance-vx-manifest",
-                             title: recording ? "Recording VORTEX pipeline manifest" : "VORTEX pipeline manifest",
+                             title: recording ? "Recording VORTEX pipeline manifest" : "VORTEX legacy pipeline manifest (retired)",
                              detail: manifestDetail + (recording ? " Recording is running now." : ""),
                              symbol: "list.bullet.rectangle",
                              kind: .action(destructive: false) { [weak self] in
@@ -413,7 +413,7 @@ extension AppModel {
             warmDetail = "\(warmDetail) \(result.made) made, \(result.selectedKnownKeys) selected known, \(result.bad) bad\(refused) in \(String(format: "%.1f", result.durationSeconds)) s; driver cache \(growth); \(host); \(ttff)\(memory)\(footprint)\(swap)\(pressure)."
         }
         rows.append(PanelRow(id: "performance-vx-warm",
-                             title: warming ? "VORTEX driver-cache warm running" : "Warm VORTEX pipeline selection",
+                             title: warming ? "VORTEX driver-cache warm running" : "VORTEX legacy warm (retired)",
                              detail: warmDetail,
                              symbol: "flame",
                              kind: .action(destructive: false) { [weak self] in
@@ -437,13 +437,13 @@ extension AppModel {
             let promoted = prebuild.pendingLibraryPromoted ? " · pending library promoted" : ""
             prebuildDetail = "\(prebuild.matchedKeys)/\(prebuild.requestedKeys) matched (\(prebuild.unmatchedKeys) unmatched) · \(prebuild.successfulKeys ?? 0) successful · \(prebuild.newlyBuilt) newly built · \(prebuild.alreadyPrebuilt) already prebuilt · \(prebuild.refused) refused\(status)\(promoted) · \(String(format: "%.1f", prebuild.durationSeconds)) s · host library \(library) · \(backup)\(failure)."
         } else {
-            prebuildDetail = "No host-library prebuild recorded for this exact manifest. This is separate from the driver-cache warm and never runs on Play."
+            prebuildDetail = "No host-library prebuild recorded for this exact manifest. VORTEX is retired from Xbox Play; legacy data is read-only."
         }
         if prebuilding {
             prebuildDetail = "Prebuilding only the recorded selection from one verified shader archive; two workers (one after memory pressure). " + prebuildDetail
         }
         rows.append(PanelRow(id: "performance-vx-prebuild",
-                             title: prebuilding ? "VORTEX host-pipeline prebuild running" : "Prebuild VORTEX host pipelines",
+                             title: prebuilding ? "VORTEX host-pipeline prebuild running" : "VORTEX legacy prebuild (retired)",
                              detail: prebuildDetail,
                              symbol: "shippingbox",
                              kind: .action(destructive: false) { [weak self] in

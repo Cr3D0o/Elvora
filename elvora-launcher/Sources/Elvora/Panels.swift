@@ -198,66 +198,46 @@ extension AppModel {
             body = "…"
         }
         var rows: [PanelRow] = []
-        let anyRuntimeLive = xboxVX?.isLive == true
+        let anyRuntimeLive = xboxVX?.isLive == true || xboxNative?.isLive == true
         if let game = selectedGame {
-            let victory = xboxVX?.gameID == game.id ? xboxVX : nil
+            let native = xboxNative?.gameID == game.id ? xboxNative : nil
             let arcane = xboxArcane?.gameID == game.id ? xboxArcane : nil
-            if let victory, victory.isLive {
-                let detail = [victory.status, victory.performance, victory.tuning, victory.output]
+            if let native, native.isLive {
+                let detail = [native.status, native.output]
                     .compactMap { $0 }
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n\n")
                 let title: String
-                switch victory.phase {
-                case .starting: title = T.text(.xboxPlayStarting)
-                case .stopping: title = T.text(.xboxPlayStopping)
-                default: title = T.text(.xboxPlayRunning)
+                switch native.phase {
+                case .starting: title = T.text(.xboxPlayNativeStarting)
+                case .stopping: title = T.text(.xboxPlayNativeStopping)
+                default: title = T.text(.xboxPlayNativeRunning)
                 }
-                rows.append(PanelRow(id: "xbox-vx-status", title: title,
+                rows.append(PanelRow(id: "xbox-native-status", title: title,
                                      detail: detail, symbol: "play.fill", kind: .info(""),
                                      wraps: true, monospaced: true))
-                if victory.phase != .stopping {
-                    rows.append(PanelRow(id: "xbox-vx-stop", title: T.text(.xboxPlayStop),
-                                         detail: T.text(.xboxPlayStopDetail), symbol: "stop.fill",
+                if native.phase != .stopping {
+                    rows.append(PanelRow(id: "xbox-native-stop", title: T.text(.xboxPlayNativeStop),
+                                         detail: T.text(.xboxPlayNativeStopDetail), symbol: "stop.fill",
                                          kind: .action(destructive: true) { [weak self] in
-                                             self?.stopVX(game)
+                                             self?.stopArcanePlay(game)
                                          }))
                 }
-                if let log = victory.log {
-                    rows.append(PanelRow(id: "xbox-vx-log", title: T.text(.xboxPlayOpenLog),
-                                         detail: log.path, symbol: "doc.text",
-                                         kind: .action(destructive: false) { NSWorkspace.shared.open(log) }))
-                }
-            } else if arcane?.isInspecting != true {
-                rows.append(PanelRow(id: "xbox-vx", title: T.text(.xboxPlayVX),
-                                     detail: T.text(.xboxPlayVXDetail), symbol: "play.fill",
+            } else if !anyRuntimeLive, arcane?.isInspecting != true {
+                rows.append(PanelRow(id: "xbox-play", title: T.text(.xboxPlayNative),
+                                     detail: T.text(.xboxPlayNativeDetail), symbol: "play.fill",
                                      kind: .action(destructive: false) { [weak self] in
-                                         self?.playViaVX(game)
+                                         _ = self?.playViaArcane(game)
                                      }))
-                if xboxVXReadinessGameID == game.id, let readiness = xboxVXReadiness {
-                    let warning = readiness.warning
-                    let detail = readiness.isReady
-                        ? (warning ?? T.text(.xboxPlayReadinessReady))
-                        : readiness.summary
-                    rows.append(PanelRow(id: "xbox-vx-readiness", title: T.text(.xboxPlayReadiness),
-                                         detail: detail,
-                                         symbol: warning == nil && readiness.isReady ? "checkmark.seal" : "exclamationmark.triangle",
-                                         kind: .info(""), wraps: true))
-                }
-                if let victory {
-                    let detail = [victory.status, victory.performance, victory.tuning, victory.output]
+                if let native {
+                    let detail = [native.status, native.output]
                         .compactMap { $0 }
                         .filter { !$0.isEmpty }
                         .joined(separator: "\n\n")
-                    rows.append(PanelRow(id: "xbox-vx-status",
-                                         title: victory.phase == .failed ? T.text(.xboxPlayFailed) : T.text(.xboxPlayStopped),
-                                         detail: detail, symbol: victory.phase == .failed ? "exclamationmark.triangle" : "stop.circle",
+                    rows.append(PanelRow(id: "xbox-native-status",
+                                         title: native.phase == .failed ? T.text(.xboxArcaneFailed) : T.text(.xboxPlayNativeStopped),
+                                         detail: detail, symbol: native.phase == .failed ? "exclamationmark.triangle" : "stop.circle",
                                          kind: .info(""), wraps: true, monospaced: true))
-                    if let log = victory.log {
-                        rows.append(PanelRow(id: "xbox-vx-log", title: T.text(.xboxPlayOpenLog),
-                                             detail: log.path, symbol: "doc.text",
-                                             kind: .action(destructive: false) { NSWorkspace.shared.open(log) }))
-                    }
                 }
             }
             let failure = xboxPlayFailureGameID == game.id ? (xboxPlayFailure.map { "\n\n" + $0 } ?? "") : ""
@@ -270,11 +250,11 @@ extension AppModel {
                                          self?.cancelArcane(game)
                                      }))
             } else if !anyRuntimeLive {
-                // The native diagnostic and Retry would run a second preflight during play.
+                // The bounded check and Retry would run another preflight during a live session.
                 rows.append(PanelRow(id: "xbox-arcane", title: T.text(.xboxCheckArcane),
                                      detail: T.text(.xboxCheckArcaneDetail) + failure,
                                      symbol: "terminal", kind: .action(destructive: false) { [weak self] in
-                                         self?.playViaArcane(game)
+                                         self?.runArcaneCheck(game)
                                      }))
                 if let arcane {
                     let output = arcane.output.map { "\n\n" + $0 } ?? ""
@@ -636,8 +616,11 @@ extension AppModel {
             rows.append(PanelRow(id: "xboxRuntime", title: T.text(.xboxRuntimePanel),
                                  detail: T.text(.xboxRuntimePanelDetail), symbol: "xbox.logo",
                                  kind: .action(destructive: false) { [weak self] in
-                                     if self?.xboxVX?.isLive == true { self?.openXboxRuntime(game) }
-                                     else { self?.openXboxReport(game) }
+                                     if self?.xboxVX?.isLive == true || self?.xboxNative?.isLive == true {
+                                         self?.openXboxRuntime(game)
+                                     } else {
+                                         self?.openXboxReport(game)
+                                     }
                                  }))
         }
         let choices = resolutionChoices(for: game)

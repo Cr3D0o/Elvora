@@ -1,5 +1,8 @@
 // swift-tools-version:5.9
+import Foundation
 import PackageDescription
+
+let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 
 let package = Package(
     name: "ElvoraLauncher",
@@ -24,10 +27,22 @@ let package = Package(
         // Game folders, SELF unwrapping, patches and the conversion into a Mac bundle: no UI.
         // Archive, SELF and theme-song byte work lives in the Rust backend (`elvora-backend`).
         .target(name: "ElvoraCore", path: "Sources/ElvoraCore"),
-        // ASTRIX Vision: an independent, host-side Metal frame-generation engine. It consumes
-        // real captured frames and has no dependency on ARCANE's guest CPU or graphics backend.
-        .target(name: "AstrixVision", dependencies: ["ElvoraCore"], path: "Sources/AstrixVision",
-                linkerSettings: [.linkedFramework("Metal"), .linkedFramework("MetalKit"), .linkedFramework("ScreenCaptureKit")]),
+        // C declarations for the native Rust ASTRIX Vision engine (`elvora-astrix`).
+        .target(name: "CAstrix", path: "Sources/CAstrix", publicHeadersPath: "include"),
+        // ASTRIX Vision: a thin Swift host for ScreenCaptureKit capture and the Metal preview,
+        // over the native Rust Metal frame-generation engine. It has no dependency on ARCANE's
+        // guest CPU or graphics backend.
+        .target(name: "AstrixVision", dependencies: ["ElvoraCore", "CAstrix"], path: "Sources/AstrixVision",
+                linkerSettings: [
+                    .linkedFramework("Metal"), .linkedFramework("MetalKit"),
+                    .linkedFramework("ScreenCaptureKit"), .linkedFramework("CoreVideo"),
+                    .linkedFramework("CoreFoundation"), .linkedFramework("CoreGraphics"),
+                    .linkedFramework("QuartzCore"), .linkedFramework("AppKit"),
+                    .linkedFramework("Foundation"),
+                    // Build `libelvora_astrix.a` first with scripts/build-rust.sh; one explicit
+                    // release archive avoids mixing a stale release with a debug library.
+                    .unsafeFlags(["-L\(packageRoot)/rust/target/release", "-lelvora_astrix"]),
+                ]),
         // Share play's audio device for WebRTC: the game's sound in, the received sound out.
         .target(name: "CShareAudio", dependencies: [.product(name: "WebRTC", package: "WebRTC")], path: "Sources/CShareAudio"),
         // Share play over WebRTC: the host's stream to each viewer and a viewer's side of it.

@@ -17,6 +17,10 @@ fn zlib(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn pe() -> Vec<u8> {
+    pe_with(&[0xc3])
+}
+
+fn pe_with(code: &[u8]) -> Vec<u8> {
     fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
         bytes[offset..offset + value.len()].copy_from_slice(value);
     }
@@ -42,8 +46,8 @@ fn pe() -> Vec<u8> {
     put(&mut bytes, section + 16, &0x200u32.to_le_bytes());
     put(&mut bytes, section + 20, &0x200u32.to_le_bytes());
     put(&mut bytes, section + 36, &0x6000_0020u32.to_le_bytes());
-    // One guest instruction: return. The native start reaches its first exact stop without a fault.
-    put(&mut bytes, 0x200, &[0xc3]);
+    // The caller supplies the guest entry code; the default is one `ret`.
+    put(&mut bytes, 0x200, code);
     bytes
 }
 
@@ -207,5 +211,104 @@ fn native_start_reports_a_missing_package_as_blocked() {
     assert!(
         stdout.contains("I ASSET: BLOCKED — no .rpf package"),
         "native start did not report the missing package:\n{stdout}"
+    );
+}
+
+#[test]
+fn native_session_resumes_slices_and_stops_on_request() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let scratch = Scratch::new("session");
+    // jmp $: each bounded slice stops on the instruction limit with a resumable guest state.
+    fs::write(
+        scratch.0.join("game_scarlett_master.exe"),
+        pe_with(&[0xeb, 0xfe]),
+    )
+    .expect("title");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arcane"))
+        .arg("xbox-start")
+        .arg(&scratch.0)
+        .arg("--session")
+        .arg("--execute")
+        .arg("2000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn arcane");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut text = String::new();
+    let mut ready = false;
+    let mut slice = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).expect("read") == 0 {
+            break;
+        }
+        if line.starts_with("session: ready") {
+            ready = true;
+        }
+        if line.starts_with("session: slice") {
+            slice = true;
+            stdin.write_all(b"stop\n").expect("stop");
+            stdin.flush().expect("flush");
+        }
+        text.push_str(&line);
+    }
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "session failed: {text}");
+    assert!(ready, "session never reported ready: {text}");
+    assert!(slice, "session never completed a slice: {text}");
+    assert!(
+        text.contains("K START: STOPPED — native session stopped by request"),
+        "session stop was not reported: {text}"
+    );
+    assert!(
+        text.contains("session: ended — slices=") && text.contains("stopped_by_request=true"),
+        "session end was not reported: {text}"
+    );
+    assert!(
+        text.contains("0 frame(s)"),
+        "session invented a frame: {text}"
+    );
+}
+
+#[test]
+fn native_session_stops_when_standard_input_closes() {
+    use std::process::Stdio;
+
+    let scratch = Scratch::new("session-eof");
+    fs::write(
+        scratch.0.join("game_scarlett_master.exe"),
+        pe_with(&[0xeb, 0xfe]),
+    )
+    .expect("title");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arcane"))
+        .arg("xbox-start")
+        .arg(&scratch.0)
+        .arg("--session")
+        .arg("--execute")
+        .arg("2000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn arcane");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "session failed: {text}");
+    assert!(
+        text.contains("K START: STOPPED — native session stopped by request"),
+        "EOF did not stop the session: {text}"
+    );
+    assert!(
+        text.contains("session: ended — slices=") && text.contains("stopped_by_request=true"),
+        "EOF stop was not reported: {text}"
     );
 }

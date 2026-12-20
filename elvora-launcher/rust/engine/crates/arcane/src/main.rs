@@ -30,6 +30,7 @@ use std::env;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -84,7 +85,7 @@ fn usage() -> ExitCode {
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
          arcane xbox-load <dump-folder-or-image> [--execute <n>] [--allow-unsupported-relocations]\n       \
          [--base <hex>] [--probe-unresolved] [--support-tls]\n       \
-         arcane xbox-start <dump-folder-or-image> [--execute <n>]   (bounded native start)\n       \
+         arcane xbox-start <dump-folder-or-image> [--execute <n>] [--session]   (native start)\n       \
          arcane xbox-apis <dump-folder-or-image> [--probe-unresolved] [--support-dir <dir>]\n       \
          [--no-support-dlls]   (read-only TSV import inventory)\n       \
          arcane xbox-stages <dump-folder-or-image>\n       \
@@ -1882,16 +1883,22 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     }
 }
 
-/// One bounded native start. This is deliberately not a compatibility report: it maps the title,
+/// One native start. This is deliberately not a compatibility report: it maps the title,
 /// installs the real host dispatch, runs the guest TLS callbacks and executes the guest entry for
 /// `--execute` instructions (default 10,000,000). An unresolved import is a diagnostic trap at its
 /// call site, never a provider. The command reports the first exact stop and always states that no
 /// graphics device or frame exists.
+///
+/// With `--session`, the same engine stays alive and resumes guest state after each instruction
+/// slice until it receives `stop` on standard input, a fatal guest stop occurs, or the entry
+/// returns. This is the native Play session used by the Elvora app; it still presents no frame.
 fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     let mut limit = 10_000_000_u64;
+    let mut session = false;
     let mut index = 0;
     while index < options.len() {
         match options[index].as_str() {
+            "--session" => session = true,
             "--execute" => {
                 index += 1;
                 let Some(value) = options.get(index) else {
@@ -2063,6 +2070,18 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         }
     }
 
+    if std::env::var_os("ELVORA_ARCANE_CUSTOM_RUNTIME_PROBE").is_some() {
+        let outcome = dispatch
+            .gdk()
+            .lock()
+            .map_err(|_| "the GDK state is poisoned".to_owned())
+            .and_then(|gdk| gdk.custom_runtime_probe());
+        match outcome {
+            Ok(report) => println!("C RUNTIME: READY — {report}"),
+            Err(error) => println!("C RUNTIME: BLOCKED — {error}"),
+        }
+    }
+
     if std::env::var_os("ELVORA_ARCANE_FENCE_PROBE").is_some() {
         if let Some(event) = dispatch.create_probe_event(true, false) {
             let outcome = dispatch
@@ -2124,13 +2143,83 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     let tls_time = tls_started.elapsed();
 
     let execute_started = Instant::now();
-    let result = if tls_failure.is_some() {
-        None
+    let mut session_slices = 0_u64;
+    let mut session_stopped = false;
+    let mut total_executed = 0_u64;
+    let mut result = None;
+    if tls_failure.is_some() {
+        // The final match reports the TLS failure; the guest entry is not run.
+    } else if session {
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let command = line.trim();
+                if command.eq_ignore_ascii_case("stop") || command.eq_ignore_ascii_case("quit") {
+                    reader_stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            // EOF means the parent or terminal closed the control channel; do not run forever.
+            reader_stop.store(true, Ordering::SeqCst);
+        });
+        println!(
+            "session: ready — entry 0x{entry:x}, slice {limit} instruction(s); send stop on stdin to end"
+        );
+        let _ = io::stdout().flush();
+        let mut first = true;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                session_stopped = true;
+                break;
+            }
+            let step = if first {
+                first = false;
+                interpreter.execute(&mut loaded, entry)
+            } else {
+                match interpreter.last_state().cloned() {
+                    Some(state) => interpreter.execute_state(&mut loaded, state),
+                    None => {
+                        result = Some(Err(CpuError::Host(
+                            "native session lost guest state after an instruction slice".to_owned(),
+                        )));
+                        break;
+                    }
+                }
+            };
+            let slice_executed = interpreter.last_instructions();
+            total_executed = total_executed.saturating_add(slice_executed);
+            session_slices = session_slices.saturating_add(1);
+            match step {
+                Err(CpuError::InstructionLimit(_)) => {
+                    if let Some(state) = interpreter.last_state() {
+                        println!(
+                            "session: slice {session_slices} instructions={slice_executed} total_instructions={total_executed} rip=0x{:x}",
+                            state.rip
+                        );
+                        let _ = io::stdout().flush();
+                    }
+                    if stop.load(Ordering::SeqCst) {
+                        session_stopped = true;
+                        break;
+                    }
+                }
+                other => {
+                    result = Some(other);
+                    break;
+                }
+            }
+        }
     } else {
-        Some(interpreter.execute(&mut loaded, entry))
-    };
+        result = Some(interpreter.execute(&mut loaded, entry));
+    }
     let execute_time = execute_started.elapsed();
-    let executed = interpreter.last_instructions();
+    let executed = if session {
+        total_executed
+    } else {
+        interpreter.last_instructions()
+    };
     let d3d12_status = dispatch.gdk().lock().ok().map(|gdk| gdk.d3d12_status());
     if let Some(status) = &d3d12_status {
         let unsupported = if status.unsupported_slots.is_empty() {
@@ -2149,6 +2238,34 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.live_native_bytes,
                 status.resource_failures
             )
+        };
+        let residency = {
+            let residency = &status.residency;
+            if residency.budget_bytes == 0 {
+                String::new()
+            } else {
+                format!(
+                    "; residency budget={} headroom={} soft_limit={} cache_limit={} live_peak={} cached_resources={} cached_bytes={} reuse_hits={} evictions={} evicted_bytes={} overflow_events={} peak_overflow_bytes={} pressure_trims={} pressure_trimmed_bytes={}",
+                    residency.budget_bytes,
+                    residency.headroom_bytes,
+                    residency.soft_limit_bytes,
+                    residency.cache_limit_bytes,
+                    residency.peak_live_bytes,
+                    residency.cached_resources,
+                    residency.cached_bytes,
+                    residency.reuse_hits,
+                    residency.evictions,
+                    residency.evicted_bytes,
+                    residency.overflow_events,
+                    residency.peak_overflow_bytes,
+                    residency.pressure_trims,
+                    residency.pressure_trimmed_bytes
+                )
+            }
+        };
+        let pressure_error = match status.last_pressure_error.as_deref() {
+            Some(error) => format!("; memory_pressure error={error}"),
+            None => String::new(),
         };
         let fences = if status.fences_created == 0 {
             "; no fence was created".to_owned()
@@ -2228,7 +2345,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}{allocators}{command_lists}; a swap chain and presented frame are not implemented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; a swap chain and presented frame are not implemented",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
@@ -2236,7 +2353,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_method_hresult.unwrap_or(0)
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}{allocators}{command_lists}; no frame is presented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; no frame is presented",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
                 status.last_method_hresult.unwrap_or(0)
@@ -2249,42 +2366,56 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         };
     }
     let mut stop_line = None;
-    let (entry_state, start_state, detail) = match result {
-        None => {
-            let failure = tls_failure.as_deref().unwrap_or("unknown TLS failure");
-            stop_line = Some(format!("stop: kind=tls detail={failure}"));
-            (
-                "BLOCKED",
-                "BLOCKED",
-                format!("TLS callback failed before the entry: {failure}"),
-            )
-        }
-        Some(Ok(run)) => (
-            if run.instructions > 0 { "PARTIAL" } else { "BLOCKED" },
-            "STOPPED",
-            format!(
-                "entry returned after {} instruction(s); no completed game startup",
-                run.instructions
-            ),
-        ),
-        Some(Err(CpuError::InstructionLimit(budget))) => (
+    let (entry_state, start_state, detail) = if session_stopped {
+        (
             "PARTIAL",
             "STOPPED",
             format!(
-                "instruction budget {budget} reached after {executed} instruction(s); no sustained startup"
+                "native session stopped by request after {executed} instruction(s); no sustained startup"
             ),
-        ),
-        Some(Err(error)) => {
-            stop_line = Some(start_stop_line(&error));
-            if matches!(&error, CpuError::Host(message) if message.contains("unresolved import"))
-            {
+        )
+    } else {
+        match result {
+            None => {
+                let failure = tls_failure.as_deref().unwrap_or("unknown TLS failure");
+                stop_line = Some(format!("stop: kind=tls detail={failure}"));
                 (
-                    "PARTIAL",
                     "BLOCKED",
-                    format!("unresolved import trap: {error}"),
+                    "BLOCKED",
+                    format!("TLS callback failed before the entry: {failure}"),
                 )
-            } else {
-                ("BLOCKED", "BLOCKED", error.to_string())
+            }
+            Some(Ok(run)) => (
+                if executed > 0 || run.instructions > 0 {
+                    "PARTIAL"
+                } else {
+                    "BLOCKED"
+                },
+                "STOPPED",
+                format!(
+                    "entry returned after {} instruction(s); no completed game startup",
+                    if session { executed } else { run.instructions }
+                ),
+            ),
+            Some(Err(CpuError::InstructionLimit(budget))) => (
+                "PARTIAL",
+                "STOPPED",
+                format!(
+                    "instruction budget {budget} reached after {executed} instruction(s); no sustained startup"
+                ),
+            ),
+            Some(Err(error)) => {
+                stop_line = Some(start_stop_line(&error));
+                if matches!(&error, CpuError::Host(message) if message.contains("unresolved import"))
+                {
+                    (
+                        "PARTIAL",
+                        "BLOCKED",
+                        format!("unresolved import trap: {error}"),
+                    )
+                } else {
+                    ("BLOCKED", "BLOCKED", error.to_string())
+                }
             }
         }
     };
@@ -2310,6 +2441,11 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         })
     );
     println!("K START: {start_state} — {detail}; 0 frame(s)");
+    if session && tls_failure.is_none() {
+        println!(
+            "session: ended — slices={session_slices} instructions={executed} stopped_by_request={session_stopped}"
+        );
+    }
     if let Some(stop) = stop_line {
         println!("{stop}");
         if let Some(state) = interpreter.last_state() {

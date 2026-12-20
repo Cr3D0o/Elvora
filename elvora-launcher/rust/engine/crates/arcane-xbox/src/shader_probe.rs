@@ -1,11 +1,12 @@
 //! App-level Part 6 probe: extract one real GTA VI RDNA shader directly from the title's
-//! `shaders.rpf`, translate the selected image-copy operation group to MSL, compile it with
-//! Apple's Metal compiler, dispatch it on an ARCANE command queue, and read back the destination
-//! texture. The running title stops before requesting shaders, so this is an actual asset shader
+//! `shaders.rpf`, decode and optimize the selected image-copy operation group to MSL, compile it
+//! with Apple's Metal compiler, dispatch it on an ARCANE command queue, and read back the
+//! destination texture. The running title stops before requesting shaders, so this is an actual asset shader
 //! exercised by Elvora's app diagnostic and shared Metal backend, not a guest asset request or a
 //! title-requested draw. No game file is written.
 
-use crate::graphics::{translate_gta_image_copy, RdnaProgram, TranslateError};
+use crate::graphics::{RdnaProgram, TranslateError};
+use crate::rdna_opt::optimize_gta_image_copy;
 use crate::shader::read_gta_shader;
 use arcane_platform::gpu::{
     MetalBackend, MetalResourceStorage, MetalTextureSpec, MetalTextureType,
@@ -13,10 +14,10 @@ use arcane_platform::gpu::{
 use arcane_platform::shader_cache::{ShaderDeviceIdentity, ShaderIdentity, ShaderStage};
 use std::path::Path;
 
-/// The MSL entry point emitted by [`translate_gta_image_copy`].
+/// The MSL entry point emitted by [`optimize_gta_image_copy`].
 pub const ENTRY: &str = "arcane_gta_image_copy";
-/// Identity of the translated-MSL artifact. Bump this when the emitted source contract changes.
-const MSL_CACHE_CONFIG: &str = "metal:msl3.1:gta-image-copy-msl:v2";
+/// Identity of the optimized-MSL artifact. Bump this when the emitted source contract changes.
+const MSL_CACHE_CONFIG: &str = "metal:msl3.1:gta-image-copy-msl:v3";
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 16;
 const TILE: u32 = 8;
@@ -34,7 +35,7 @@ pub fn run_unsupported(archive: &Path) -> Result<String, String> {
         return Err("the real shader body has no image-load slot to mutate".to_owned());
     }
     let program = RdnaProgram::parse(&words).map_err(|error| format!("RDNA container: {error}"))?;
-    match translate_gta_image_copy(&program) {
+    match optimize_gta_image_copy(&program) {
         Err(TranslateError::Unsupported { index, word }) => Ok(format!(
             "index={index} word=0x{word:08x} msl=NotCompiled pipeline=NotCreated"
         )),
@@ -69,12 +70,16 @@ fn cache_identity(metal: &MetalBackend, words: &[u32]) -> Result<ShaderIdentity,
 /// Runs the selected real GTA VI shader through ARCANE's existing Metal backend. Returns a
 /// single-line report suitable for `S SHADER`; every failure is explicit and no fallback is used.
 ///
-/// The persistent artifact is the translated MSL, not a compiled Metal pipeline. A cache hit skips
-/// the RDNA translation step only; Apple's Metal compiler still runs for the returned source.
+/// The persistent artifact is the optimized MSL, not a compiled Metal pipeline. The RDNA body is
+/// decoded and optimized before the cache lookup for validation and metrics; a cache hit reuses
+/// the stored source, and Apple's Metal compiler still has to accept it.
 pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
     let shader = read_gta_shader(archive).map_err(|error| format!("shader asset: {error}"))?;
     let program =
         RdnaProgram::parse(&shader.words).map_err(|error| format!("RDNA container: {error}"))?;
+    let optimized =
+        optimize_gta_image_copy(&program).map_err(|error| format!("translator: {error}"))?;
+    let stats = &optimized.stats;
     let cache = metal.persistent_shader_cache();
     let identity = cache.and_then(|_| cache_identity(metal, &shader.words).ok());
     let mut msl_cache_hit = false;
@@ -113,34 +118,30 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
                     cache.invalidate(identity);
                 }
                 msl_cache_hit = false;
-                let msl = translate_gta_image_copy(&program)
-                    .map_err(|error| format!("translator: {error}"))?;
                 let pipeline = metal
-                    .compile_compute_pipeline(&msl, ENTRY)
+                    .compile_compute_pipeline(&optimized.msl, ENTRY)
                     .map_err(|error| format!("Metal compiler/pipeline: {error}"))?;
                 if let (Some(cache), Some(identity)) = (cache, identity.as_ref()) {
-                    cache_store = match cache.store(identity, msl.as_bytes()) {
+                    cache_store = match cache.store(identity, optimized.msl.as_bytes()) {
                         Ok(_) => "Stored",
                         Err(_) => "Error",
                     };
-                    cache_bytes = msl.len();
+                    cache_bytes = optimized.msl.len();
                 }
                 pipeline
             }
         }
     } else {
-        let msl =
-            translate_gta_image_copy(&program).map_err(|error| format!("translator: {error}"))?;
         let pipeline = metal
-            .compile_compute_pipeline(&msl, ENTRY)
+            .compile_compute_pipeline(&optimized.msl, ENTRY)
             .map_err(|error| format!("Metal compiler/pipeline: {error}"))?;
         // Store only source that Metal accepted. A failed compile never poisons the cache.
         if let (Some(cache), Some(identity)) = (cache, identity.as_ref()) {
-            cache_store = match cache.store(identity, msl.as_bytes()) {
+            cache_store = match cache.store(identity, optimized.msl.as_bytes()) {
                 Ok(_) => "Stored",
                 Err(_) => "Error",
             };
-            cache_bytes = msl.len();
+            cache_bytes = optimized.msl.len();
         }
         pipeline
     };
@@ -260,7 +261,7 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "source={} shader={} hash=0x{:016x} stage=compute record=0x{:X} code=0x{:X} words={} msl=Compiled msl_cache={} cache_bytes={} cache_store={} pipeline=Created queue=Created dispatch={} pixel={:?} second={:?} offset={} offset_pixel={:?}",
+        "source={} shader={} hash=0x{:016x} stage=compute record=0x{:X} code=0x{:X} words={} rdna_optimizer=v1 decoded={} emitted={} moves_removed={} waits_folded={} instructions_removed={} coordinate_simplifications={} msl=Compiled msl_cache={} cache_bytes={} cache_store={} pipeline=Created queue=Created dispatch={} pixel={:?} second={:?} offset={} offset_pixel={:?}",
         archive
             .file_name()
             .and_then(|name| name.to_str())
@@ -270,6 +271,12 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
         shader.record_offset,
         shader.code_offset,
         shader.words.len(),
+        stats.decoded_instructions,
+        stats.emitted_instructions,
+        stats.moves_removed,
+        stats.waits_folded,
+        stats.instructions_removed,
+        stats.coordinate_simplifications,
         if msl_cache_hit { "Hit" } else { "Miss" },
         cache_bytes,
         cache_store,
@@ -279,4 +286,90 @@ pub fn run(metal: &MetalBackend, archive: &Path) -> Result<String, String> {
         offset_run.status.label(),
         offset,
     ))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::graphics::GTA_IMAGE_COPY_WORDS;
+    use arcane_platform::gpu::{MetalResourceStorage, MetalTextureSpec, MetalTextureType};
+
+    #[test]
+    fn optimized_msl_compiles_and_dispatches_on_metal() {
+        let Ok(metal) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping optimized-MSL Metal test: this Mac has no Metal device");
+            return;
+        };
+        let program = RdnaProgram::parse(&GTA_IMAGE_COPY_WORDS).expect("real image-copy words");
+        let optimized = optimize_gta_image_copy(&program).expect("optimized image copy");
+        assert!(
+            !optimized.msl.contains("v5")
+                && !optimized.msl.contains("v6")
+                && !optimized.msl.contains("v7"),
+            "optimized MSL must not keep dead vector moves"
+        );
+        let pipeline = metal
+            .compile_compute_pipeline(&optimized.msl, ENTRY)
+            .expect("Metal compiles optimized MSL");
+        let spec = MetalTextureSpec {
+            texture_type: MetalTextureType::D2,
+            width: WIDTH,
+            height: HEIGHT,
+            depth: 1,
+            mip_levels: 1,
+            array_length: 1,
+            sample_count: 1,
+            pixel_format: metal::MTLPixelFormat::RGBA8Unorm,
+            storage: MetalResourceStorage::Shared,
+            render_target: false,
+            shader_write: false,
+        };
+        let source = metal.allocate_texture(&spec).expect("source texture");
+        let mut destination_spec = spec;
+        destination_spec.shader_write = true;
+        let destination = metal
+            .allocate_texture(&destination_spec)
+            .expect("destination texture");
+        let mut pixels = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let at = ((y * WIDTH + x) * 4) as usize;
+                let red = 1 + ((x + y * WIDTH) % 255) as u8;
+                pixels[at..at + 4].copy_from_slice(&[red, 200, 100, 255]);
+            }
+        }
+        source.upload_rgba8(&pixels).expect("source upload");
+        let queue = metal.create_command_queue().expect("command queue");
+        let first = metal
+            .run_compute_image_copy_on(
+                &queue,
+                &pipeline,
+                &source,
+                &destination,
+                (TILE, TILE),
+                (0, 0),
+            )
+            .expect("zero-offset optimized dispatch");
+        assert_eq!(first.pixel, [pixels[0]; 4]);
+        let offset_run = metal
+            .run_compute_image_copy_on(
+                &queue,
+                &pipeline,
+                &source,
+                &destination,
+                (TILE, TILE),
+                (1, 1),
+            )
+            .expect("offset optimized dispatch");
+        assert!(offset_run.status.is_completed(), "offset dispatch status");
+        let mut readback = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
+        destination.read_rgba8(&mut readback).expect("readback");
+        let at = ((8 * WIDTH + 8) * 4) as usize;
+        let expected = pixels[at];
+        assert_eq!(
+            &readback[at..at + 4],
+            &[expected, expected, expected, expected],
+            "the optimized shader writes component 0 through the shifted coordinate"
+        );
+    }
 }

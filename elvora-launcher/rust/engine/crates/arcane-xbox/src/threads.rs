@@ -216,6 +216,10 @@ impl Memory for ThreadMemory {
             })?
     }
 
+    fn executable_epoch_handle(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.0.epoch_handle()
+    }
+
     fn shared_space(&self) -> Option<Arc<SharedSpace>> {
         Some(Arc::clone(&self.0))
     }

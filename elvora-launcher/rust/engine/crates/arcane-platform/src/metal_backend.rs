@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// The storage mode requested for a native resource. D3D12 DEFAULT heaps map to `Private`;
 /// UPLOAD and READBACK heaps map to `Shared` so the CPU can address them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MetalResourceStorage {
     Private,
     Shared,

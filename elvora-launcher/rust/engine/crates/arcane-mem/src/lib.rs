@@ -14,7 +14,11 @@ pub use space::{
 };
 
 use arcane_abi::{align_up, GUEST_PAGE_SIZE};
+use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::slice;
 
@@ -214,8 +218,10 @@ impl GuestArena {
 
     /// Removes commitment for a page-aligned range: the pages become `PROT_NONE` again.
     ///
-    /// The range must be non-empty, page-aligned and inside the reservation. A read or write
-    /// that touches it afterwards fails with the same error as an uncommitted page.
+    /// The range is replaced with a fresh anonymous reservation, which also discards its old
+    /// contents and releases the physical pages. The range must be non-empty, page-aligned and
+    /// inside the reservation. A read or write that touches it afterwards fails with the same
+    /// error as an uncommitted page.
     pub fn decommit(&mut self, offset: usize, len: usize) -> io::Result<()> {
         self.check_range(offset, len)?;
         if len == 0
@@ -227,15 +233,21 @@ impl GuestArena {
                 "decommit range must be non-empty and page-aligned",
             ));
         }
-        // SAFETY: the range is inside the reservation and page-aligned.
+        // SAFETY: the range is inside the reservation and page-aligned. Replacing it with a
+        // fresh anonymous PROT_NONE mapping both drops the old pages and zeroes them for any
+        // later commit.
+        let target = unsafe { self.base.as_ptr().add(offset) };
         let result = unsafe {
-            libc::mprotect(
-                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+            libc::mmap(
+                target.cast::<libc::c_void>(),
                 len,
                 libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
             )
         };
-        if result != 0 {
+        if result == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
         let end = offset + len;
@@ -287,6 +299,41 @@ impl GuestArena {
         // SAFETY: the range is inside the reservation and `covers` verified that every page in
         // it is committed writable. The arena uniquely owns the mapping.
         Ok(unsafe { slice::from_raw_parts_mut(self.base.as_ptr().add(offset), len) })
+    }
+
+    /// Reports whether any committed range overlaps `offset..offset + len`.
+    pub(crate) fn has_committed_in(&self, offset: usize, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return true;
+        };
+        let first = self.committed.partition_point(|range| range.end <= offset);
+        self.committed
+            .get(first)
+            .is_some_and(|range| range.start < end)
+    }
+
+    /// The committed portions of `offset..offset + len`, as host-arena offsets.
+    pub(crate) fn committed_ranges_in(&self, offset: usize, len: usize) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let Some(end) = offset.checked_add(len) else {
+            return ranges;
+        };
+        let end = end.min(self.len);
+        let first = self.committed.partition_point(|range| range.end <= offset);
+        for range in &self.committed[first..] {
+            if range.start >= end {
+                break;
+            }
+            let start = range.start.max(offset);
+            let stop = range.end.min(end);
+            if start < stop {
+                ranges.push((start, stop));
+            }
+        }
+        ranges
     }
 
     fn check_range(&self, offset: usize, len: usize) -> io::Result<()> {
@@ -374,6 +421,93 @@ impl GuestArena {
             .iter()
             .find(|range| offset >= range.start && offset < range.end)
             .map(|range| range.protection)
+    }
+}
+
+/// A read-only host mapping of a file.
+///
+/// The loader uses this to parse a large PE image without copying the whole file into a host
+/// heap buffer. File pages are faulted in on demand and remain reclaimable by the OS.
+#[derive(Debug)]
+pub struct MappedFile {
+    base: NonNull<u8>,
+    len: usize,
+    file: File,
+}
+
+impl MappedFile {
+    /// Maps `path` read-only for the lifetime of the returned value.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file is too large to map"))?;
+        if len == 0 {
+            return Ok(Self {
+                base: NonNull::dangling(),
+                len: 0,
+                file,
+            });
+        }
+        // SAFETY: the file descriptor stays open for the mmap call and the mapping is private
+        // and read-only; it owns its own reference to the file after this call.
+        let address = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let base = NonNull::new(address.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap returned a null address"))?;
+        Ok(Self { base, len, file })
+    }
+
+    /// Reads exact bytes from the file without touching the read-only mapping.
+    ///
+    /// The loader streams large PE sections through a small buffer so their clean file pages do
+    /// not become resident alongside the guest copy.
+    pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        FileExt::read_exact_at(&self.file, buf, offset)
+    }
+
+    /// The mapped bytes. The slice is valid until this value is dropped.
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: the mapping covers `len` readable bytes for the lifetime of `self`.
+            unsafe { slice::from_raw_parts(self.base.as_ptr(), self.len) }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+// SAFETY: the mapping is read-only and independently owned; a shared reference exposes only
+// immutable bytes.
+unsafe impl Send for MappedFile {}
+unsafe impl Sync for MappedFile {}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            // SAFETY: this is the exact mapping created in `open`.
+            unsafe {
+                libc::munmap(self.base.as_ptr().cast::<libc::c_void>(), self.len);
+            }
+        }
     }
 }
 
@@ -548,5 +682,52 @@ mod tests {
         arena.commit(0, GUEST_PAGE_SIZE * 3, false).expect("ro all");
         assert_eq!(arena.stats().writable_bytes, 0);
         assert_eq!(arena.stats().committed_bytes, GUEST_PAGE_SIZE * 3);
+    }
+
+    #[test]
+    fn decommit_churn_releases_contents_and_never_exposes_stale_pages() {
+        let page = GUEST_PAGE_SIZE;
+        let mut arena = GuestArena::reserve(page * 4).expect("reserve");
+        for round in 0..64_u8 {
+            arena.commit(page, page, true).expect("commit");
+            arena
+                .write(page, 4)
+                .expect("write")
+                .copy_from_slice(&[round, 2, 3, 4]);
+            arena.decommit(page, page).expect("decommit");
+            assert!(arena.read(page, 4).is_err());
+            arena.commit(page, page, true).expect("recommit");
+            assert_eq!(arena.read(page, 4).expect("zero read"), [0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn maps_file_contents_read_only_and_maps_empty_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("arcane-mapped-file-{stamp}"));
+        std::fs::create_dir_all(&folder).expect("temp folder");
+        let path = folder.join("sample.bin");
+        std::fs::write(&path, b"mapped bytes").expect("write sample");
+        {
+            let mapped = MappedFile::open(&path).expect("map sample");
+            assert_eq!(mapped.len(), 12);
+            assert!(!mapped.is_empty());
+            assert_eq!(mapped.as_slice(), b"mapped bytes");
+            let mut streamed = [0_u8; 5];
+            mapped
+                .read_exact_at(7, &mut streamed)
+                .expect("stream bytes");
+            assert_eq!(&streamed, b"bytes");
+        }
+        let empty_path = folder.join("empty.bin");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        let empty = MappedFile::open(&empty_path).expect("map empty");
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_slice(), b"");
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(MappedFile::open(&folder.join("missing.bin")).is_err());
     }
 }

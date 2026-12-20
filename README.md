@@ -6,7 +6,7 @@
 
 **An original Rust game, plus PS5 and Xbox compatibility work for Apple silicon.**
 
-One native macOS launcher with its own original Rust title, **Elvora: Open Road**, its clean-room Rust ARCANE engine and VORTEX, the Elvora-owned Xbox layer for external runtimes.
+One native macOS launcher with its own original Rust title, **Elvora: Open Road**, its clean-room Rust ARCANE engine (including the native Rust Xbox session launcher), and its Rust ASTRIX Vision frame-generation engine.
 
 [![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![License](https://img.shields.io/badge/license-source--available-2563EB?style=flat-square)](LICENSE)
@@ -14,7 +14,7 @@ One native macOS launcher with its own original Rust title, **Elvora: Open Road*
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=white)](elvora-launcher/rust)
 
-[Download](https://github.com/Cr3D0o/Elvora/releases/latest) · [Elvora: Open Road](#elvora-open-road) · [Build from source](#build-from-source) · [ARCANE engine](#arcane) · [VORTEX Xbox layer](docs/vortex-engine-2026-12-07.md) · [Documentation](#documentation)
+[Download](https://github.com/Cr3D0o/Elvora/releases/latest) · [Elvora: Open Road](#elvora-open-road) · [Build from source](#build-from-source) · [ARCANE engine](#arcane) · [Xbox runtime](docs/elvora-xbox-runtime.md) · [Documentation](#documentation)
 
 </div>
 
@@ -31,22 +31,22 @@ One native macOS launcher with its own original Rust title, **Elvora: Open Road*
 
 Elvora is one macOS app. It ships **Elvora: Open Road**, an original top-down city-driving game
 written in Rust, and carries two console identities: **ARCANE** for PlayStation titles and
-**VORTEX** for Xbox titles. ARCANE is the built-in native Rust engine; its Xbox preflight is a Rust
-crate in the launcher's workspace, built by the launcher's build script. VORTEX is Elvora's Xbox
-orchestration, caching and evidence layer: it drives a separate GPL VIctory process under
-Wine/Metal and contains no VIctory code. (`VX` remains the internal code prefix and persisted key.)
+**ARCANE · Xbox** for Xbox titles. ARCANE is the built-in native Rust engine and the custom built
+Rust Xbox launcher. The old external VORTEX/VIctory launch route is removed from Xbox Play;
+legacy VORTEX data and crates remain only for cache identity and performance evidence, and contain
+no VIctory code. (`VX` remains the internal code prefix and persisted key for that legacy data.)
 
 | | Part | What it does |
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | 🏎 | **[Elvora: Open Road](#elvora-open-road)**, built in | An original native Rust title: a procedural neon city, arcade car physics, 12 beacons, HUD and minimap, all drawn by its own renderer, bitmap font and PNG writer. No third-party game assets or engines. It is first in the library and launches natively with Play, as Elvora's own built-in showcase instead of the external GTA VI / Americas path. |
 | ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. ARCANE has its own tested Metal window presenter and frame path for its own frames, but the current PlayStation play path still uses the relinker/MoltenVK bundle. |
-| 🎮 | **VORTEX · Xbox**, external-runtime orchestration | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness, cache identity, preparation and logs. It starts with the checkout's own configuration; the candidate launch profile is opt-in, and its A/B is a present-capped loading scene, not gameplay. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
+| 🎮 | **ARCANE · Xbox**, native Rust session launcher | The custom built Rust Xbox launcher. Play starts `arcane xbox-start <title> --execute 1000000 --session`, resumes guest state in 1,000,000-instruction slices and stops on request. A bounded `arcane xbox-start` check reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` and 0 frames. Elvora's launch exception permits this native session while compatibility is partial and no frame is presented; it does not claim playability. VORTEX/VIctory is retired from Xbox Play. |
+| ✨ | **ASTRIX Vision**, Rust frame generation | A native Rust Metal engine (`elvora-astrix`) owns the optical-flow and interpolation shaders, bounded texture pool, frame scheduling, GPU timing and scene/duplicate analysis. The Swift `AstrixVision` target keeps only the ScreenCaptureKit capture source and the Metal preview/controller UI. It is opt-in and off by default because it needs Screen Recording permission. |
 
-Everything in the launcher, Elvora: Open Road and ARCANE is native: no Electron and no bundled
-Windows runtime. VORTEX is the exception by design: it starts a separate GPL process when a user
-chooses an optional external Xbox runtime, which is why no VIctory code is linked into
-`Elvora.app`. ARCANE has a genuine Metal-backed D3D12.X device, real buffer/texture resources,
+Everything in the launcher, Elvora: Open Road, ARCANE and the Xbox session path is native: no
+Electron, no bundled Windows runtime and no external Xbox process. ARCANE has a genuine
+Metal-backed D3D12.X device, real buffer/texture resources,
 real DIRECT/COMPUTE/COPY command queues and genuine `MTLSharedEvent`-backed fences; the app-level
 queue probe submits completed Metal command buffers and a verified blit fill, and the fence probe
 waits on a real guest event after Metal completion. A real Metal window presenter (`arcane gpu-present`) presents synthetic test frames, and `arcane run <elf> --present` presents the runtime's software bring-up frames; command lists, guest-rendered game frames and gameplay remain unimplemented, so no game frame is claimed.
@@ -58,17 +58,19 @@ waits on a real guest event after Metal completion. A real Metal window presente
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | Built-in title | **Playable.** **Elvora: Open Road** ships inside `Elvora.app` as a native Rust app bundle and works with no game files, Wine or VIctory. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; command lists, general RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
-| VORTEX Xbox layer | **External runtime, Elvora-managed.** The Play action starts a VORTEX session, which drives the user's separate GPL VIctory process under Wine and Metal; the launcher owns readiness, staging, cache identity, one-run lifecycle, logs and stop. The bundled `arcane xbox-start` native start remains a separate diagnostic and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with no frame. No VIctory code is linked or shipped. |
+| ARCANE Xbox session | **Native Rust launcher, early.** Play starts `arcane xbox-start <title> --execute 1000000 --session`; the launcher owns start, streaming status, stop and quit. Elvora's native launch exception allows Play while compatibility is partial and no frame is presented, so the session reports its exact stop instead of failing to launch. A separate bounded `xbox-start` check reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. VORTEX/VIctory is retired from Play; legacy VORTEX data stays for performance evidence only. |
+| ASTRIX Vision | **Rust engine, opt-in.** `elvora-astrix` compiles the Metal kernels and runs the bounded frame-generation pipeline in Rust; its Swift host only captures a real game window and presents the returned textures. Off by default; no synthetic frames when capture is absent. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
 The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
-repository. `Settings → Engine` lists **ARCANE · PlayStation**, **VORTEX · Xbox** and the unlock
+repository. `Settings → Engine` lists **ARCANE · PlayStation**, **ARCANE · Xbox** and the unlock
 toolkit's version, or says when the toolkit is missing; there is no engine picker or download.
 ARCANE is built and shipped with the app, but its native renderer is not yet wired into the
 PlayStation unlock/play path. Performance work is tracked in
 [docs/performance-lab.md](docs/performance-lab.md); this build has no measured GTA VI A/B run.
 Elvora: Open Road is now the built-in showcase instead of the external GTA VI / Americas
-path; the optional VORTEX route for user-supplied Xbox dumps remains available.
+path. User-supplied Xbox dumps are detected read-only and launched with the native Rust ARCANE
+session; no frame or full compatibility is claimed yet.
 
 ## Install
 
@@ -100,13 +102,24 @@ cargo run --release -p elvora-openroad
 cargo run --release -p elvora-openroad -- --headless 120 --seed 7 --dump /tmp/openroad.png
 ```
 
-## VORTEX runtime
+## Xbox Play (ARCANE session)
 
-VORTEX does not bundle VIctory. To use the optional external Xbox path, set `VICTORY_ROOT` (or
-`ELVORA_VICTORY_ROOT`) to a separate VIctory checkout containing `tools/macos/victory.sh`, run its
-`./setup.sh`, and launch Elvora from Terminal so the app inherits the variable:
-`VICTORY_ROOT="$HOME/VIctory-macOS" /Applications/Elvora.app/Contents/MacOS/Elvora`. Without it,
-Play in VORTEX reports that the runtime is not set up.
+Xbox Play uses the custom built Rust ARCANE launcher. It needs no Wine, VIctory checkout or
+environment variable. `Play in ARCANE` starts `arcane xbox-start <title> --execute 1000000 --session`;
+the launcher streams status, sends `stop` on standard input to end a session (standard-input EOF
+also ends it), and cancels the child when Elvora quits. It waits up to 15 seconds for the current
+slice's exact stop report before terminating the child. The session executes the mapped title in resumable instruction slices and
+prints the exact compatibility report. A separate bounded check (`xbox-start` without `--session`)
+stays available in the Xbox panel as a short diagnostic.
+
+Elvora has one explicit native launch exception for this path
+(`ArcanePlay.allowsNativeLaunchWithoutFullCompatibility`): Play is allowed while compatibility is
+partial and no frame is presented. The exception never changes the compatibility report;
+`Report.isPlayable` stays strict, and no gameplay, frame or full boot is claimed. VORTEX/VIctory is
+retired as an Xbox launcher; the legacy VORTEX crates and stored performance data are kept only
+for evidence. The title is rewritten only where clean-room Rust code exists; the proprietary GTA VI
+executable is never modified or reproduced, and unsupported code or imports stop with an exact
+report.
 
 ## Build from source
 
@@ -121,16 +134,17 @@ Play in VORTEX reports that the runtime is not set up.
 
 ```sh
 cd elvora-launcher
+scripts/build-rust.sh         # build the Rust programs and ASTRIX engine library
 swift run Elvora              # run in development
-scripts/build-rust.sh         # build the Rust programs it ships
 scripts/bundle.sh             # build dist/Elvora.app
 ```
 
 ### The launcher's Rust workspace
 
-The ARCANE engine, Elvora: Open Road, the read-only Xbox tools, the conversion backend and the
-unlock supervisor are crates of one workspace under `elvora-launcher/rust`. `scripts/build-rust.sh`
-builds the programs the app carries, including the original title.
+The ARCANE engine, the ASTRIX Vision engine (`elvora-astrix`), Elvora: Open Road, the read-only
+Xbox tools, the conversion backend and the unlock supervisor are crates of one workspace under
+`elvora-launcher/rust`. `scripts/build-rust.sh` builds the programs the app carries, including
+ASTRIX's static library and the original title.
 
 ```sh
 cd elvora-launcher/rust
@@ -154,7 +168,7 @@ cargo run -q -p arcane -- xbox <dump-folder-or-image>
 cargo run -q -p arcane -- xbox-map <dump> [--execute <n>]
 cargo run -q -p arcane -- xbox-load <dump> [--execute <n>]
 cargo run -q -p arcane -- xbox-stages <dump-folder-or-image>
-cargo run -q -p arcane -- xbox-start <dump-folder-or-image> [--execute <n>]
+cargo run -q -p arcane -- xbox-start <dump-folder-or-image> [--execute <n>] [--session]
 cargo run -q -p arcane -- run <elf> [--root <game-root>] [--frames <n>]
 ```
 
@@ -194,7 +208,7 @@ elvora-launcher/        the product: SwiftUI app and its one Rust workspace
   rust/codecs/          Rust game codecs (UnrealPak, ATRAC9 theme songs)
   rust/vortex/          VORTEX cache identity, hashing and quarantine
   rust/unlocker/        relink supervisor
-  rust/engine/          ARCANE engine crates (arcane-*, elvora-self)
+  rust/engine/          ARCANE engine crates (arcane-*, elvora-self) and ASTRIX Vision (elvora-astrix)
   rust/titles/openroad/ original Rust title: Elvora: Open Road
   rust/krypta/          read-only game-processing toolkit
   rust/xbox/            read-only Xbox crates and tools (xbox-compat, xbox-stream, …)
@@ -213,7 +227,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
-| [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | VORTEX identity, the comparison with the external VIctory runtime, and evidence-based improvements for both layers |
+| [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | Historical VORTEX identity, the external VIctory comparison and performance evidence; VORTEX/VIctory is retired from Xbox Play |
 | [elvora-launcher/rust/titles/openroad/README.md](elvora-launcher/rust/titles/openroad/README.md) | Elvora: Open Road: controls, headless rendering, PNG output and the original Rust title layout |
 | [docs/releases/0.12.0-rc.1.md](docs/releases/0.12.0-rc.1.md) | 0.12.0-rc.1 release notes: expanded VORTEX Rust ownership, persisted prebuild store, VODKA-inspired slow report-window diagnostics, safe cache-layout fallback, and an Open Road Clippy/MSRV cleanup |
 | [docs/releases/0.11.0-rc.1.md](docs/releases/0.11.0-rc.1.md) | 0.11.0-rc.1 release notes: Rust backend and VORTEX crate migration, pure-Rust ATRAC9 theme songs, removal of the vendored VIctory tree and bridge, and ARCANE's Metal window presenter |

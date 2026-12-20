@@ -121,13 +121,161 @@ struct Canvas<'a> {
     h: i32,
 }
 
-impl<'a> Canvas<'a> {
+/// Precomputed blend terms for one source colour. Translucent fills reuse these
+/// terms for every pixel instead of recomputing them in each inner-loop step.
+#[derive(Clone, Copy)]
+struct Paint {
+    color: Color,
+    inv: u32,
+    r: u32,
+    g: u32,
+    b: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PixelRect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Paint {
     #[inline]
-    fn blend(&mut self, x: i32, y: i32, color: Color) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h || color.a == 0 {
-            return;
+    fn new(color: Color) -> Self {
+        let src_a = u32::from(color.a);
+        let inv = 255 - src_a;
+        Self {
+            color,
+            inv,
+            r: u32::from(color.r) * src_a,
+            g: u32::from(color.g) * src_a,
+            b: u32::from(color.b) * src_a,
         }
+    }
+}
+
+/// Exact `value / 255` for every blend numerator (`value <= 255 * 255`).
+#[inline]
+fn div255(value: u32) -> u32 {
+    (value + 1 + (value >> 8)) >> 8
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn blend_lanes_neon(
+    dst: std::arch::aarch64::uint8x16_t,
+    base: u16,
+    inv: std::arch::aarch64::uint16x8_t,
+    one: std::arch::aarch64::uint16x8_t,
+) -> std::arch::aarch64::uint8x16_t {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is part of the aarch64 baseline.
+    unsafe {
+        let base = vdupq_n_u16(base);
+        let lo_n = vaddq_u16(vmulq_u16(vmovl_u8(vget_low_u8(dst)), inv), base);
+        let hi_n = vaddq_u16(vmulq_u16(vmovl_u8(vget_high_u8(dst)), inv), base);
+        let lo = vshrq_n_u16::<8>(vaddq_u16(vaddq_u16(lo_n, one), vshrq_n_u16::<8>(lo_n)));
+        let hi = vshrq_n_u16::<8>(vaddq_u16(vaddq_u16(hi_n, one), vshrq_n_u16::<8>(hi_n)));
+        vcombine_u8(vmovn_u16(lo), vmovn_u16(hi))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn paint_opaque_span(slice: &mut [u8], color: Color) {
+    use std::arch::aarch64::*;
+    let pattern = [
+        color.r, color.g, color.b, 255, color.r, color.g, color.b, 255, color.r, color.g, color.b,
+        255, color.r, color.g, color.b, 255,
+    ];
+    let pixel = [color.r, color.g, color.b, 255];
+    if slice.len() < 16 {
+        for tail in slice.chunks_exact_mut(4) {
+            tail.copy_from_slice(&pixel);
+        }
+        return;
+    }
+    let whole = slice.len() - slice.len() % 16;
+    let (body, tail) = slice.split_at_mut(whole);
+    // SAFETY: NEON is part of the aarch64 baseline; loads are aligned to 1 byte.
+    unsafe {
+        let value = vld1q_u8(pattern.as_ptr());
+        for chunk in body.chunks_exact_mut(16) {
+            vst1q_u8(chunk.as_mut_ptr(), value);
+        }
+    }
+    for tail in tail.chunks_exact_mut(4) {
+        tail.copy_from_slice(&pixel);
+    }
+}
+
+/// Scalar exact blend for short spans and tails. Destination alpha stays 255.
+#[inline]
+fn paint_translucent_scalar(slice: &mut [u8], paint: Paint) {
+    let inv = paint.inv;
+    let r = paint.r;
+    let g = paint.g;
+    let b = paint.b;
+    for pixel in slice.chunks_exact_mut(4) {
+        pixel[0] = div255(r + u32::from(pixel[0]) * inv) as u8;
+        pixel[1] = div255(g + u32::from(pixel[1]) * inv) as u8;
+        pixel[2] = div255(b + u32::from(pixel[2]) * inv) as u8;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn paint_translucent_span(slice: &mut [u8], paint: Paint) {
+    use std::arch::aarch64::*;
+    // Destination alpha stays 255: the scene starts with an opaque full-screen
+    // fill and every blend over an opaque pixel keeps alpha at 255. Only RGB is
+    // read and written here.
+    if slice.len() < 64 {
+        paint_translucent_scalar(slice, paint);
+        return;
+    }
+    let whole = slice.len() - slice.len() % 64;
+    let (body, tail) = slice.split_at_mut(whole);
+    // SAFETY: NEON is part of the aarch64 baseline; slice length is a multiple of 4.
+    unsafe {
+        let inv = vdupq_n_u16(paint.inv as u16);
+        let one = vdupq_n_u16(1);
+        for chunk in body.chunks_exact_mut(64) {
+            let ptr = chunk.as_mut_ptr();
+            let px = vld4q_u8(ptr);
+            let r = blend_lanes_neon(px.0, paint.r as u16, inv, one);
+            let g = blend_lanes_neon(px.1, paint.g as u16, inv, one);
+            let b = blend_lanes_neon(px.2, paint.b as u16, inv, one);
+            vst4q_u8(ptr, uint8x16x4_t(r, g, b, px.3));
+        }
+    }
+    paint_translucent_scalar(tail, paint);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn paint_opaque_span(slice: &mut [u8], color: Color) {
+    let value = [color.r, color.g, color.b, 255];
+    for pixel in slice.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&value);
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn paint_translucent_span(slice: &mut [u8], paint: Paint) {
+    // Destination alpha stays 255: the scene starts with an opaque full-screen
+    // fill and every blend over an opaque pixel keeps alpha at 255.
+    paint_translucent_scalar(slice, paint);
+}
+
+impl<'a> Canvas<'a> {
+    /// Blend one in-bounds pixel. Callers clip rectangles, circles and polygons first.
+    #[inline]
+    fn blend_at(&mut self, x: i32, y: i32, paint: Paint) {
         let at = ((y * self.w + x) * 4) as usize;
+        let color = paint.color;
         if color.a == 255 {
             self.pixels[at] = color.r;
             self.pixels[at + 1] = color.g;
@@ -135,28 +283,51 @@ impl<'a> Canvas<'a> {
             self.pixels[at + 3] = 255;
             return;
         }
-        let src_a = u32::from(color.a);
-        let inv = 255 - src_a;
-        let dst_a = u32::from(self.pixels[at + 3]);
-        let out_a = src_a + dst_a * inv / 255;
-        if out_a == 0 {
-            return;
-        }
-        // Straight-alpha blend over the existing pixel.
-        let blend = |src: u8, dst: u8| -> u8 {
-            let value = (u32::from(src) * src_a + u32::from(dst) * inv) / 255;
-            value.min(255) as u8
-        };
-        self.pixels[at] = blend(color.r, self.pixels[at]);
-        self.pixels[at + 1] = blend(color.g, self.pixels[at + 1]);
-        self.pixels[at + 2] = blend(color.b, self.pixels[at + 2]);
-        self.pixels[at + 3] = out_a.min(255) as u8;
+        let inv = paint.inv;
+        self.pixels[at] = div255(paint.r + u32::from(self.pixels[at]) * inv) as u8;
+        self.pixels[at + 1] = div255(paint.g + u32::from(self.pixels[at + 1]) * inv) as u8;
+        self.pixels[at + 2] = div255(paint.b + u32::from(self.pixels[at + 2]) * inv) as u8;
     }
 
-    fn fill_rect_i(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
-        if w <= 0 || h <= 0 || color.a == 0 {
-            return;
+    /// Paint one in-bounds row span `x0..x1` with precomputed blend terms.
+    #[inline]
+    fn paint_span(&mut self, y: i32, x0: i32, x1: i32, paint: Paint) {
+        let start = ((y * self.w + x0) * 4) as usize;
+        let end = start + (x1 - x0) as usize * 4;
+        let slice = &mut self.pixels[start..end];
+        if paint.color.a == 255 {
+            paint_opaque_span(slice, paint.color);
+        } else {
+            paint_translucent_span(slice, paint);
         }
+    }
+
+    /// Fast path for short spans such as text glyph runs, inlined at the call site.
+    #[inline(always)]
+    fn paint_small_span(&mut self, y: i32, x0: i32, x1: i32, paint: Paint) {
+        let start = ((y * self.w + x0) * 4) as usize;
+        let end = start + (x1 - x0) as usize * 4;
+        let slice = &mut self.pixels[start..end];
+        if paint.color.a == 255 {
+            let pixel = [paint.color.r, paint.color.g, paint.color.b, 255];
+            for tail in slice.chunks_exact_mut(4) {
+                tail.copy_from_slice(&pixel);
+            }
+        } else {
+            paint_translucent_scalar(slice, paint);
+        }
+    }
+
+    #[inline]
+    fn fill_span_clipped(&mut self, y: i32, x0: i32, x1: i32, paint: Paint) {
+        let x0 = x0.max(0);
+        let x1 = x1.min(self.w);
+        if x0 < x1 {
+            self.paint_span(y, x0, x1, paint);
+        }
+    }
+
+    fn fill_paint_rect_i(&mut self, x: i32, y: i32, w: i32, h: i32, paint: Paint) {
         let x0 = x.max(0);
         let y0 = y.max(0);
         let x1 = (x + w).min(self.w);
@@ -164,25 +335,22 @@ impl<'a> Canvas<'a> {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        if color.a == 255 {
-            let span = (x1 - x0) as usize * 4;
-            for row in y0..y1 {
-                let start = ((row * self.w + x0) * 4) as usize;
-                let slice = &mut self.pixels[start..start + span];
-                for pixel in slice.chunks_exact_mut(4) {
-                    pixel[0] = color.r;
-                    pixel[1] = color.g;
-                    pixel[2] = color.b;
-                    pixel[3] = 255;
-                }
-            }
-        } else {
-            for row in y0..y1 {
-                for col in x0..x1 {
-                    self.blend(col, row, color);
-                }
-            }
+        for row in y0..y1 {
+            self.paint_span(row, x0, x1, paint);
         }
+    }
+
+    fn fill_rect_i(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
+        if w <= 0 || h <= 0 || color.a == 0 {
+            return;
+        }
+        self.fill_paint_rect_i(x, y, w, h, Paint::new(color));
+    }
+
+    /// Fill the whole framebuffer with one opaque colour in a single pass.
+    fn fill_opaque_frame(&mut self, color: Color) {
+        debug_assert_eq!(color.a, 255);
+        paint_opaque_span(self.pixels, color);
     }
 
     fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
@@ -193,6 +361,41 @@ impl<'a> Canvas<'a> {
             h.ceil() as i32,
             color,
         );
+    }
+
+    /// Clipped integer pixel rectangle produced by [`Self::fill_rect`].
+    fn rect_pixels(&self, x: f32, y: f32, w: f32, h: f32) -> PixelRect {
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let x1 = x0 + w.ceil() as i32;
+        let y1 = y0 + h.ceil() as i32;
+        PixelRect {
+            x0: x0.clamp(0, self.w),
+            y0: y0.clamp(0, self.h),
+            x1: x1.clamp(0, self.w),
+            y1: y1.clamp(0, self.h),
+        }
+    }
+
+    /// Fill `rect` but skip `hole`, whose pixels a later opaque fill covers.
+    fn fill_rect_avoiding(&mut self, rect: PixelRect, hole: PixelRect, color: Color) {
+        if color.a == 0 || rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+            return;
+        }
+        let paint = Paint::new(color);
+        let ix0 = rect.x0.max(hole.x0);
+        let ix1 = rect.x1.min(hole.x1);
+        let iy0 = rect.y0.max(hole.y0);
+        let iy1 = rect.y1.min(hole.y1);
+        let w = rect.x1 - rect.x0;
+        if ix0 >= ix1 || iy0 >= iy1 {
+            self.fill_paint_rect_i(rect.x0, rect.y0, w, rect.y1 - rect.y0, paint);
+            return;
+        }
+        self.fill_paint_rect_i(rect.x0, rect.y0, w, iy0 - rect.y0, paint);
+        self.fill_paint_rect_i(rect.x0, iy1, w, rect.y1 - iy1, paint);
+        self.fill_paint_rect_i(rect.x0, iy0, ix0 - rect.x0, iy1 - iy0, paint);
+        self.fill_paint_rect_i(ix1, iy0, rect.x1 - ix1, iy1 - iy0, paint);
     }
 
     fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, thickness: i32, color: Color) {
@@ -211,7 +414,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
-        if radius <= 0.0 {
+        if radius <= 0.0 || color.a == 0 {
             return;
         }
         let cy_i = cy.round() as i32;
@@ -219,6 +422,7 @@ impl<'a> Canvas<'a> {
         let r2 = radius * radius;
         let y0 = (cy_i - r).max(0);
         let y1 = (cy_i + r).min(self.h - 1);
+        let paint = Paint::new(color);
         for y in y0..=y1 {
             let dy = y as f32 - cy;
             let remain = r2 - dy * dy;
@@ -228,12 +432,63 @@ impl<'a> Canvas<'a> {
             let span = remain.sqrt();
             let xa = (cx - span).round() as i32;
             let xb = (cx + span).round() as i32;
-            self.fill_rect_i(xa, y, xb - xa + 1, 1, color);
+            self.fill_span_clipped(y, xa, xb + 1, paint);
+        }
+    }
+
+    /// Fill a circle but skip pixels inside `hole`, which a later opaque circle covers.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_circle_avoiding(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        hole_cx: f32,
+        hole_cy: f32,
+        hole_radius: f32,
+        color: Color,
+    ) {
+        if radius <= 0.0 || color.a == 0 {
+            return;
+        }
+        let cy_i = cy.round() as i32;
+        let r = radius.ceil() as i32;
+        let r2 = radius * radius;
+        let hole_cy_i = hole_cy.round() as i32;
+        let hole_r = hole_radius.ceil() as i32;
+        let hole_r2 = hole_radius * hole_radius;
+        let y0 = (cy_i - r).max(0);
+        let y1 = (cy_i + r).min(self.h - 1);
+        let paint = Paint::new(color);
+        for y in y0..=y1 {
+            let dy = y as f32 - cy;
+            let remain = r2 - dy * dy;
+            if remain < 0.0 {
+                continue;
+            }
+            let span = remain.sqrt();
+            let xa = (cx - span).round() as i32;
+            let xb = (cx + span).round() as i32;
+            let hole_dy = y as f32 - hole_cy;
+            let hole_remain = hole_r2 - hole_dy * hole_dy;
+            if hole_radius > 0.0
+                && y >= hole_cy_i - hole_r
+                && y <= hole_cy_i + hole_r
+                && hole_remain >= 0.0
+            {
+                let hole_span = hole_remain.sqrt();
+                let ha = (hole_cx - hole_span).round() as i32;
+                let hb = (hole_cx + hole_span).round() as i32;
+                self.fill_span_clipped(y, xa, (xb + 1).min(ha), paint);
+                self.fill_span_clipped(y, (hb + 1).max(xa), xb + 1, paint);
+            } else {
+                self.fill_span_clipped(y, xa, xb + 1, paint);
+            }
         }
     }
 
     fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, color: Color) {
-        if radius <= 0.0 || thickness <= 0.0 {
+        if radius <= 0.0 || thickness <= 0.0 || color.a == 0 {
             return;
         }
         let cy_i = cy.round() as i32;
@@ -243,6 +498,7 @@ impl<'a> Canvas<'a> {
         let inner2 = inner * inner;
         let y0 = (cy_i - outer).max(0);
         let y1 = (cy_i + outer).min(self.h - 1);
+        let paint = Paint::new(color);
         for y in y0..=y1 {
             let dy = y as f32 - cy;
             let out_rem = outer2 - dy * dy;
@@ -254,25 +510,26 @@ impl<'a> Canvas<'a> {
             let xb = (cx + outer_span).round() as i32;
             let in_rem = inner2 - dy * dy;
             if in_rem <= 0.0 {
-                self.fill_rect_i(xa, y, xb - xa + 1, 1, color);
+                self.fill_span_clipped(y, xa, xb + 1, paint);
             } else {
                 let inner_span = in_rem.sqrt();
                 let ia = (cx - inner_span).round() as i32;
                 let ib = (cx + inner_span).round() as i32;
-                self.fill_rect_i(xa, y, ia - xa + 1, 1, color);
-                self.fill_rect_i(ib, y, xb - ib + 1, 1, color);
+                self.fill_span_clipped(y, xa, ia + 1, paint);
+                self.fill_span_clipped(y, ib, xb + 1, paint);
             }
         }
     }
 
     fn fill_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
-        if rx <= 0.0 || ry <= 0.0 {
+        if rx <= 0.0 || ry <= 0.0 || color.a == 0 {
             return;
         }
         let y0 = (cy - ry).floor() as i32;
         let y1 = (cy + ry).ceil() as i32;
         let y0 = y0.max(0);
         let y1 = y1.min(self.h - 1);
+        let paint = Paint::new(color);
         for y in y0..=y1 {
             let ny = (y as f32 - cy) / ry;
             let remain = 1.0 - ny * ny;
@@ -282,7 +539,103 @@ impl<'a> Canvas<'a> {
             let span = rx * remain.sqrt();
             let xa = (cx - span).round() as i32;
             let xb = (cx + span).round() as i32;
-            self.fill_rect_i(xa, y, xb - xa + 1, 1, color);
+            self.fill_span_clipped(y, xa, xb + 1, paint);
+        }
+    }
+
+    /// Fill an ellipse but skip pixels inside an opaque circle drawn later.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_ellipse_avoiding_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        hole_cx: f32,
+        hole_cy: f32,
+        hole_radius: f32,
+        color: Color,
+    ) {
+        if rx <= 0.0 || ry <= 0.0 || color.a == 0 {
+            return;
+        }
+        let y0 = ((cy - ry).floor() as i32).max(0);
+        let y1 = ((cy + ry).ceil() as i32).min(self.h - 1);
+        let hole_cy_i = hole_cy.round() as i32;
+        let hole_r = hole_radius.ceil() as i32;
+        let hole_r2 = hole_radius * hole_radius;
+        let paint = Paint::new(color);
+        for y in y0..=y1 {
+            let ny = (y as f32 - cy) / ry;
+            let remain = 1.0 - ny * ny;
+            if remain < 0.0 {
+                continue;
+            }
+            let span = rx * remain.sqrt();
+            let xa = (cx - span).round() as i32;
+            let xb = (cx + span).round() as i32;
+            let hole_dy = y as f32 - hole_cy;
+            let hole_remain = hole_r2 - hole_dy * hole_dy;
+            if hole_radius > 0.0
+                && y >= hole_cy_i - hole_r
+                && y <= hole_cy_i + hole_r
+                && hole_remain >= 0.0
+            {
+                let hole_span = hole_remain.sqrt();
+                let ha = (hole_cx - hole_span).round() as i32;
+                let hb = (hole_cx + hole_span).round() as i32;
+                self.fill_span_clipped(y, xa, (xb + 1).min(ha), paint);
+                self.fill_span_clipped(y, (hb + 1).max(xa), xb + 1, paint);
+            } else {
+                self.fill_span_clipped(y, xa, xb + 1, paint);
+            }
+        }
+    }
+
+    /// Fill an ellipse but skip pixels inside another ellipse drawn later with
+    /// an opaque colour.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_ellipse_avoiding_ellipse(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        hole_cx: f32,
+        hole_cy: f32,
+        hole_rx: f32,
+        hole_ry: f32,
+        color: Color,
+    ) {
+        if rx <= 0.0 || ry <= 0.0 || color.a == 0 {
+            return;
+        }
+        let y0 = ((cy - ry).floor() as i32).max(0);
+        let y1 = ((cy + ry).ceil() as i32).min(self.h - 1);
+        let hole_y0 = (hole_cy - hole_ry).floor() as i32;
+        let hole_y1 = (hole_cy + hole_ry).ceil() as i32;
+        let paint = Paint::new(color);
+        for y in y0..=y1 {
+            let ny = (y as f32 - cy) / ry;
+            let remain = 1.0 - ny * ny;
+            if remain < 0.0 {
+                continue;
+            }
+            let span = rx * remain.sqrt();
+            let xa = (cx - span).round() as i32;
+            let xb = (cx + span).round() as i32;
+            let hole_ny = (y as f32 - hole_cy) / hole_ry;
+            let hole_remain = 1.0 - hole_ny * hole_ny;
+            if hole_rx > 0.0 && hole_ry > 0.0 && y >= hole_y0 && y <= hole_y1 && hole_remain >= 0.0
+            {
+                let hole_span = hole_rx * hole_remain.sqrt();
+                let ha = (hole_cx - hole_span).round() as i32;
+                let hb = (hole_cx + hole_span).round() as i32;
+                self.fill_span_clipped(y, xa, (xb + 1).min(ha), paint);
+                self.fill_span_clipped(y, (hb + 1).max(xa), xb + 1, paint);
+            } else {
+                self.fill_span_clipped(y, xa, xb + 1, paint);
+            }
         }
     }
 
@@ -298,6 +651,27 @@ impl<'a> Canvas<'a> {
         let x1 = (max_x.ceil() as i32).min(self.w - 1);
         let y0 = (min_y.floor() as i32).max(0);
         let y1 = (max_y.ceil() as i32).min(self.h - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let paint = Paint::new(color);
+
+        // Every polygon drawn today has three or four vertices. A fixed-size loop
+        // lets the compiler keep every edge term in registers; larger polygons use
+        // the generic path below.
+        match points.len() {
+            3 => {
+                self.fill_polygon_edges::<3>(points, x0, x1, y0, y1, paint);
+                return;
+            }
+            4 => {
+                self.fill_polygon_edges::<4>(points, x0, x1, y0, y1, paint);
+                return;
+            }
+            _ => {}
+        }
+        let n = points.len();
+
         for y in y0..=y1 {
             let py = y as f32 + 0.5;
             for x in x0..=x1 {
@@ -305,9 +679,9 @@ impl<'a> Canvas<'a> {
                 let mut has_pos = false;
                 let mut has_neg = false;
                 let mut inside = true;
-                for i in 0..points.len() {
+                for i in 0..n {
                     let a = points[i];
-                    let b = points[(i + 1) % points.len()];
+                    let b = points[(i + 1) % n];
                     let cross = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
                     if cross > 0.001 {
                         has_pos = true;
@@ -320,8 +694,67 @@ impl<'a> Canvas<'a> {
                     }
                 }
                 if inside {
-                    self.blend(x, y, color);
+                    self.blend_at(x, y, paint);
                 }
+            }
+        }
+    }
+
+    fn fill_polygon_edges<const N: usize>(
+        &mut self,
+        points: &[Vec2],
+        x0: i32,
+        x1: i32,
+        y0: i32,
+        y1: i32,
+        paint: Paint,
+    ) {
+        let mut edge_dx = [0.0_f32; N];
+        let mut edge_dy = [0.0_f32; N];
+        let mut edge_ax = [0.0_f32; N];
+        let mut edge_ay = [0.0_f32; N];
+        for i in 0..N {
+            let a = points[i];
+            let b = points[(i + 1) % N];
+            edge_dx[i] = b.x - a.x;
+            edge_dy[i] = b.y - a.y;
+            edge_ax[i] = a.x;
+            edge_ay[i] = a.y;
+        }
+        for y in y0..=y1 {
+            let py = y as f32 + 0.5;
+            let mut row_const = [0.0_f32; N];
+            for i in 0..N {
+                row_const[i] = edge_dx[i] * (py - edge_ay[i]);
+            }
+            let mut span_start: Option<i32> = None;
+            for x in x0..=x1 {
+                let px = x as f32 + 0.5;
+                let mut has_pos = false;
+                let mut has_neg = false;
+                let mut inside = true;
+                for i in 0..N {
+                    let cross = row_const[i] - edge_dy[i] * (px - edge_ax[i]);
+                    if cross > 0.001 {
+                        has_pos = true;
+                    } else if cross < -0.001 {
+                        has_neg = true;
+                    }
+                    if has_pos && has_neg {
+                        inside = false;
+                        break;
+                    }
+                }
+                if inside {
+                    if span_start.is_none() {
+                        span_start = Some(x);
+                    }
+                } else if let Some(start) = span_start.take() {
+                    self.paint_span(y, start, x, paint);
+                }
+            }
+            if let Some(start) = span_start {
+                self.paint_span(y, start, x1 + 1, paint);
             }
         }
     }
@@ -341,19 +774,42 @@ impl<'a> Canvas<'a> {
 
     fn text(&mut self, x: i32, y: i32, text: &str, scale: i32, color: Color) {
         let scale = scale.max(1);
+        if color.a == 0 {
+            return;
+        }
+        let paint = Paint::new(color);
         let mut cursor = x;
         for ch in text.chars() {
+            if cursor >= self.w || cursor + 5 * scale <= 0 {
+                cursor += 6 * scale;
+                continue;
+            }
             let rows = font::glyph(ch);
             for (row, bits) in rows.iter().enumerate() {
-                for col in 0..5u32 {
-                    if bits & (1 << (4 - col)) != 0 {
-                        self.fill_rect_i(
-                            cursor + col as i32 * scale,
-                            y + row as i32 * scale,
-                            scale,
-                            scale,
-                            color,
-                        );
+                let py = y + row as i32 * scale;
+                if py >= self.h || py + scale <= 0 {
+                    continue;
+                }
+                let y0 = py.max(0);
+                let y1 = (py + scale).min(self.h);
+                let mut col = 0u32;
+                while col < 5 {
+                    if bits & (1 << (4 - col)) == 0 {
+                        col += 1;
+                        continue;
+                    }
+                    let start = col;
+                    while col < 5 && bits & (1 << (4 - col)) != 0 {
+                        col += 1;
+                    }
+                    let px = cursor + start as i32 * scale;
+                    let pw = (col - start) as i32 * scale;
+                    let x0 = px.max(0);
+                    let x1 = (px + pw).min(self.w);
+                    if x0 < x1 {
+                        for row_y in y0..y1 {
+                            self.paint_small_span(row_y, x0, x1, paint);
+                        }
                     }
                 }
             }
@@ -383,10 +839,65 @@ fn rgb3(palette: [u8; 3], scale: f32) -> Color {
 }
 
 fn draw_scene(canvas: &mut Canvas, game: &Game) {
-    canvas.fill_rect_i(0, 0, canvas.w, canvas.h, Color::rgb(13, 17, 27));
     let cam = game.camera;
     let vw = canvas.w as f32;
     let vh = canvas.h as f32;
+    let background = Color::rgb(13, 17, 27);
+    if vw > WORLD_SIZE || vh > WORLD_SIZE {
+        canvas.fill_opaque_frame(background);
+    } else {
+        // Road and block tiles cover the world, but f32 rounding can leave a
+        // one-pixel gap between adjacent tile columns or rows. Paint the
+        // background only in those gaps so covered pixels are written once.
+        let mut covered_end = i32::MIN;
+        for i in 0..(GRID + BLOCKS) {
+            let (x0, x1) = if i % 2 == 0 {
+                let k = i / 2;
+                let x0 = (((k * 8) as f32 * TILE) - cam.x).floor() as i32;
+                (x0, x0 + (2.0 * TILE).ceil() as i32)
+            } else {
+                let bx = i / 2;
+                let x0 = (((bx * 8 + 2) as f32 * TILE) - cam.x).floor() as i32;
+                (x0, x0 + (6.0 * TILE).ceil() as i32)
+            };
+            if covered_end != i32::MIN && x0 > covered_end {
+                let gx0 = covered_end.max(0);
+                let gx1 = x0.min(canvas.w);
+                if gx0 < gx1 {
+                    canvas.fill_rect_i(gx0, 0, gx1 - gx0, canvas.h, background);
+                }
+            }
+            covered_end = if covered_end == i32::MIN {
+                x1
+            } else {
+                covered_end.max(x1)
+            };
+        }
+        covered_end = i32::MIN;
+        for i in 0..(GRID + BLOCKS) {
+            let (y0, y1) = if i % 2 == 0 {
+                let k = i / 2;
+                let y0 = (((k * 8) as f32 * TILE) - cam.y).floor() as i32;
+                (y0, y0 + (2.0 * TILE).ceil() as i32)
+            } else {
+                let by = i / 2;
+                let y0 = (((by * 8 + 2) as f32 * TILE) - cam.y).floor() as i32;
+                (y0, y0 + (6.0 * TILE).ceil() as i32)
+            };
+            if covered_end != i32::MIN && y0 > covered_end {
+                let gy0 = covered_end.max(0);
+                let gy1 = y0.min(canvas.h);
+                if gy0 < gy1 {
+                    canvas.fill_rect_i(0, gy0, canvas.w, gy1 - gy0, background);
+                }
+            }
+            covered_end = if covered_end == i32::MIN {
+                y1
+            } else {
+                covered_end.max(y1)
+            };
+        }
+    }
     let bounds = Rect::new(cam.x - 40.0, cam.y - 40.0, vw + 80.0, vh + 80.0);
     let visible = |x: f32, y: f32, w: f32, h: f32| -> bool {
         x + w >= bounds.x
@@ -402,10 +913,14 @@ fn draw_scene(canvas: &mut Canvas, game: &Game) {
         let start = (k * 8) as f32 * TILE;
         let width = 2.0 * TILE;
         if visible(start, cam.y, width, vh) {
-            canvas.fill_rect(sx(start), 0.0, width, vh, ROAD);
+            let road = canvas.rect_pixels(sx(start), 0.0, width, vh);
+            let sheen = canvas.rect_pixels(sx(grid_coord(k) - 24.0), 0.0, 48.0, vh);
+            canvas.fill_rect_avoiding(road, sheen, ROAD);
         }
         if visible(cam.x, start, vw, width) {
-            canvas.fill_rect(0.0, sy(start), vw, width, ROAD);
+            let road = canvas.rect_pixels(0.0, sy(start), vw, width);
+            let sheen = canvas.rect_pixels(0.0, sy(grid_coord(k) - 24.0), vw, 48.0);
+            canvas.fill_rect_avoiding(road, sheen, ROAD);
         }
     }
     // Subtle lighter road shoulders give the asphalt some depth.
@@ -489,9 +1004,11 @@ fn draw_scene(canvas: &mut Canvas, game: &Game) {
         if !visible(rect.x, rect.y, rect.w, rect.h) {
             continue;
         }
-        canvas.fill_rect(sx(rect.x), sy(rect.y), rect.w, rect.h, SIDEWALK);
-        canvas.stroke_rect(sx(rect.x), sy(rect.y), rect.w, rect.h, 3, SIDEWALK_EDGE);
         let inner = rect.inset(12.0);
+        let slab_rect = canvas.rect_pixels(sx(rect.x), sy(rect.y), rect.w, rect.h);
+        let inner_rect = canvas.rect_pixels(sx(inner.x), sy(inner.y), inner.w, inner.h);
+        canvas.fill_rect_avoiding(slab_rect, inner_rect, SIDEWALK);
+        canvas.stroke_rect(sx(rect.x), sy(rect.y), rect.w, rect.h, 3, SIDEWALK_EDGE);
         match block.kind {
             BlockKind::City => {
                 canvas.fill_rect(sx(inner.x), sy(inner.y), inner.w, inner.h, CONCRETE);
@@ -534,11 +1051,15 @@ fn draw_scene(canvas: &mut Canvas, game: &Game) {
                     let c = pond.center();
                     let rx = pond.w * 0.5;
                     let ry = pond.h * 0.5;
-                    canvas.fill_ellipse(
+                    canvas.fill_ellipse_avoiding_ellipse(
                         sx(c.x),
                         sy(c.y),
                         rx + 4.0,
                         ry + 4.0,
+                        sx(c.x),
+                        sy(c.y),
+                        rx,
+                        ry,
                         Color::rgb(54, 58, 62),
                     );
                     canvas.fill_ellipse(sx(c.x), sy(c.y), rx, ry, WATER);
@@ -604,7 +1125,15 @@ fn draw_scene(canvas: &mut Canvas, game: &Game) {
             BlockKind::Plaza => {
                 canvas.fill_rect(sx(inner.x), sy(inner.y), inner.w, inner.h, PLAZA);
                 let center = inner.center();
-                canvas.fill_circle(sx(center.x), sy(center.y), 58.0, Color::rgb(76, 79, 100));
+                canvas.fill_circle_avoiding(
+                    sx(center.x),
+                    sy(center.y),
+                    58.0,
+                    sx(center.x),
+                    sy(center.y),
+                    34.0,
+                    Color::rgb(76, 79, 100),
+                );
                 canvas.stroke_circle(
                     sx(center.x),
                     sy(center.y),
@@ -612,7 +1141,15 @@ fn draw_scene(canvas: &mut Canvas, game: &Game) {
                     3.0,
                     Color::rgba(170, 178, 204, 100),
                 );
-                canvas.fill_circle(sx(center.x), sy(center.y), 34.0, Color::rgb(48, 63, 85));
+                canvas.fill_circle_avoiding(
+                    sx(center.x),
+                    sy(center.y),
+                    34.0,
+                    sx(center.x),
+                    sy(center.y),
+                    29.0,
+                    Color::rgb(48, 63, 85),
+                );
                 canvas.fill_circle(sx(center.x), sy(center.y), 29.0, WATER);
                 canvas.fill_ellipse(
                     sx(center.x - 8.0),
@@ -683,14 +1220,25 @@ fn draw_scene(canvas: &mut Canvas, game: &Game) {
             continue;
         }
         let palette = TREE_PALETTES[(tree.tint as usize) % TREE_PALETTES.len()];
-        canvas.fill_ellipse(
+        canvas.fill_ellipse_avoiding_circle(
             x + 4.0,
             y + 5.0,
             r * 1.02,
             r * 0.9,
+            x,
+            y,
+            r,
             Color::rgba(4, 8, 10, 110),
         );
-        canvas.fill_circle(x, y, r, rgb3(palette.0, 1.0));
+        canvas.fill_circle_avoiding(
+            x,
+            y,
+            r,
+            x - r * 0.22,
+            y - r * 0.25,
+            r * 0.66,
+            rgb3(palette.0, 1.0),
+        );
         canvas.fill_circle(x - r * 0.22, y - r * 0.25, r * 0.66, rgb3(palette.1, 1.0));
         canvas.fill_circle(
             x - r * 0.4,
@@ -787,18 +1335,18 @@ fn draw_city_buildings(
             let dark = rgb3(palette.2, 1.0);
             let lift = 5.0 + f32::from(building.floors) * 0.45;
 
-            // Soft cast shadow.
-            canvas.fill_rect(
-                x + 9.0 + lift * 0.45,
-                y + 11.0 + lift * 0.75,
-                w,
-                h,
-                Color::rgba(4, 6, 12, 105),
-            );
-            // Wall block and raised roof plane.
-            canvas.fill_rect(x, y, w, h, dark);
+            // Soft cast shadow. The opaque wall covers the shadow inside the wall
+            // rectangle, so only the visible rim needs blending.
+            let wall_rect = canvas.rect_pixels(x, y, w, h);
+            let shadow_rect =
+                canvas.rect_pixels(x + 9.0 + lift * 0.45, y + 11.0 + lift * 0.75, w, h);
+            canvas.fill_rect_avoiding(shadow_rect, wall_rect, Color::rgba(4, 6, 12, 105));
+            // Wall block and raised roof plane. The roof covers the wall inside the
+            // roof rectangle, so paint only the visible dark rim.
             let roof_w = (w - lift).max(6.0);
             let roof_h = (h - lift).max(6.0);
+            let roof_rect = canvas.rect_pixels(x, y, roof_w, roof_h);
+            canvas.fill_rect_avoiding(wall_rect, roof_rect, dark);
             canvas.fill_rect(x, y, roof_w, roof_h, base);
             canvas.stroke_rect(x, y, roof_w, roof_h, 2, light);
             // Roof inner lip and highlight.
@@ -1593,5 +2141,17 @@ mod tests {
         first.render(&game);
         second.render(&game);
         assert_eq!(first.pixels(), second.pixels());
+    }
+
+    #[test]
+    fn fractional_tile_seams_are_painted_fully_opaque() {
+        let mut game = Game::new(7, 960.0, 540.0);
+        // At this camera x, f32 rounding leaves a one-pixel gap between a block
+        // column and the next road column (screen x = 667). The background must
+        // paint that gap even on a fresh buffer.
+        game.camera = Vec2::new(f32::from_bits(0x42c8_0003), 0.0);
+        let mut renderer = Renderer::new(960, 540);
+        renderer.render(&game);
+        assert!(renderer.pixels().chunks_exact(4).all(|p| p[3] == 255));
     }
 }

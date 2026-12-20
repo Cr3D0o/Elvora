@@ -6,13 +6,16 @@
 //!   a translated command stream produces real pixels on any backend, including the software one.
 //! * An RDNA program container is parsed by finding the `s_endpgm` terminator, with a bounded
 //!   scan and an explicit "unterminated" error.
-//! * One real GTA VI RDNA image-copy operation group is decoded and emitted as compilable Metal
-//!   Shading Language. Any other instruction is refused with its index and word value.
+//! * One real GTA VI RDNA image-copy operation group is decoded into IR, optimized by real
+//!   copy-propagation, dead-move, coordinate-simplification and wait-folding passes, and emitted
+//!   as compilable Metal Shading Language. Any other instruction is refused with its index and
+//!   word value.
 //!
 //! What is **not** implemented: a general RDNA decoder, resource binding, root signatures, or a
 //! graphics pipeline. [`translate_to_msl`] supports only the selected operation group and never
 //! emits a guessed shader for the rest of the instruction set.
 
+use crate::rdna_opt::optimize_gta_image_copy;
 use crate::shader::S_ENDPGM;
 use arcane_platform::gpu::{GpuBackend, GpuError, Rgba8, Vec2};
 use std::fmt;
@@ -186,54 +189,22 @@ pub const GTA_IMAGE_COPY_WORDS: [u32; 16] = [
     S_ENDPGM,
 ];
 
-/// Emits Metal Shading Language for the one GTA VI image-copy programme selected by Part 6.
+/// Emits optimized Metal Shading Language for the one GTA VI image-copy programme selected by
+/// Part 6.
 ///
-/// The guest programme loads an RGBA image component at a thread-relative coordinate, copies
-/// that component into all four VGPR channels, and stores it to the destination image. The
-/// descriptor-load and wait-count instructions are decoded as the fixed descriptor binding and
-/// implicit Metal ordering used by this path; every other instruction is rejected by index and
-/// word instead of being approximated. The source texture is `texture(0)`, the destination is
-/// `texture(1)`, and `s5`/`s6` are supplied as two `buffer` uniforms; the probe exercises both
-/// zero and synthetic nonzero offsets.
+/// [`crate::rdna_opt::decode_gta_image_copy`] decodes the verified hardware instruction group
+/// into IR and validates every register, descriptor, and field. The optimizer propagates the
+/// three `v_mov_b32` copies into the store, removes the dead moves, normalizes the two
+/// shift-add tile coordinates, and folds the two `s_waitcnt` barriers into Metal's implicit
+/// ordering. Every other instruction is rejected by index and word instead of being
+/// approximated. The source texture is `texture(0)`, the destination is `texture(1)`, and
+/// `s5`/`s6` are supplied as two `buffer` uniforms; the probe exercises both zero and synthetic
+/// nonzero offsets.
 pub fn translate_gta_image_copy(program: &RdnaProgram) -> Result<String, TranslateError> {
     if program.instruction_count() == 0 {
         return Err(TranslateError::NoInstructions);
     }
-    if program.words() != GTA_IMAGE_COPY_WORDS {
-        let index = program
-            .words()
-            .iter()
-            .enumerate()
-            .find(|(index, word)| GTA_IMAGE_COPY_WORDS.get(*index) != Some(*word))
-            .map(|(index, _)| index)
-            .unwrap_or(program.words().len());
-        return Err(TranslateError::Unsupported {
-            index,
-            word: program.words().get(index).copied().unwrap_or(0),
-        });
-    }
-    Ok(String::from(
-        "#include <metal_stdlib>\n\
-         using namespace metal;\n\n\
-         // GTA VI shaders.rpf stream 477: 2D image copy.\n\
-         // image_load is unorm component 0; the three v_mov instructions replicate it.\n\
-         kernel void arcane_gta_image_copy(\n\
-         \x20   texture2d<float, access::read> source [[texture(0)]],\n\
-         \x20   texture2d<float, access::write> destination [[texture(1)]],\n\
-         \x20   constant uint &s5 [[buffer(0)]],\n\
-         \x20   constant uint &s6 [[buffer(1)]],\n\
-         \x20   uint2 gid [[thread_position_in_grid]]) {\n\
-         \x20   // v_lshl_add_u32 v2, s5, 3, v0; v3, s6, 3, v1\n\
-         \x20   uint2 coord = uint2((s5 << 3) + gid.x, (s6 << 3) + gid.y);\n\
-         \x20   // image_load v4, v[2:3], s[8:15] (unorm component 0)\n\
-         \x20   float v4 = source.read(coord).x;\n\
-         \x20   float v5 = v4; // v_mov_b32 v5, v4\n\
-         \x20   float v6 = v4; // v_mov_b32 v6, v4\n\
-         \x20   float v7 = v4; // v_mov_b32 v7, v4\n\
-         \x20   // image_store v[4:7], v[2:3], s[16:23] (dmask 0xf)\n\
-         \x20   destination.write(float4(v4, v5, v6, v7), coord);\n\
-         }\n",
-    ))
+    optimize_gta_image_copy(program).map(|optimized| optimized.msl)
 }
 
 /// Emits Metal Shading Language for a parsed program. The first genuine RDNA path supports the
@@ -387,8 +358,41 @@ mod tests {
         assert!(msl.contains("texture2d<float, access::write> destination [[texture(1)]]"));
         assert!(msl.contains("uint2 coord = uint2((s5 << 3) + gid.x, (s6 << 3) + gid.y);"));
         assert!(msl.contains("float v4 = source.read(coord).x;"));
-        assert!(msl.contains("destination.write(float4(v4, v5, v6, v7), coord);"));
+        assert!(msl.contains("destination.write(float4(v4), coord);"));
+        assert!(!msl.contains("v5") && !msl.contains("v6") && !msl.contains("v7"));
         assert_eq!(msl.matches('{').count(), msl.matches('}').count());
+    }
+
+    #[test]
+    fn optimizer_reports_real_decode_and_pass_metrics() {
+        let program = RdnaProgram::parse(&GTA_IMAGE_COPY_WORDS).expect("real image-copy words");
+        let optimized = optimize_gta_image_copy(&program).expect("optimized image copy");
+        assert_eq!(optimized.stats.decoded_instructions, 11);
+        assert_eq!(optimized.stats.emitted_instructions, 4);
+        assert_eq!(optimized.stats.moves_removed, 3);
+        assert_eq!(optimized.stats.waits_folded, 2);
+        assert_eq!(optimized.stats.coordinate_simplifications, 0);
+        assert_eq!(optimized.stats.instructions_removed, 5);
+        assert!(optimized.stats.passes.contains(&"dead_move_elimination"));
+        assert!(optimized
+            .stats
+            .passes
+            .contains(&"coordinate_simplification"));
+        assert!(!optimized.msl.contains("s_waitcnt"));
+    }
+
+    #[test]
+    fn optimizer_refuses_a_structurally_altered_operand_by_word_index() {
+        let mut words = GTA_IMAGE_COPY_WORDS;
+        words[3] = 0x0409_0605;
+        let program = RdnaProgram::parse(&words).expect("terminated program");
+        match optimize_gta_image_copy(&program) {
+            Err(TranslateError::Unsupported { index, word }) => {
+                assert_eq!(index, 3);
+                assert_eq!(word, 0x0409_0605);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

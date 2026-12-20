@@ -8,8 +8,8 @@ final class ConsoleEngineTests: XCTestCase {
         XCTAssertEqual(ConsoleEngine.forExecutable(.unreadable), .arcane)
     }
 
-    func testXboxImagesBelongToVortex() {
-        XCTAssertEqual(ConsoleEngine.forExecutable(.xbox), .vx)
+    func testXboxImagesUseTheNativeArcaneLauncher() {
+        XCTAssertEqual(ConsoleEngine.forExecutable(.xbox), .arcane)
     }
 
     func testTheNamesAreTheAbbreviationStyleUsedByTheOtherSystems() {

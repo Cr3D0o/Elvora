@@ -1,5 +1,11 @@
 # Elvora memory architecture review
 
+> **Update (2026-12-19):** the Metal resource layer and D3D12.X device path now exist and use a
+> soft GPU working-set budget with a bounded idle-resource cache. See
+> [`elvora-gpu-residency.md`](elvora-gpu-residency.md). Statements below about "no Metal device",
+> "no Metal resource layer" and "no GPU memory accounting" describe the 2026-12-01 review and are
+> retained as history; the guest-memory (`GuestSpace`/GDK heap) decisions remain current.
+
 Date: 2026-12-01. Scope: the launcher's Rust engine (`elvora-launcher/rust/engine`) and the Xbox runtime path. This review
 answers whether Elvora needs a new central memory manager. It does **not** claim a retail game
 boots. The retail Xbox image is present and was exercised read-only through CRT startup; no Metal
@@ -53,7 +59,7 @@ here without introducing a second memory model.
 | Medium | `Gdk::new` rounded a short heap up to one 64 KiB granularity, advertising memory that may not be mapped. | Fixed: round down; a too-short heap reports zero usable bytes and allocation fails with `OutOfMemory`. |
 | Low | The PS5 ELF loader and legacy Xbox mapper still own separate `GuestArena` instances rather than `GuestSpace`. | Accepted for now: they are not the Xbox runtime path and there is no game workload to validate a migration. This is the next incremental refactor if the PS5 path needs threads/allocation. |
 | Low | Every guest access takes the one `SharedSpace` mutex. This is a contention point for many guest threads. | Not changed: correctness first; no workload demonstrates a bottleneck. A sharded/per-region lock needs measurement and a much larger change. |
-| Low | No host memory-pressure monitor, title budget, GPU memory accounting or compression/swap strategy. | Not implemented: there is no Metal device or retail title to calibrate a budget; hardcoding a console budget on macOS would be unsafe. |
+| Low | No host memory-pressure monitor, title budget, GPU memory accounting or compression/swap strategy. | Partly addressed: on macOS, system memory-pressure `WARN`/`CRITICAL` events clear cached idle Metal resources through a libdispatch monitor. Live resources, general host allocations, a title budget and compression/swap remain outside that trim; no retail title was used to calibrate a budget. |
 
 ## Platform facts that constrain the design
 

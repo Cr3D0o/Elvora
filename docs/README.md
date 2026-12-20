@@ -6,6 +6,8 @@ covers the project overview and build steps.
 | Document | Contents |
 | --- | --- |
 | [elvora-xbox-runtime.md](elvora-xbox-runtime.md) | Xbox host mapper, x86-64 interpreter subset, GDK HLE modules, D3D12.X command lowering, Metal shader emission and the exact remaining gaps |
+| [elvora-custom-runtime.md](elvora-custom-runtime.md) | Custom runtime GPU page manager (64 KiB pages, buddy allocator, GPU VA aliasing, soft-budget logical residency) and RDNA decode-to-IR optimization passes with limits |
+| [elvora-gpu-residency.md](elvora-gpu-residency.md) | GPU working-set budget, soft cap overflow telemetry and bounded exact-match idle cache |
 | [xbox-import-dispatch.md](xbox-import-dispatch.md) | Import token → host handler pipeline, coverage matrix and dispatch invariants |
 | [xbox-support-dlls.md](xbox-support-dlls.md) | Support-DLL mapping, export-directory parsing, guest-export and dynamic resolution, measured import counts and limits |
 | [elvora-xbox-memory.md](elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory comparison, the implemented plan and the runtime boundary |
@@ -17,6 +19,7 @@ covers the project overview and build steps.
 | [rank6-performance-evidence.md](rank6-performance-evidence.md) | Rank 6 unified frame/pipeline/system evidence, A/B gates, JSON format, panel/CLI surfaces and the real menu example |
 | [vx-warmup-2026-12-07.md](vx-warmup-2026-12-07.md) | Rank 7 warm/prebuild guardrails: cache identity and fingerprints, scoped ledgers, locks, timeouts, failure recovery, commands and 8 GB limits |
 | [theme-system.md](theme-system.md) | Theme model, appearance recipes, gallery previews, Studio, presets, persistence and accessibility |
+| [astrix-rust-engine-2026-12-18.md](astrix-rust-engine-2026-12-18.md) | ASTRIX Vision moved to the native Rust Metal engine; C ABI boundary, removed Swift engine, defaults and verification |
 | [elvora-overhaul-scorecard-2026-12.md](elvora-overhaul-scorecard-2026-12.md) | Compatibility scorecard and the work still outstanding |
 | [victory-elvora-engineering-audit-2026-12-03.md](victory-elvora-engineering-audit-2026-12-03.md) | VIctory-macOS architecture and licensing audit, Elvora comparison, four-system map and the measured XMem/ASTRIX implementation |
 | [xbox-architecture-alignment-2026-12-03.md](xbox-architecture-alignment-2026-12-03.md) | VIctory source status after the takedown, exact loader/runtime/GPU comparison, process-wide TLS registry, host-execution decision, licensing and current blockers |

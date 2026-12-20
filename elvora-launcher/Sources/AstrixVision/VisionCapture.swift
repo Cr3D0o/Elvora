@@ -1,4 +1,5 @@
 import AppKit
+import CAstrix
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -269,30 +270,16 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
         stateLock.unlock()
     }
 
-    /// A bounded 32×18 luma comparison. Internal rather than private so the transition
-    /// thresholds can be checked without a display or ScreenCaptureKit permission.
+    /// A bounded 32×18 luma comparison owned by the Rust engine. Internal rather than private so
+    /// the transition thresholds can be checked without a display or ScreenCaptureKit permission.
     static func sceneFlags(previous: [Float], current: [Float]) -> (cut: Bool, duplicate: Bool) {
         guard previous.count == current.count, !previous.isEmpty else { return (false, false) }
-        var total: Float = 0
-        var changed = 0
-        for (old, new) in zip(previous, current) {
-            let difference = abs(old - new)
-            total += difference
-            if difference > 0.18 { changed += 1 }
+        let flags = previous.withUnsafeBufferPointer { old in
+            current.withUnsafeBufferPointer { new in
+                astrix_scene_flags(old.baseAddress, new.baseAddress, previous.count)
+            }
         }
-        let mean = total / Float(previous.count)
-        let fraction = Float(changed) / Float(previous.count)
-        // The 32×18 grid changes on fewer than half its cells across a slow UI transition even
-        // when large text and buttons move: the Account Picker → Legal Notices cut measured mean
-        // 0.175 and fraction 0.39. That is a real cut, not motion, and warping across it produced
-        // a ghosted generated frame. Treat it as one and pass the real current frame through.
-        // Fast camera pans also fail this check; that is deliberate, because a wrong warp is
-        // worse than one fewer generated frame.
-        let cut = mean > 0.20 || (mean > 0.12 && fraction > 0.35)
-        // A ScreenCaptureKit stream can repeat the same composited picture. Those are not source
-        // intervals; the pipeline must not call a duplicate an intermediate frame.
-        let duplicate = mean < 0.0008
-        return (cut, duplicate)
+        return (flags.cut, flags.duplicate)
     }
 
     // MARK: - Frames
@@ -351,8 +338,9 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
             onFrame?(frame)
         }
 
-        /// 32×18 samples of BT.709 luma from a BGRA buffer. This is a bounded heuristic for a
-        /// scene cut, not a motion estimate and never a substitute for a frame.
+        /// 32×18 samples of BT.709 luma from a BGRA buffer, sampled by the Rust engine. This is a
+        /// bounded heuristic for a scene cut, not a motion estimate and never a substitute for a
+        /// frame.
         private static func lumaSample(of pixels: CVPixelBuffer) -> [Float] {
             guard CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA else { return [] }
             guard CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess,
@@ -363,23 +351,13 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
             let height = CVPixelBufferGetHeight(pixels)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(pixels)
             guard width > 0, height > 0, bytesPerRow >= width * 4 else { return [] }
-            let columns = 32
-            let rows = 18
-            var result = [Float](repeating: 0, count: columns * rows)
-            let bytes = base.assumingMemoryBound(to: UInt8.self)
-            for row in 0..<rows {
-                let y = min(height - 1, (row * height + height / (rows * 2)) / rows)
-                let line = bytes.advanced(by: y * bytesPerRow)
-                for column in 0..<columns {
-                    let x = min(width - 1, (column * width + width / (columns * 2)) / columns)
-                    let pixel = line.advanced(by: x * 4)
-                    let b = Float(pixel[0]) / 255
-                    let g = Float(pixel[1]) / 255
-                    let r = Float(pixel[2]) / 255
-                    result[row * columns + column] = 0.0722 * b + 0.7152 * g + 0.2126 * r
-                }
+            var result = [Float](repeating: 0, count: 32 * 18)
+            let sampled = result.withUnsafeMutableBufferPointer { output -> Bool in
+                guard let destination = output.baseAddress else { return false }
+                return astrix_luma_sample(base.assumingMemoryBound(to: UInt8.self), width, height,
+                                          bytesPerRow, destination)
             }
-            return result
+            return sampled ? result : []
         }
 
     }

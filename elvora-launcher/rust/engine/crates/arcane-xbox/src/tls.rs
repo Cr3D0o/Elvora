@@ -859,13 +859,8 @@ mod tests {
             .expect("mapped slots");
         // The allocator rounds to a page, so a deliberately truncated view is constructed to prove
         // the registry itself refuses to write past the array it is given.
-        let short = Region {
-            label: "short slots".to_owned(),
-            start: mapped.start,
-            len: 16,
-            protection: Protection::ReadWrite,
-            kind: RegionKind::Tls,
-        };
+        let mut short = mapped.clone();
+        short.len = 16;
         assert!(registry
             .write_slots(&mut space, &short, &[block_a.clone(), block_b.clone()])
             .is_err());

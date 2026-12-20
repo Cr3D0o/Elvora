@@ -42,13 +42,15 @@ public enum ConsoleEngine: String, CaseIterable, Codable, Sendable, Identifiable
         }
     }
 
-    /// Xbox images use VORTEX (the `.vx` case). Every other recognised dump (ELF, SELF/container,
-    /// or unreadable) is a PlayStation dump and belongs to ARCANE.
+    /// Xbox images use the native ARCANE Rust launcher. The `.vx` case remains only as the legacy
+    /// VORTEX performance-evidence identity; it is no longer an Xbox Play route.
     public static func forExecutable(_ executable: Game.Executable) -> ConsoleEngine {
-        executable == .xbox ? .vx : .arcane
+        _ = executable
+        return .arcane
     }
 
     public static func forGame(_ game: Game) -> ConsoleEngine {
-        game.xbox == nil ? .arcane : .vx
+        _ = game
+        return .arcane
     }
 }

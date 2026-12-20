@@ -56,6 +56,8 @@ pub struct Region {
     pub len: u64,
     pub protection: Protection,
     pub kind: RegionKind,
+    /// True for a virtual reservation whose host pages become committed on first access.
+    pub lazy: bool,
 }
 
 impl Region {
@@ -142,6 +144,15 @@ pub struct GuestSpace {
     arena: GuestArena,
     base: u64,
     len: u64,
+    host_page: u64,
+    host_shift: u32,
+    /// Coarse extent of all lazy regions; most guest accesses lie outside it and skip the
+    /// lazy-page check entirely.
+    lazy_start: u64,
+    lazy_end: u64,
+    /// One bit per host page in the reservation: set while a lazy region page still needs
+    /// committing. Allocated only when the first lazy region exists.
+    lazy_pending: Vec<u64>,
     regions: Vec<Region>,
     free: Vec<FreeRun>,
     conflicts: Vec<SharedPage>,
@@ -182,10 +193,17 @@ impl GuestSpace {
             )
         })?)?;
         let len = arena.len() as u64;
+        let host_page = arena.page_size() as u64;
+        let host_shift = host_page.trailing_zeros();
         Ok(Self {
             arena,
             base,
             len,
+            host_page,
+            host_shift,
+            lazy_start: u64::MAX,
+            lazy_end: 0,
+            lazy_pending: Vec::new(),
             regions: Vec::new(),
             free: vec![FreeRun { start: base, len }],
             conflicts: Vec::new(),
@@ -251,65 +269,53 @@ impl GuestSpace {
         label: &str,
         bytes: Option<&[u8]>,
     ) -> Result<Region, SpaceError> {
-        let len = align_up(len, GUEST_PAGE).ok_or(SpaceError::TooLarge)?;
+        self.map_inner(start, len, protection, kind, label, bytes, false)
+    }
+
+    /// Allocates a fresh guest range whose host pages are committed on first access.
+    ///
+    /// The guest-visible region has `protection` immediately, but the host mapping stays
+    /// uncommitted until a read, fetch or write touches a host page. This is used for large
+    /// virtual reservations (GPU windows) that are mostly empty. Alignment and length are
+    /// rounded to host pages so a lazy host page is never shared with a neighbour.
+    pub fn allocate_lazy(
+        &mut self,
+        len: u64,
+        align: u64,
+        protection: Protection,
+        kind: RegionKind,
+        label: &str,
+    ) -> Result<Region, SpaceError> {
+        let host = self.host_page;
+        let align = if align == 0 { host } else { align };
+        if !align.is_power_of_two() {
+            return Err(SpaceError::TooLarge);
+        }
+        self.allocate_lazy_aligned(len, align.max(host), protection, kind, label)
+    }
+
+    fn allocate_lazy_aligned(
+        &mut self,
+        len: u64,
+        align: u64,
+        protection: Protection,
+        kind: RegionKind,
+        label: &str,
+    ) -> Result<Region, SpaceError> {
+        let host = self.host_page;
+        let len = align_up(len, host).ok_or(SpaceError::TooLarge)?;
         if len == 0 {
             return Err(SpaceError::TooLarge);
         }
-        let end = start.checked_add(len).ok_or(SpaceError::TooLarge)?;
-        if start < self.base || end > self.end() {
-            return Err(SpaceError::OutOfRange);
-        }
-        if self
-            .regions
+        let start = self
+            .free
             .iter()
-            .any(|region| start < region.end() && region.start < end)
-        {
-            return Err(SpaceError::Overlap);
-        }
-        if let Some(bytes) = bytes {
-            if bytes.len() as u64 > len {
-                return Err(SpaceError::TooLarge);
-            }
-        }
-        let previous_free = self.free.clone();
-        if let Err(error) = self.take_free(start, len) {
-            self.free = previous_free;
-            return Err(error);
-        }
-        let region = Region {
-            label: label.to_owned(),
-            start,
-            len,
-            protection,
-            kind,
-        };
-        // Bump before the first guest-visible mutation. If the host refuses a page and the
-        // rollback is partial, the epoch must already be ahead of every cached window.
-        self.bump_epoch();
-        self.regions.push(region.clone());
-        self.regions.sort_by_key(|region| region.start);
-        // The bytes are installed while the range is writable; the region's own protection is
-        // applied afterwards, so a read-only or executable mapping still receives its contents.
-        // A host refusal must not leave a region that is mapped in bookkeeping but not in the
-        // host, so every step after `take_free` is rolled back on error.
-        let installed = (|| -> Result<(), SpaceError> {
-            self.apply_protections(start, end, Some(Protection::ReadWrite))?;
-            if let Some(bytes) = bytes {
-                self.arena
-                    .write(offset_of(self.base, start)?, bytes.len())?
-                    .copy_from_slice(bytes);
-            }
-            self.apply_protections(start, end, None)
-        })();
-        if let Err(error) = installed {
-            self.regions.retain(|mapped| mapped.start != start);
-            self.free = previous_free;
-            // Restore the pages that still belong to neighbours after the partially applied
-            // mapping; a best-effort restore is better than leaving a writable code page.
-            let _ = self.apply_protections(start, end, None);
-            return Err(error);
-        }
-        Ok(region)
+            .find_map(|run| {
+                let start = align_up(run.start, align)?;
+                (start.checked_add(len)? <= run.start + run.len).then_some(start)
+            })
+            .ok_or(SpaceError::OutOfMemory)?;
+        self.map_inner(start, len, protection, kind, label, None, true)
     }
 
     /// Allocates a fresh guest range, first fit, with `align` (default: guest page).
@@ -340,6 +346,107 @@ impl GuestSpace {
         self.map(start, len, protection, kind, label, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn map_inner(
+        &mut self,
+        start: u64,
+        len: u64,
+        protection: Protection,
+        kind: RegionKind,
+        label: &str,
+        bytes: Option<&[u8]>,
+        lazy: bool,
+    ) -> Result<Region, SpaceError> {
+        let page = if lazy { self.host_page } else { GUEST_PAGE };
+        let len = align_up(len, page).ok_or(SpaceError::TooLarge)?;
+        if len == 0 {
+            return Err(SpaceError::TooLarge);
+        }
+        let end = start.checked_add(len).ok_or(SpaceError::TooLarge)?;
+        if start < self.base || end > self.end() {
+            return Err(SpaceError::OutOfRange);
+        }
+        if lazy
+            && (!(start - self.base).is_multiple_of(self.host_page)
+                || !len.is_multiple_of(self.host_page))
+        {
+            return Err(SpaceError::TooLarge);
+        }
+        if self
+            .regions
+            .iter()
+            .any(|region| start < region.end() && region.start < end)
+        {
+            return Err(SpaceError::Overlap);
+        }
+        if let Some(bytes) = bytes {
+            if lazy {
+                return Err(SpaceError::TooLarge);
+            }
+            if bytes.len() as u64 > len {
+                return Err(SpaceError::TooLarge);
+            }
+        }
+        if lazy && self.lazy_pending.is_empty() {
+            let pages =
+                usize::try_from(self.len >> self.host_shift).map_err(|_| SpaceError::TooLarge)?;
+            let words = pages.div_ceil(64);
+            let mut bits = Vec::new();
+            bits.try_reserve_exact(words)
+                .map_err(|_| SpaceError::OutOfMemory)?;
+            bits.resize(words, 0_u64);
+            self.lazy_pending = bits;
+        }
+        let previous_free = self.free.clone();
+        if let Err(error) = self.take_free(start, len) {
+            self.free = previous_free;
+            return Err(error);
+        }
+        let region = Region {
+            label: label.to_owned(),
+            start,
+            len,
+            protection,
+            kind,
+            lazy,
+        };
+        // Bump before the first guest-visible mutation. If the host refuses a page and the
+        // rollback is partial, the epoch must already be ahead of every cached window.
+        self.bump_epoch();
+        self.regions.push(region.clone());
+        self.regions.sort_by_key(|region| region.start);
+        if lazy {
+            self.lazy_start = self.lazy_start.min(region.start);
+            self.lazy_end = self.lazy_end.max(region.end());
+            let first = ((region.start - self.base) >> self.host_shift) as usize;
+            let last = ((region.end() - 1 - self.base) >> self.host_shift) as usize;
+            set_bits(&mut self.lazy_pending, first, last);
+            return Ok(region);
+        }
+        // The bytes are installed while the range is writable; the region's own protection is
+        // applied afterwards, so a read-only or executable mapping still receives its contents.
+        // A host refusal must not leave a region that is mapped in bookkeeping but not in the
+        // host, so every step after `take_free` is rolled back on error.
+        let installed = (|| -> Result<(), SpaceError> {
+            self.apply_protections(start, end, Some(Protection::ReadWrite))?;
+            if let Some(bytes) = bytes {
+                self.arena
+                    .write(offset_of(self.base, start)?, bytes.len())?
+                    .copy_from_slice(bytes);
+            }
+            self.apply_protections(start, end, None)
+        })();
+        if let Err(error) = installed {
+            self.regions.retain(|mapped| mapped.start != start);
+            self.free = previous_free;
+            // Restore the pages that still belong to neighbours after the partially applied
+            // mapping; a best-effort restore is better than leaving a writable code page.
+            let _ = self.apply_protections(start, end, None);
+            return Err(error);
+        }
+        Ok(region)
+    }
+
     /// Unmaps the region that starts at `start` and returns its pages to the allocator.
     pub fn unmap(&mut self, start: u64) -> Result<Region, SpaceError> {
         let index = self
@@ -351,7 +458,11 @@ impl GuestSpace {
         // Bump before touching the mapping, so a failed host decommit cannot leave a cached
         // window ahead of the rollback.
         self.bump_epoch();
+        let previous_lazy = (self.lazy_start, self.lazy_end);
         let region = self.regions.remove(index);
+        if region.lazy {
+            self.recompute_lazy_bounds();
+        }
         self.free.push(FreeRun {
             start: region.start,
             len: region.len,
@@ -364,8 +475,17 @@ impl GuestSpace {
             self.free = previous_free;
             self.regions.push(region.clone());
             self.regions.sort_by_key(|region| region.start);
+            (self.lazy_start, self.lazy_end) = previous_lazy;
             let _ = self.apply_protections(region.start, region.end(), None);
             return Err(error);
+        }
+        if region.lazy {
+            let first = ((region.start - self.base) >> self.host_shift) as usize;
+            let last = ((region.end() - 1 - self.base) >> self.host_shift) as usize;
+            clear_bits(&mut self.lazy_pending, first, last);
+            if self.lazy_start == u64::MAX {
+                self.lazy_pending = Vec::new();
+            }
         }
         Ok(region)
     }
@@ -405,11 +525,31 @@ impl GuestSpace {
         for index in &targets {
             self.regions[*index].protection = protection;
         }
-        if let Err(error) = self.apply_protections(start, end, None) {
+        // Lazy regions change only the host pages they already materialized. Their untouched
+        // pages stay uncommitted and will use the new protection when first touched.
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(targets.len());
+        for index in &targets {
+            let region = &self.regions[*index];
+            if region.lazy {
+                let offset = offset_of(self.base, region.start)?;
+                let len = usize::try_from(region.len).map_err(|_| SpaceError::TooLarge)?;
+                for (chunk_start, chunk_end) in self.arena.committed_ranges_in(offset, len) {
+                    ranges.push((self.base + chunk_start as u64, self.base + chunk_end as u64));
+                }
+            } else {
+                ranges.push((region.start, region.end()));
+            }
+        }
+        let applied = ranges.iter().try_for_each(|(range_start, range_end)| {
+            self.apply_protections(*range_start, *range_end, None)
+        });
+        if let Err(error) = applied {
             for (index, old) in targets.iter().zip(previous) {
                 self.regions[*index].protection = old;
             }
-            let _ = self.apply_protections(start, end, None);
+            for (range_start, range_end) in &ranges {
+                let _ = self.apply_protections(*range_start, *range_end, None);
+            }
             return Err(error);
         }
         Ok(())
@@ -441,8 +581,10 @@ impl GuestSpace {
     }
 
     /// Reads guest memory, enforcing every region the range touches.
-    pub fn read(&self, address: u64, len: usize) -> Result<&[u8], SpaceError> {
-        self.check(address, len as u64, Protection::Read)?;
+    pub fn read(&mut self, address: u64, len: usize) -> Result<&[u8], SpaceError> {
+        let length = len as u64;
+        self.check(address, length, Protection::Read)?;
+        self.materialize_lazy(address, length)?;
         self.arena
             .read(offset_of(self.base, address)?, len)
             .map_err(Into::into)
@@ -451,8 +593,10 @@ impl GuestSpace {
     /// Reads instruction bytes from an executable region. This is deliberately separate from
     /// [`Self::read`]: heap, stack and data regions are readable but must not become code merely
     /// because the interpreter can fetch bytes through the same host mapping.
-    pub fn fetch(&self, address: u64, len: usize) -> Result<&[u8], SpaceError> {
-        self.check(address, len as u64, Protection::ReadExecute)?;
+    pub fn fetch(&mut self, address: u64, len: usize) -> Result<&[u8], SpaceError> {
+        let length = len as u64;
+        self.check(address, length, Protection::ReadExecute)?;
+        self.materialize_lazy(address, length)?;
         self.arena
             .read(offset_of(self.base, address)?, len)
             .map_err(Into::into)
@@ -460,7 +604,9 @@ impl GuestSpace {
 
     /// Writes guest memory, enforcing every region the range touches.
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), SpaceError> {
-        self.check(address, bytes.len() as u64, Protection::ReadWrite)?;
+        let length = bytes.len() as u64;
+        self.check(address, length, Protection::ReadWrite)?;
+        self.materialize_lazy(address, length)?;
         self.arena
             .write(offset_of(self.base, address)?, bytes.len())?
             .copy_from_slice(bytes);
@@ -468,6 +614,54 @@ impl GuestSpace {
         // aliases and mixed-protection host pages make that unsafe. Invalidate on every
         // successful write; the fetch window is only an optimisation, never a coherence claim.
         self.bump_epoch();
+        Ok(())
+    }
+
+    /// Fast path: skip the lazy check unless the access can overlap a lazy window.
+    #[inline]
+    fn materialize_lazy(&mut self, address: u64, len: u64) -> Result<(), SpaceError> {
+        if len == 0
+            || self.lazy_pending.is_empty()
+            || address >= self.lazy_end
+            || address.saturating_add(len) <= self.lazy_start
+        {
+            return Ok(());
+        }
+        let end = address.checked_add(len).ok_or(SpaceError::TooLarge)?;
+        let first = ((address - self.base) >> self.host_shift) as usize;
+        let last = ((end - 1 - self.base) >> self.host_shift) as usize;
+        if !any_bit(&self.lazy_pending, first, last) {
+            return Ok(());
+        }
+        self.materialize(address, end)
+    }
+
+    /// Keeps the coarse lazy extent tight after a lazy window is unmapped.
+    fn recompute_lazy_bounds(&mut self) {
+        let mut start = u64::MAX;
+        let mut end = 0_u64;
+        for region in &self.regions {
+            if region.lazy {
+                start = start.min(region.start);
+                end = end.max(region.end());
+            }
+        }
+        self.lazy_start = start;
+        self.lazy_end = end;
+    }
+
+    /// Commits the host pages that cover a first access to a lazy region.
+    fn materialize(&mut self, start: u64, end: u64) -> Result<(), SpaceError> {
+        let host = self.host_page;
+        let first = self.base + ((start - self.base) & !(host - 1));
+        let last = self.base + align_up(end - self.base, host).ok_or(SpaceError::TooLarge)?;
+        if first >= last {
+            return Ok(());
+        }
+        self.apply_protections(first, last, None)?;
+        let first_page = ((first - self.base) >> self.host_shift) as usize;
+        let last_page = ((last - 1 - self.base) >> self.host_shift) as usize;
+        clear_bits(&mut self.lazy_pending, first_page, last_page);
         Ok(())
     }
 
@@ -481,12 +675,12 @@ impl GuestSpace {
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
-    pub fn read_u32(&self, address: u64) -> Result<u32, SpaceError> {
+    pub fn read_u32(&mut self, address: u64) -> Result<u32, SpaceError> {
         let bytes = self.read(address, 4)?;
         Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
     }
 
-    pub fn read_u64(&self, address: u64) -> Result<u64, SpaceError> {
+    pub fn read_u64(&mut self, address: u64) -> Result<u64, SpaceError> {
         let bytes = self.read(address, 8)?;
         Ok(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
     }
@@ -536,20 +730,24 @@ impl GuestSpace {
                 .collect();
             if overlapping.is_empty() {
                 // Nothing there any more: return the whole hole to the reservation in one call.
-                let mut run_end = page_end;
-                while run_end < last {
-                    let next_end = (run_end + host).min(self.end());
-                    if self
-                        .regions
-                        .iter()
-                        .any(|region| region.start < next_end && region.end() > run_end)
-                    {
-                        break;
-                    }
-                    run_end = next_end;
-                }
+                // Regions are sorted, so the next region start bounds the hole directly instead of
+                // scanning every host page (a busy 16 GiB virtual window has a million host
+                // pages on Apple silicon).
+                let next_index = self
+                    .regions
+                    .partition_point(|region| region.start < page_end);
+                let next_start = self
+                    .regions
+                    .get(next_index)
+                    .map(|region| region.start)
+                    .unwrap_or_else(|| self.end());
+                let next_page = self.base + ((next_start - self.base) & !(host - 1));
+                let run_end = next_page.max(page_end).min(last);
                 let offset = offset_of(self.base, page)?;
-                self.arena.decommit(offset, (run_end - page) as usize)?;
+                let len = (run_end - page) as usize;
+                if self.arena.has_committed_in(offset, len) {
+                    self.arena.decommit(offset, len)?;
+                }
                 page = run_end;
                 continue;
             }
@@ -730,6 +928,61 @@ fn offset_of(base: u64, address: u64) -> Result<usize, SpaceError> {
         .map_err(|_| SpaceError::TooLarge)
 }
 
+/// The mask of bits in `word` that fall inside the inclusive page range `first..=last`.
+#[inline]
+fn bit_range_mask(word: usize, first: usize, last: usize) -> u64 {
+    let first_word = first / 64;
+    let last_word = last / 64;
+    let low = if word == first_word { first % 64 } else { 0 };
+    let high = if word == last_word { last % 64 } else { 63 };
+    let high_mask = if high == 63 {
+        u64::MAX
+    } else {
+        (1_u64 << (high + 1)) - 1
+    };
+    high_mask & (u64::MAX << low)
+}
+
+/// Tests whether any bit in the inclusive page range is set.
+#[inline]
+fn any_bit(bits: &[u64], first: usize, last: usize) -> bool {
+    let first_word = first / 64;
+    let last_word = last / 64;
+    if last_word >= bits.len() {
+        return false;
+    }
+    for (offset, word) in bits[first_word..=last_word].iter().enumerate() {
+        if word & bit_range_mask(first_word + offset, first, last) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sets every bit in the inclusive page range.
+fn set_bits(bits: &mut [u64], first: usize, last: usize) {
+    let first_word = first / 64;
+    let last_word = last / 64;
+    if last_word >= bits.len() {
+        return;
+    }
+    for (offset, word) in bits[first_word..=last_word].iter_mut().enumerate() {
+        *word |= bit_range_mask(first_word + offset, first, last);
+    }
+}
+
+/// Clears every bit in the inclusive page range.
+fn clear_bits(bits: &mut [u64], first: usize, last: usize) {
+    let first_word = first / 64;
+    let last_word = last / 64;
+    if last_word >= bits.len() {
+        return;
+    }
+    for (offset, word) in bits[first_word..=last_word].iter_mut().enumerate() {
+        *word &= !bit_range_mask(first_word + offset, first, last);
+    }
+}
+
 fn align_up(value: u64, align: u64) -> Option<u64> {
     if align == 0 {
         return None;
@@ -758,6 +1011,12 @@ pub struct SharedSpace(pub Mutex<GuestSpace>);
 impl SharedSpace {
     pub fn new(space: GuestSpace) -> Self {
         Self(Mutex::new(space))
+    }
+
+    /// Clones the executable-memory revision handle so an interpreter can check for code writes
+    /// without taking the guest-space mutex on every instruction.
+    pub fn epoch_handle(&self) -> Option<Arc<AtomicU64>> {
+        self.with(|space| space.epoch_handle()).ok()
     }
 
     /// Runs `body` with the space locked. A poisoned lock is a fatal engine bug, so it is
@@ -1270,6 +1529,154 @@ mod tests {
                 None
             ),
             Err(SpaceError::Overlap)
+        ));
+    }
+
+    #[test]
+    fn lazy_allocation_commits_only_touched_host_pages() {
+        let mut space = space();
+        let host = space.host_page_size() as u64;
+        let region = space
+            .allocate_lazy(
+                0x2_0000,
+                0x1_0000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "lazy gpu",
+            )
+            .expect("lazy allocate");
+        assert!(region.lazy);
+        assert_eq!(region.start % 0x1_0000, 0, "keeps the requested alignment");
+        assert_eq!(space.stats().committed_bytes, 0);
+
+        assert_eq!(space.read(region.start, 16).expect("zero read"), [0_u8; 16]);
+        assert_eq!(space.stats().committed_bytes, host as usize);
+
+        space
+            .write(region.start + host, b"gpu")
+            .expect("second page");
+        assert_eq!(
+            space.read(region.start + host, 3).expect("read back"),
+            b"gpu"
+        );
+        assert_eq!(space.stats().committed_bytes, (host * 2) as usize);
+
+        // The untouched tail reads as zero and commits only its own host page.
+        let tail = region.end() - 4;
+        assert_eq!(space.read(tail, 4).expect("tail read"), [0_u8; 4]);
+        assert_eq!(space.stats().committed_bytes, (host * 3) as usize);
+        assert_eq!(space.regions()[0].len, 0x2_0000);
+    }
+
+    #[test]
+    fn lazy_write_is_zeroed_initially_and_unmap_reclaims_pages() {
+        let mut space = space();
+        let host = space.host_page_size() as u64;
+        let region = space
+            .allocate_lazy(
+                0x1_0000,
+                0x1_0000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "lazy gpu",
+            )
+            .expect("lazy allocate");
+        space.write(region.start, b"first").expect("write");
+        space.write(region.start + 4, b"x").expect("overwrite");
+        assert_eq!(space.read(region.start, 5).expect("read"), b"firsx");
+        assert!(space.stats().committed_bytes as u64 >= host);
+
+        let freed = space.unmap(region.start).expect("unmap");
+        assert!(freed.lazy);
+        assert_eq!(space.stats().committed_bytes, 0);
+        assert_eq!(space.diagnostics().free_bytes, space.len());
+
+        let reused = space
+            .allocate(
+                0x1_0000,
+                0x1_0000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "reused",
+            )
+            .expect("reuse");
+        assert_eq!(reused.start, BASE);
+        assert_eq!(
+            space.read(reused.start, 5).expect("zeroed reuse"),
+            [0_u8; 5]
+        );
+    }
+
+    #[test]
+    fn protecting_a_lazy_window_never_commits_its_untouched_tail() {
+        let mut space = space();
+        let host = space.host_page_size() as u64;
+        let region = space
+            .allocate_lazy(
+                0x2_0000,
+                0x1_0000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "lazy gpu",
+            )
+            .expect("lazy allocate");
+        space
+            .write(region.start, b"ready")
+            .expect("materialize one page");
+        space
+            .protect(region.start, region.len, Protection::ReadWrite)
+            .expect("same protection is a no-op");
+        assert_eq!(space.stats().committed_bytes, host as usize);
+        space
+            .protect(region.start, region.len, Protection::Read)
+            .expect("lazy protection change");
+        assert_eq!(space.stats().committed_bytes, host as usize);
+        assert_eq!(space.stats().writable_bytes, 0);
+        assert_eq!(space.read(region.start, 5).expect("read"), b"ready");
+        assert!(matches!(
+            space.write(region.start, b"no"),
+            Err(SpaceError::NotWritable)
+        ));
+        // The untouched tail remains zero and commits only when first read.
+        assert_eq!(space.read(region.end() - 4, 4).expect("tail"), [0_u8; 4]);
+        assert_eq!(space.stats().committed_bytes, (host * 2) as usize);
+    }
+
+    #[test]
+    fn unmapping_a_lazy_window_clears_its_pending_bits() {
+        let mut space = space();
+        assert!(space.lazy_pending.is_empty());
+        let region = space
+            .allocate_lazy(
+                0x1_0000,
+                0x1_0000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "lazy gpu",
+            )
+            .expect("lazy allocate");
+        assert!(!space.lazy_pending.is_empty());
+        assert!(space.lazy_pending.iter().any(|word| *word != 0));
+        space.write(region.start, b"x").expect("write");
+        space.unmap(region.start).expect("unmap");
+        assert!(space.lazy_pending.is_empty());
+        assert_eq!(space.lazy_pending.capacity(), 0);
+        assert_eq!(space.lazy_start, u64::MAX);
+        assert_eq!(space.lazy_end, 0);
+    }
+
+    #[test]
+    fn lazy_allocation_requires_power_of_two_alignment() {
+        let mut space = space();
+        assert!(matches!(
+            space.allocate_lazy(
+                0x1000,
+                0x3000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "bad"
+            ),
+            Err(SpaceError::TooLarge)
         ));
     }
 }

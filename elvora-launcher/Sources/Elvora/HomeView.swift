@@ -732,12 +732,6 @@ struct HeroInfo: View {
             }
             .glassGroup(look, spacing: 12 * scale)
             .animation(Motion.layout, value: state)
-            // The Xbox picker says how much selected pipeline work is still measured as left:
-            // driver-cache shader warm and the exact-manifest host pipeline prebuild.
-            if game.xbox != nil, let progress = model.vxPreparationProgress(for: game.id) {
-                VXPreparationCard(progress: progress, accent: model.accent)
-                    .transition(.opacity)
-            }
             if tokens.showMetadata {
                 HStack(spacing: 14 * scale * tokens.spacing) {
                     InfoCard(title: T.text(.status), symbol: "circle.dashed") { StateLabel(state: state, game: game) }
@@ -755,16 +749,6 @@ struct HeroInfo: View {
         }
         .onAppear {
             model.measureSelected()
-            if game.xbox != nil {
-                model.refreshVXPreparationProgress(for: game)
-                if model.xboxVXReadinessGameID != game.id { model.refreshVXReadiness(game) }
-            }
-        }
-        .onChange(of: game.id) { _, _ in
-            if game.xbox != nil {
-                model.refreshVXPreparationProgress(for: game)
-                if model.xboxVXReadinessGameID != game.id { model.refreshVXReadiness(game) }
-            }
         }
     }
 
@@ -789,14 +773,14 @@ struct HeroInfo: View {
         switch state {
         case .installed: return game.executable == .native || ConsoleEngine.forGame(game) != .arcane ? T.text(.play) : T.text(.playArcane)
         case .xbox:
-            if let victory = model.xboxVX, victory.gameID == game.id, victory.isLive {
-                switch victory.phase {
-                case .starting: return T.text(.xboxPlayStarting)
-                case .stopping: return T.text(.xboxPlayStopping)
-                default: return T.text(.xboxPlayRunning)
+            if let native = model.xboxNative, native.gameID == game.id, native.isLive {
+                switch native.phase {
+                case .starting: return T.text(.xboxPlayNativeStarting)
+                case .stopping: return T.text(.xboxPlayNativeStopping)
+                default: return T.text(.xboxPlayNativeRunning)
                 }
             }
-            return T.text(.xboxPlayVX)
+            return T.text(.xboxPlayNative)
         case .locked, .unreadable: return T.text(.unlock)
         case .failed: return T.text(.retry)
         case .installing, .queued: return T.text(.cancel)

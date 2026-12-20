@@ -242,6 +242,122 @@ final class ArcanePlayTests: XCTestCase {
         XCTAssertTrue(report.summary.contains("no frame presented"))
     }
 
+    func testNativePlayExceptionAllowsExecutedPartialReportWithoutPromotingCompatibility() {
+        let report = ArcanePlay.parse(allReady(overrides: ["H": "PARTIAL", "K": "STOPPED"]), executed: true)
+        XCTAssertEqual(report.status, .partiallySupported)
+        XCTAssertFalse(report.isPlayable)
+        XCTAssertTrue(ArcanePlay.allowsNativeLaunchWithoutFullCompatibility)
+        XCTAssertTrue(ArcanePlay.nativeLaunchExceptionAllows(report))
+        XCTAssertFalse(ArcanePlay.nativeLaunchExceptionAllows(ArcanePlay.parse(blocked)))
+    }
+
+    func testPlayStartsAResumableSessionAndStopsOnStandardInput() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let title = root.appendingPathComponent("game.exe")
+        try Data("MZ".utf8).write(to: title)
+        let engine = root.appendingPathComponent("arcane")
+        let script = """
+        #!/bin/sh
+        if [ "$1" != "xbox-start" ]; then
+            echo "wrong command: $1" >&2
+            exit 9
+        fi
+        if [ "$2" != "\(title.path)" ] || [ "$3" != "--execute" ] || [ "$4" != "12345" ] || [ "$5" != "--session" ]; then
+            echo "wrong arguments: $*" >&2
+            exit 10
+        fi
+        echo "session: ready — fixture ready"
+        echo "session: slice 1 instructions=12345 total_instructions=12345 rip=0x140001000"
+        IFS= read -r line
+        if [ "$line" != "stop" ]; then
+            echo "wrong stop command: $line" >&2
+            exit 11
+        fi
+        echo "F ENTRY: PARTIAL — executed 12345 instruction(s), imports_resolved=false, unresolved=493"
+        echo "H GFX: BLOCKED — no frame; 0 frame(s)"
+        echo "J RENDER: BLOCKED — 0 frame(s)"
+        echo "K START: STOPPED — native session stopped by request after 12345 instruction(s); no sustained startup; 0 frame(s)"
+        echo "frame: none — this session presented no frame"
+        """
+        try script.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let run = ArcanePlay.Run()
+        let output = ArcaneOutputBox()
+        let stopOnce = ArcaneStopOnce()
+        let report = try ArcanePlay.play(title: title, engine: engine, instructions: 12_345,
+                                         timeout: 5, run: run) { chunk in
+            output.add(chunk)
+            if stopOnce.stopOnReady(chunk) { run.requestStop() }
+        }
+        XCTAssertTrue(report.executed)
+        XCTAssertFalse(report.isPlayable)
+        XCTAssertEqual(report.status, .unsupported)
+        XCTAssertEqual(report.stage("K")?.state, "STOPPED")
+        XCTAssertTrue(report.summary.contains("K START: STOPPED"))
+        XCTAssertTrue(output.value.contains("session: ready"))
+        XCTAssertTrue(output.value.contains("session: slice 1"))
+        XCTAssertTrue(report.output.contains("frame: none"))
+    }
+
+    func testStopKeepsTheExactReportWhenASliceTakesLongerThanThreeSeconds() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let title = root.appendingPathComponent("game.exe")
+        try Data("MZ".utf8).write(to: title)
+        let engine = root.appendingPathComponent("arcane")
+        let script = """
+        #!/bin/sh
+        if [ "$1" != "xbox-start" ] || [ "$3" != "--execute" ] || [ "$5" != "--session" ]; then
+            echo "wrong arguments: $*" >&2
+            exit 10
+        fi
+        echo "session: ready — slow fixture"
+        echo "session: slice 1 instructions=12345 total_instructions=12345 rip=0x140001000"
+        IFS= read -r line
+        if [ "$line" != "stop" ]; then
+            echo "wrong stop command: $line" >&2
+            exit 11
+        fi
+        sleep 3.4
+        echo "F ENTRY: PARTIAL — executed 12345 instruction(s), imports_resolved=false, unresolved=493"
+        echo "H GFX: BLOCKED — no frame; 0 frame(s)"
+        echo "J RENDER: BLOCKED — 0 frame(s)"
+        echo "K START: STOPPED — native session stopped by request after 12345 instruction(s); no sustained startup; 0 frame(s)"
+        echo "session: ended — slices=1 instructions=12345 stopped_by_request=true"
+        echo "frame: none — this session presented no frame"
+        """
+        try script.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let run = ArcanePlay.Run()
+        let output = ArcaneOutputBox()
+        let stopOnce = ArcaneStopOnce()
+        let report = try ArcanePlay.play(title: title, engine: engine, instructions: 12_345,
+                                         timeout: 8, run: run) { chunk in
+            output.add(chunk)
+            if stopOnce.stopOnReady(chunk) { run.requestStop() }
+        }
+        XCTAssertTrue(report.executed)
+        XCTAssertEqual(report.stage("K")?.state, "STOPPED")
+        XCTAssertTrue(report.summary.contains("K START: STOPPED"))
+        XCTAssertTrue(output.value.contains("session: ended"))
+        XCTAssertTrue(output.value.contains("frame: none"))
+    }
+
+    func testPlayNeedsAPositiveBudget() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let title = root.appendingPathComponent("game.exe")
+        try Data("MZ".utf8).write(to: title)
+        XCTAssertThrowsError(try ArcanePlay.play(title: title,
+                                                 engine: root.appendingPathComponent("missing-arcane"),
+                                                 instructions: 0, timeout: 1)) { error in
+            XCTAssertEqual((error as? ArcanePlay.Failure)?.title, "ARCANE start needs an instruction budget")
+        }
+    }
+
     func testStartNeedsAPositiveBudget() throws {
         let root = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -367,5 +483,34 @@ final class ArcanePlayTests: XCTestCase {
         try script.write(to: engine, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
         return Fixture(root: root, title: title, engine: engine)
+    }
+}
+
+/// Collects streamed session lines across the callback boundary.
+private final class ArcaneOutputBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text = ""
+    func add(_ chunk: String) {
+        lock.lock()
+        text += chunk
+        lock.unlock()
+    }
+    var value: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return text
+    }
+}
+
+/// Sends one stop request when the session reports ready.
+private final class ArcaneStopOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    func stopOnReady(_ text: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, text.contains("session: ready") else { return false }
+        stopped = true
+        return true
     }
 }

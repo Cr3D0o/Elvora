@@ -143,14 +143,16 @@ protections are enforced by the arena rather than assumed.
 | Module | Implemented | Deliberately not implemented |
 | --- | --- | --- |
 | `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
-| `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics; default `XMemAlloc`/`XMemFree` are explicit zero-attribute partials | physical-page, GPU-memory, hooks, tools-memory and title-budget APIs |
-| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; genuine Metal-backed device, buffers/textures, DIRECT/COMPUTE/COPY command queues, and `MTLSharedEvent`-backed fences with queue signal/wait and guest event notification; unsupported graphics exports return a structured refusal | command-list execution, swap chains, root signatures |
+| `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics; `XMemAllocatePhysicalPages`/`XMemFreePhysicalPages` sections with real 64 KiB guest backing and frame numbers; default `XMemAlloc`/`XMemFree` are explicit zero-attribute partials | guest mapping/aliasing of physical pages (`XMemMapPhysicalPages`, `XMemTransferMemory`), GPU-memory and hooks, tools-memory and title-budget APIs |
+| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; genuine Metal-backed device, buffers/textures, DIRECT/COMPUTE/COPY command queues, and `MTLSharedEvent`-backed fences with queue signal/wait and guest event notification; a soft working-set budget from Metal's recommended working-set size with a bounded exact-match LRU cache of drained, unmapped resources, and macOS system memory-pressure handling that clears that idle cache on `WARN`/`CRITICAL`; unsupported graphics exports return a structured refusal | command-list execution, swap chains, root signatures, VRAM/host spill |
 
 `xgameruntime.dll` also implements the six API-impl resolver exports, an `XThreadingImpl` COM
 object and the task-queue lifecycle; `XNetworkingImpl` is refused with the documented
-`0x80070032`. Of the title's twelve `xmem.dll` imports, `XMemVirtualAlloc` is complete and four
-default XMem entries are explicit partials; the physical-page and tools-memory exports are
-unresolved.
+`0x80070032`. `XMemVirtualAlloc` is complete; default `XMemAlloc`/`XMemFree` are explicit
+zero-attribute partials. `XMemAllocatePhysicalPages`/`XMemFreePhysicalPages` are partial with
+real 64 KiB guest backing and frame numbers, while `XMemMapPhysicalPages`, `XMemTransferMemory`
+and tools-memory exports remain unresolved. The separate GPU-side `custom_runtime::GpuPageManager`
+does not change these guest mappings (see [`elvora-custom-runtime.md`](elvora-custom-runtime.md)).
 
 `Gdk::call` returns a `GdkStatus`; unsupported exports are recorded, never returned as success.
 An unknown module is an error instead of a silent success. Each call is logged with module,
@@ -175,13 +177,58 @@ Implemented and tested:
   buffer/texture backend, real DIRECT/COMPUTE/COPY command queues, real Metal fences and a real
   compute pipeline created from a translated GTA VI shader; command-list execution remains
   outside the current part.
+### Custom runtime: GPU page manager and RDNA optimization (2026-12-19)
+
+`arcane-xbox::custom_runtime` adds a platform-neutral GPU page manager with 64 KiB pages, a
+2 MiB buddy allocator for physical pages, stable PFN/frame numbers and real zeroed host backing,
+a sparse GPU VA page table with reservation, remapping and multi-VA aliasing, cross-page
+read/write/copy, read-only protection, pinning, and soft-budget LRU logical eviction through
+`ResidencyPolicy`. Eviction clears the logical resident state but keeps host backing on Apple
+unified memory; it is not VRAM spill and does not reduce physical RAM use. `Gdk::custom_runtime_probe`
+and `ELVORA_ARCANE_CUSTOM_RUNTIME_PROBE=1` print `C RUNTIME: READY — runtime=custom-gpu-pager v1 ...`
+after exercising buddy split/coalesce, aliasing, protection, remap, eviction/restore, overflow
+and mapped-free refusal. The manager does not change guest CPU mappings: `XMemMapPhysicalPages`
+and `XMemTransferMemory` stay unresolved because `GuestSpace` has no shared host-page aliasing;
+snapshot copies are not passed off as mapping. Details and limits are in
+[`elvora-custom-runtime.md`](elvora-custom-runtime.md).
+
+`arcane-xbox::rdna_opt` decodes the one supported GTA VI image-copy group into structured IR
+instead of an exact-array comparison, validates every operand, and runs copy propagation
+(`v5`/`v6`/`v7 = v4` collapse into `float4(v4)`), dead-move elimination, coordinate
+simplification, wait/ordering folding and MSL emission. Any altered or unsupported word is still
+refused with `TranslateError::Unsupported { index, word }`. The real shader reports 11 decoded
+instructions, 4 emitted, 3 moves removed, 2 waits folded and 0 coordinate simplifications (the
+real coordinates are already compact); the `S SHADER` line includes these `rdna_optimizer=v1` metrics. The translated-MSL cache identity is
+bumped to `metal:msl3.1:gta-image-copy-msl:v3`. The optimizer covers this operation group only,
+not the general RDNA ISA, and its counts are static pass metrics, not measured speedup.
+
+### GPU residency policy (2026-12-19)
+
+`Gdk::set_metal_backend` derives a budget from `recommendedMaxWorkingSetSize` (or a positive
+`ELVORA_ARCANE_GPU_BUDGET_MB` override), reserves 1/32 headroom with a 64 MiB floor, and sets a
+soft limit. Released buffers and textures that are drained and unmapped enter an exact-match LRU
+cache capped at `min(soft_limit / 8, 512 MiB)`; fresh allocations trim the cache LRU-first before
+allocating, while live bytes may pass the soft limit and are counted as overflow rather than
+refused. On macOS, a libdispatch memory-pressure monitor clears all cached idle entries on
+`WARN`/`CRITICAL` without touching live resources, the soft limit or the LRU eviction counters;
+its separate `pressure_trims` and `pressure_trimmed_bytes` counters appear on the H GFX line, and
+a monitor start failure appears there as `memory_pressure error=...` via `Status.last_pressure_error`.
+This is a one-shot trim per event: later releases can cache again while pressure stays high.
+Cached bytes are separate from `live_native_bytes`. `D3D12ResourceRelease` still returns
+`E_FAIL` while any queue has pending submissions. Apple silicon has one unified memory pool, so
+this policy reduces allocation churn and idle retention but does not spill live resources to host
+RAM; there is no streamed-texture pager or live spill/restore. Full details, PengVIn comparison
+and limits are in [`elvora-gpu-residency.md`](elvora-gpu-residency.md).
+
 * An RDNA program container parses up to `s_endpgm` (`0xBF81_0000`) with a bounded scan and
   explicit empty/unterminated/oversized errors.
 * `shader::read_gta_shader` extracts the bounded real image-copy body from `shaders.rpf` stream
-  477. `translate_gta_image_copy` decodes that exact 16-word operation group and emits MSL;
-  Apple's Metal compiler builds a genuine `MTLComputePipelineState`, and the app probe dispatches
-  it and reads back the texture. The real shader accepts zero and synthetic nonzero `s5`/`s6`
-  coordinate offsets; its full test output is in the Part 6 release notes.
+  477. `rdna_opt::decode_gta_image_copy` decodes that 16-word operation group into structured IR,
+  runs copy propagation, dead-move elimination, coordinate simplification and wait folding, and
+  `translate_gta_image_copy` emits the optimized MSL; Apple's Metal compiler builds a genuine
+  `MTLComputePipelineState`, and the app probe dispatches it and reads back the texture. The real
+  shader accepts zero and synthetic nonzero `s5`/`s6` coordinate offsets; its full test output is
+  in the Part 6 release notes, and the `S SHADER` report includes the optimizer metrics.
 * A scalar shader IR still emits Metal Shading Language text for the software path; its test
   checks structure, not compilation.
 * A real Metal render pass now exists: `MetalBackend::render_triangle` allocates a shared RGBA8
@@ -235,12 +282,29 @@ library instead of being skipped:
 - `GameLibrary.inspect` returns such a title as `Game.Executable.xbox` with a stable identifier
   derived from the image (base, entry, size), so the same dump in two folders is one game. It is
   never treated as a PS5 dump: the branch only runs when there is no `eboot.bin`.
-- `GameState.xbox` shows it with an Xbox mark in the grid, and Play reports that the Xbox runtime
-  is not implemented yet (`xboxNotSupported`) instead of trying to unlock or start it. The phone's
-  game list shows it as unavailable.
+- `GameState.xbox` shows it with an Xbox mark in the grid. Play starts the custom built Rust
+  ARCANE session (`arcane xbox-start <title> --execute 1000000 --session`), streams its status,
+  accepts `stop` on standard input (EOF also ends it) and cancels the child when Elvora quits. The
+  stop path waits up to 15 seconds for the current slice's exact stop report before terminating the
+  child. The old VORTEX/VIctory external launch route is removed from Xbox Play; legacy warm and
+  prebuild actions also refuse to start the external process. `ConsoleEngine.forExecutable` maps
+  Xbox images to `.arcane`, while `.vx` survives only as the legacy performance-evidence identity.
+  The phone's game list shows the title as unavailable.
 
-Recognising a dump is not running it. Everything in “What still blocks a GTA VI boot” below stays
-true; the library entry is the honest surface for that gap until those gates are met.
+Elvora has an explicit native launch exception for this path:
+`ArcanePlay.allowsNativeLaunchWithoutFullCompatibility` is true, and
+`ArcanePlay.nativeLaunchExceptionAllows(report)` accepts a completed native session report even
+when compatibility is partial and no frame is presented. The exception permits Play and Stop only;
+`Report.isPlayable` stays strict, and the compatibility status is never promoted. A separate
+bounded `arcane xbox-start <title> --execute <n>` check remains available in the Xbox panel as a
+short diagnostic and does not open a session. The launcher streams `session: ready`,
+`session: slice ...` and `session: ended ...` lines while the Rust engine resumes guest state via
+`execute_state` and preserves `gs_base`/`fs_base` across instruction limits.
+
+Recognising and starting a dump is not full compatibility. Everything in “What still blocks a GTA
+VI boot” below stays true, and the session reports its exact stop with 0 frames. The proprietary
+title executable is read-only and is never rewritten or replaced; only clean-room Rust code in
+this repository implements the loader, CPU, HLE, memory and launch layers.
 
 ## Loader, unified memory, threads and the wider decoder
 

@@ -27,8 +27,9 @@ extension AppModel {
     /// (closeGameOnQuit) and a call is left, three seconds at most. ChildProcesses ends the rest
     /// once they are done, as the app terminates.
     func quitSteps() -> [Task<Void, Never>] {
-        // The native start must not outlive the launcher. Cancelling the run terminates
-        // `xbox-start`; cancelling the task only stops the wait.
+        // The native session and bounded check must not outlive the launcher. Cancelling the
+        // run terminates `xbox-start`; cancelling the task only stops the wait.
+        cancelArcanePlayOnQuit()
         cancelArcaneInspection()
         return [stopVXOnQuit(), closeGameOnQuit(), leaveTogetherOnQuit().map { QuitWait.bounded($0) }].compactMap { $0 }
     }

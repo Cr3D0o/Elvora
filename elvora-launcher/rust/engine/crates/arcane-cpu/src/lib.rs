@@ -138,6 +138,14 @@ pub trait Memory {
         self.read(address, out)
     }
 
+    /// A shared monotonic revision for executable-memory writes, when the implementation can
+    /// report one. The interpreter keeps an instruction window across steps only for memories
+    /// that provide this handle, and refetches as soon as the revision changes. The default
+    /// returns `None`, which keeps the one-instruction-at-a-time fetch path for other memories.
+    fn executable_epoch_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+
     /// The shared guest space behind this memory, when there is one. A host call that creates a
     /// guest thread uses it to allocate the thread's stack and to share the same mapping with the
     /// new thread instead of opening a second address model.
@@ -302,6 +310,12 @@ pub struct Interpreter {
     /// shrink or rebuild this range.
     host_range: Option<(u64, u64)>,
     tsc: VirtualTsc,
+    /// instruction window reused across steps when the memory reports an executable
+    /// epoch. It is invalidated at every `execute_state` entry and whenever the epoch changes.
+    fetch_cache: InstructionCache,
+    /// Shared revision handle read once at `execute_state` entry, so the per-step fetch path avoids
+    /// a virtual call just to discover that guest code did not change.
+    executable_epoch: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     gs_base: u64,
     fs_base: u64,
     /// A diagnostic window: when `rip` is inside it, the interpreter logs one line per
@@ -397,6 +411,8 @@ impl Interpreter {
             hosts: HashMap::new(),
             host_range: None,
             tsc: VirtualTsc,
+            fetch_cache: InstructionCache::new(),
+            executable_epoch: None,
             gs_base: 0,
             fs_base: 0,
             trace_range: default_trace.map(|(start, end, _)| (start, end)),
@@ -490,12 +506,19 @@ impl Interpreter {
         self.last_instructions = 0;
         self.last_state = None;
         self.last_unsupported = None;
+        // A host call can change guest code between runs through the shared space directly, so
+        // never carry an instruction window across a run boundary.
+        self.fetch_cache.invalidate();
+        self.executable_epoch = memory.executable_epoch_handle();
         state.gs_base = self.gs_base;
         state.fs_base = self.fs_base;
         loop {
-            self.last_instructions = executed;
             if let Some(limit) = self.max_instructions {
                 if executed >= limit {
+                    // A resumed call must keep bases written by WRFSBASE/WRGSBASE in this slice.
+                    self.gs_base = state.gs_base;
+                    self.fs_base = state.fs_base;
+                    self.last_instructions = executed;
                     self.last_state = Some(state.clone());
                     return Err(CpuError::InstructionLimit(limit));
                 }
@@ -556,6 +579,7 @@ impl Interpreter {
             };
             if let Some(host_result) = host_result {
                 if let Err(error) = host_result {
+                    self.last_instructions = executed;
                     self.last_state = Some(state.clone());
                     return Err(error);
                 }
@@ -596,6 +620,7 @@ impl Interpreter {
                             state.registers[GuestState::R15],
                         );
                     }
+                    self.last_instructions = executed;
                     self.last_state = Some(state.clone());
                     return Err(error);
                 }
@@ -609,6 +634,7 @@ impl Interpreter {
                     // Keep bases written by WRFSBASE/WRGSBASE across a resumed run.
                     self.gs_base = state.gs_base;
                     self.fs_base = state.fs_base;
+                    self.last_instructions = executed;
                     self.last_state = Some(state.clone());
                     return Ok(RunResult {
                         state,
@@ -640,7 +666,11 @@ impl Interpreter {
         let start = state.rip;
         state.active_segment = None;
         state.lock_prefix = false;
-        let mut cursor = Cursor::new(start);
+        let epoch = self
+            .executable_epoch
+            .as_ref()
+            .map(|handle| handle.load(std::sync::atomic::Ordering::Acquire));
+        let mut cursor = Cursor::new(&mut self.fetch_cache, start, epoch);
         let mut rex = 0_u8;
         let mut rex_present = false;
         let mut operand_override = false;
@@ -652,11 +682,11 @@ impl Interpreter {
         let opcode = loop {
             let byte = cursor.u8(memory)?;
             match byte {
-                0x66 => operand_override = true,
                 0x40..=0x4f => {
                     rex = byte;
                     rex_present = true;
                 }
+                0x66 => operand_override = true,
                 // Repeat prefixes select the string operations; segment and address overrides
                 // are rejected by the string path instead of being silently ignored.
                 0xf2 | 0xf3 => repeat = Some(byte),
@@ -678,16 +708,15 @@ impl Interpreter {
             }
         };
 
+        let special_prefix = operand_override
+            || repeat.is_some()
+            || segment_override
+            || address_override
+            || lock_prefix;
         // The fetch-window profile leaves decode and flag work as the remaining cost. Handle the
         // common no-prefix register/update and short-branch forms before the general prefix and
         // permission validation ladder; any prefix falls through to the existing decoder.
-        if !rex_present
-            && !operand_override
-            && repeat.is_none()
-            && !segment_override
-            && !address_override
-            && !lock_prefix
-        {
+        if !rex_present && !special_prefix {
             match opcode {
                 0x70..=0x7f => {
                     let displacement = cursor.u8(memory)? as i8;
@@ -720,82 +749,107 @@ impl Interpreter {
             }
         }
 
-        let string_opcode = matches!(opcode, 0xa4..=0xa7 | 0xaa..=0xaf);
-        // A 16-bit operand size changes register semantics the interpreter does not model, except
-        // for the string operations where it selects the element width. 0F instructions decide
-        // for themselves whether 66 names a real SSE2 form.
-        // The 16-bit MOV forms carry a real word operand; other 66-prefixed integer forms are
-        // rejected until their immediate and flag widths are modelled as 16-bit too.
-        let word_mov = matches!(
-            opcode,
-            0x01 | 0x03 | 0x09 | 0x0b | 0x11 | 0x13 | 0x19 | 0x1b | 0x21 | 0x23 | 0x29 | 0x2b
-                | 0x31 | 0x33 | 0x39 | 0x3b | 0x81 | 0x83 | 0x85 | 0x89 | 0x8b | 0xb8..=0xbf
-                | 0x87 | 0xc0 | 0xc1 | 0xd0..=0xd3 | 0xf7 | 0xff
-        );
-        if operand_override
-            && opcode != 0x90
-            && opcode != 0x0f
-            && opcode != 0xc7
-            && !word_mov
-            && !string_opcode
-        {
-            return Err(CpuError::Unsupported { rip: start, opcode });
-        }
-        let pause = matches!(repeat, Some(0xf3))
-            && opcode == 0x90
-            && !operand_override
-            && !address_override
-            && !segment_override
-            && !lock_prefix;
-        if repeat.is_some() && !string_opcode && opcode != 0x0f && !pause {
-            return Err(CpuError::Unsupported { rip: start, opcode });
-        }
-        // Only the instructions with a verified atomic form accept `lock`. Everything else is a
-        // hard error, not a silently non-atomic update.
-        state.lock_prefix = lock_prefix;
-        // Every ALU form whose destination is memory is lockable, including the
-        // byte forms (0x00/0x08/.../0x38). The real title reaches `lock and
-        // byte ptr [rdx+rax], r9b`, which is 0xf0 0x20; rejecting the byte forms
-        // stopped the trace at 193M instructions.
-        let lockable_rmw = matches!(
-            opcode,
-            0x00..=0x03
-                | 0x08..=0x0b
-                | 0x10..=0x13
-                | 0x18..=0x1b
-                | 0x20..=0x23
-                | 0x28..=0x2b
-                | 0x30..=0x33
-                | 0x38..=0x3b
-                | 0x80
-                | 0x81
-                | 0x83
-                | 0x86
-                | 0x87
-                | 0xff
-        );
-        if lock_prefix && opcode != 0x0f && !lockable_rmw {
-            return Err(CpuError::Unsupported {
-                rip: start,
-                opcode: 0xf0,
-            });
-        }
-        if !string_opcode {
-            if address_override {
-                return Err(CpuError::Unsupported {
-                    rip: start,
-                    opcode: 0x67,
-                });
+        // Plain register and memory forms cover most guest instructions. Decode their ModR/M and
+        // execute directly here; any other opcode falls through to the full decoder below without
+        // consuming bytes beyond the opcode and its prefixes.
+        if !special_prefix {
+            let fast_size = if rex & 0x08 != 0 { 8 } else { 4 };
+            if let Some(step) = fast_step(
+                opcode,
+                rex,
+                rex_present,
+                fast_size,
+                &mut cursor,
+                memory,
+                state,
+                start,
+            )? {
+                return Ok(step);
             }
-            if let Some(prefix) = override_prefix {
-                if matches!(prefix, 0x64 | 0x65) {
-                    state.active_segment = Some(prefix);
-                } else if !matches!(prefix, 0x26 | 0x2e | 0x36 | 0x3e) {
-                    // CS/DS/ES/SS overrides have no effect on flat 64-bit addresses.
+        }
+
+        // Most instructions carry no operand, repeat, segment, address or lock prefix. Only that
+        // smaller set needs the validation and segment setup below.
+        if special_prefix {
+            let string_opcode = matches!(opcode, 0xa4..=0xa7 | 0xaa..=0xaf);
+            // A 16-bit operand size changes register semantics the interpreter does not model,
+            // except for the string operations where it selects the element width. 0F
+            // instructions decide for themselves whether 66 names a real SSE2 form.
+            // The 16-bit MOV forms carry a real word operand; other 66-prefixed integer forms
+            // are rejected until their immediate and flag widths are modelled as 16-bit too.
+            if operand_override
+                && opcode != 0x90
+                && opcode != 0x0f
+                && opcode != 0xc7
+                && !string_opcode
+            {
+                let word_mov = matches!(
+                    opcode,
+                    0x01 | 0x03 | 0x09 | 0x0b | 0x11 | 0x13 | 0x19 | 0x1b | 0x21 | 0x23 | 0x29
+                        | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b | 0x81 | 0x83 | 0x85 | 0x89 | 0x8b
+                        | 0xb8..=0xbf | 0x87 | 0xc0 | 0xc1 | 0xd0..=0xd3 | 0xf7 | 0xff
+                );
+                if !word_mov {
+                    return Err(CpuError::Unsupported { rip: start, opcode });
+                }
+            }
+            if repeat.is_some() && !string_opcode && opcode != 0x0f {
+                let pause = matches!(repeat, Some(0xf3))
+                    && opcode == 0x90
+                    && !operand_override
+                    && !address_override
+                    && !segment_override
+                    && !lock_prefix;
+                if !pause {
+                    return Err(CpuError::Unsupported { rip: start, opcode });
+                }
+            }
+            // Only the instructions with a verified atomic form accept `lock`. Everything else is
+            // a hard error, not a silently non-atomic update.
+            if lock_prefix {
+                state.lock_prefix = true;
+                let lockable_rmw = opcode == 0x0f
+                    || matches!(
+                        opcode,
+                        0x00..=0x03
+                            | 0x08..=0x0b
+                            | 0x10..=0x13
+                            | 0x18..=0x1b
+                            | 0x20..=0x23
+                            | 0x28..=0x2b
+                            | 0x30..=0x33
+                            | 0x38..=0x3b
+                            | 0x80
+                            | 0x81
+                            | 0x83
+                            | 0x86
+                            | 0x87
+                            | 0xff
+                    );
+                if !lockable_rmw {
                     return Err(CpuError::Unsupported {
                         rip: start,
-                        opcode: prefix,
+                        opcode: 0xf0,
                     });
+                }
+            }
+            if !string_opcode && (address_override || override_prefix.is_some()) {
+                if address_override {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: 0x67,
+                    });
+                }
+                if let Some(prefix) = override_prefix {
+                    if matches!(prefix, 0x64 | 0x65) {
+                        state.active_segment = Some(prefix);
+                    } else if !matches!(prefix, 0x26 | 0x2e | 0x36 | 0x3e) {
+                        // CS/DS/ES/SS overrides have no effect on flat 64-bit addresses.
+                        return Err(CpuError::Unsupported {
+                            rip: start,
+                            opcode: prefix,
+                        });
+                    }
                 }
             }
         }
@@ -2160,41 +2214,93 @@ impl CpuError {
 
 impl std::error::Error for CpuError {}
 
-struct Cursor {
-    address: u64,
-    window: [u8; Self::WINDOW],
-    window_start: u64,
-    window_len: usize,
+struct InstructionCache {
+    start: u64,
+    bytes: [u8; Self::WINDOW],
+    len: usize,
+    epoch: Option<u64>,
+    valid: bool,
 }
 
-impl Cursor {
-    /// A small instruction window. Decoding one instruction normally reads an opcode, prefixes,
-    /// ModR/M, SIB and displacement/immediate bytes; fetching each fragment separately would take
-    /// the guest-space lock and re-walk its regions several times per instruction. The window is
-    /// private to one instruction, so self-modifying code cannot make it stale.
-    const WINDOW: usize = 16;
+impl InstructionCache {
+    const WINDOW: usize = 1024;
 
-    fn new(address: u64) -> Self {
+    fn new() -> Self {
         Self {
-            address,
-            window: [0; Self::WINDOW],
-            window_start: 0,
-            window_len: 0,
+            start: 0,
+            bytes: [0; Self::WINDOW],
+            len: 0,
+            epoch: None,
+            valid: false,
         }
     }
 
-    /// Refills the window when the next read is not already covered. A 16-byte fetch can fail at
+    fn invalidate(&mut self) {
+        self.valid = false;
+        self.len = 0;
+        self.epoch = None;
+    }
+}
+
+impl Default for InstructionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct Cursor<'a> {
+    address: u64,
+    cache: &'a mut InstructionCache,
+    epoch: Option<u64>,
+}
+
+impl<'a> Cursor<'a> {
+    /// Legacy per-instruction fallback window for memories without an executable epoch.
+    const FALLBACK_WINDOW: usize = 16;
+
+    #[inline]
+    fn new(cache: &'a mut InstructionCache, address: u64, epoch: Option<u64>) -> Self {
+        if epoch.is_none() || !cache.valid || cache.epoch != epoch {
+            // A write or protection change advanced the shared epoch, or this memory cannot
+            // report one. Drop the window before the next fetch.
+            cache.invalidate();
+        }
+        Self {
+            address,
+            cache,
+            epoch,
+        }
+    }
+
+    /// Refills the window when the next read is not already covered. A wide fetch can fail at
     /// the end of an executable page even though the instruction itself fits; the caller falls
     /// back to an exact-width fetch, preserving the execute-permission boundary.
     fn refill(&mut self, memory: &dyn Memory) -> bool {
-        let mut window = [0_u8; Self::WINDOW];
+        let cache = &mut *self.cache;
+        if let Some(epoch) = self.epoch {
+            for size in [InstructionCache::WINDOW, 256, 64, Self::FALLBACK_WINDOW] {
+                if memory.fetch(self.address, &mut cache.bytes[..size]).is_ok() {
+                    cache.start = self.address;
+                    cache.len = size;
+                    cache.epoch = Some(epoch);
+                    cache.valid = true;
+                    return true;
+                }
+            }
+            cache.valid = false;
+            cache.len = 0;
+            return false;
+        }
+        let mut window = [0_u8; Self::FALLBACK_WINDOW];
         if memory.fetch(self.address, &mut window).is_ok() {
-            self.window = window;
-            self.window_start = self.address;
-            self.window_len = Self::WINDOW;
+            cache.start = self.address;
+            cache.bytes[..Self::FALLBACK_WINDOW].copy_from_slice(&window);
+            cache.len = Self::FALLBACK_WINDOW;
+            cache.valid = true;
             true
         } else {
-            self.window_len = 0;
+            cache.valid = false;
+            cache.len = 0;
             false
         }
     }
@@ -2202,55 +2308,73 @@ impl Cursor {
     /// Every byte consumed by the decoder is instruction-stream data: the opcode, prefixes,
     /// ModR/M, SIB and displacement/immediate bytes. Fetching all of them prevents an instruction
     /// from starting in RX memory and continuing into a neighbouring data page.
+    #[inline(always)]
     fn bytes<const N: usize>(&mut self, memory: &dyn Memory) -> Result<[u8; N], CpuError> {
-        debug_assert!(N <= Self::WINDOW);
-        let offset = self.address.wrapping_sub(self.window_start) as usize;
-        if offset
-            .checked_add(N)
-            .is_none_or(|end| end > self.window_len)
-            && !self.refill(memory)
-        {
-            let mut exact = [0_u8; N];
-            memory.fetch(self.address, &mut exact)?;
+        let cache = &*self.cache;
+        let offset = self.address.wrapping_sub(cache.start) as usize;
+        if cache.valid && offset.checked_add(N).is_some_and(|end| end <= cache.len) {
+            let value = cache.bytes[offset..offset + N]
+                .try_into()
+                .expect("the window covers the requested width");
             self.address = self.address.wrapping_add(N as u64);
-            return Ok(exact);
+            return Ok(value);
         }
-        let offset = self.address.wrapping_sub(self.window_start) as usize;
-        let value = self.window[offset..offset + N]
-            .try_into()
-            .expect("the window covers the requested width");
+        if self.refill(memory) {
+            let offset = self.address.wrapping_sub(self.cache.start) as usize;
+            let value = self.cache.bytes[offset..offset + N]
+                .try_into()
+                .expect("the refilled window covers the requested width");
+            self.address = self.address.wrapping_add(N as u64);
+            return Ok(value);
+        }
+        let mut exact = [0_u8; N];
+        memory.fetch(self.address, &mut exact)?;
         self.address = self.address.wrapping_add(N as u64);
-        Ok(value)
+        Ok(exact)
     }
 
+    #[inline(always)]
     fn u8(&mut self, memory: &dyn Memory) -> Result<u8, CpuError> {
         Ok(self.bytes::<1>(memory)?[0])
     }
 
-    /// Looks at the next instruction byte without advancing the cursor. The fast path uses this
-    /// to decide whether a 0xfe/0xff ModR/M names a register before consuming it.
-    fn peek_u8(&self, memory: &dyn Memory) -> Result<u8, CpuError> {
-        let offset = self.address.wrapping_sub(self.window_start) as usize;
-        if self.window_len > offset {
-            return Ok(self.window[offset]);
+    /// Looks at the next instruction byte without advancing the cursor. The fast paths use this
+    /// to inspect a 0x0f second byte or a 0xfe/0xff ModR/M before consuming it. On a cache miss,
+    /// refill the window so the following consume does not fetch the same address again.
+    #[inline(always)]
+    fn peek_u8(&mut self, memory: &dyn Memory) -> Result<u8, CpuError> {
+        let cache = &*self.cache;
+        let offset = self.address.wrapping_sub(cache.start) as usize;
+        if cache.valid && cache.len > offset {
+            return Ok(cache.bytes[offset]);
+        }
+        if self.refill(memory) {
+            let offset = self.address.wrapping_sub(self.cache.start) as usize;
+            if self.cache.len > offset {
+                return Ok(self.cache.bytes[offset]);
+            }
         }
         let mut exact = [0_u8; 1];
         memory.fetch(self.address, &mut exact)?;
         Ok(exact[0])
     }
 
+    #[inline(always)]
     fn u16(&mut self, memory: &dyn Memory) -> Result<u16, CpuError> {
         Ok(u16::from_le_bytes(self.bytes::<2>(memory)?))
     }
 
+    #[inline(always)]
     fn u32(&mut self, memory: &dyn Memory) -> Result<u32, CpuError> {
         Ok(u32::from_le_bytes(self.bytes::<4>(memory)?))
     }
 
+    #[inline(always)]
     fn i32(&mut self, memory: &dyn Memory) -> Result<i32, CpuError> {
         Ok(self.u32(memory)? as i32)
     }
 
+    #[inline(always)]
     fn u64(&mut self, memory: &dyn Memory) -> Result<u64, CpuError> {
         Ok(u64::from_le_bytes(self.bytes::<8>(memory)?))
     }
@@ -2273,6 +2397,7 @@ fn byte_swap(value: u64, width: u8) -> u64 {
     }
 }
 
+#[inline]
 fn mask(size: u8) -> u64 {
     match size {
         1 => 0xff,
@@ -2282,14 +2407,348 @@ fn mask(size: u8) -> u64 {
     }
 }
 
+#[inline]
 fn bit_count(size: u8) -> u32 {
     u32::from(size) * 8
+}
+
+/// Lean ModR/M decoder for the plain-prefix fast path. `state.active_segment` is always `None`
+/// there, so segment-base adjustment is omitted. It handles every ModR/M, SIB and RIP-relative
+/// form the full decoder accepts and is only called after the opcode is known to be supported.
+#[inline(always)]
+fn decode_modrm_fast(
+    memory: &dyn Memory,
+    cursor: &mut Cursor<'_>,
+    rex: u8,
+    state: &GuestState,
+    immediate_len: u64,
+) -> Result<Decoded, CpuError> {
+    let byte = cursor.u8(memory)?;
+    let mode = byte >> 6;
+    let reg = ((byte >> 3) & 7) | rex_extension(rex, 0x04);
+    let rm = byte & 7;
+    if mode == 3 {
+        let index = rm | rex_extension(rex, 0x01);
+        return Ok(Decoded {
+            reg,
+            operand: Operand::Register(index),
+            rip_relative: false,
+        });
+    }
+
+    let mut address: u64;
+    let mut has_base = true;
+    if rm == 4 {
+        let sib = cursor.u8(memory)?;
+        let scale = 1_u64 << (sib >> 6);
+        let index_field = (sib >> 3) & 7;
+        let base_field = sib & 7;
+        let index_value = if index_field == 4 && rex & 0x02 == 0 {
+            0
+        } else {
+            let index = index_field | rex_extension(rex, 0x02);
+            state.registers[usize::from(index & 15)]
+        };
+        if base_field == 5 && mode == 0 {
+            has_base = false;
+            address = index_value.wrapping_mul(scale);
+        } else {
+            let base = base_field | rex_extension(rex, 0x01);
+            address = state.registers[usize::from(base & 15)]
+                .wrapping_add(index_value.wrapping_mul(scale));
+        }
+    } else if rm == 5 && mode == 0 {
+        has_base = false;
+        address = 0;
+    } else {
+        let base = rm | rex_extension(rex, 0x01);
+        address = state.registers[usize::from(base & 15)];
+    }
+
+    let displacement = match mode {
+        0 if has_base => 0,
+        0 => i64::from(cursor.i32(memory)?),
+        1 => i64::from(cursor.u8(memory)? as i8),
+        _ => i64::from(cursor.i32(memory)?),
+    };
+    if mode == 0 && rm == 5 {
+        address = cursor
+            .address
+            .wrapping_add(immediate_len)
+            .wrapping_add(displacement as u64);
+    } else {
+        address = address.wrapping_add(displacement as u64);
+    }
+    Ok(Decoded {
+        reg,
+        operand: Operand::Memory(address),
+        rip_relative: mode == 0 && rm == 5,
+    })
+}
+
+/// Executes the common plain-prefix (no 0x66, repeat, segment, address or lock prefix)
+/// instructions. Returning `None` leaves the cursor after the opcode/prefixes so the full decoder
+/// can handle the instruction without any state having changed.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fast_step(
+    opcode: u8,
+    rex: u8,
+    rex_present: bool,
+    size: u8,
+    cursor: &mut Cursor<'_>,
+    memory: &mut dyn Memory,
+    state: &mut GuestState,
+    start: u64,
+) -> Result<Option<Step>, CpuError> {
+    match opcode {
+        // MOV r, r/m; MOV r/m, r (byte and 32/64-bit forms).
+        0x88..=0x8b => {
+            let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+            let width = if opcode & 1 == 0 { 1 } else { size };
+            let (destination, source) = if opcode & 2 == 0 {
+                (decoded.operand, Operand::Register(decoded.reg))
+            } else {
+                (Operand::Register(decoded.reg), decoded.operand)
+            };
+            let value = read_operand(memory, source, width, state, rex_present)?;
+            write_operand(memory, destination, width, value, state, rex_present)?;
+            state.rip = cursor.address;
+        }
+        // LEA r, m.
+        0x8d => {
+            let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+            let Operand::Memory(address) = decoded.operand else {
+                return Err(CpuError::Unsupported { rip: start, opcode });
+            };
+            write_register(state, decoded.reg, size, address, rex_present);
+            state.rip = cursor.address;
+        }
+        // TEST r/m, r.
+        0x84 | 0x85 => {
+            let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+            let width = if opcode == 0x84 { 1 } else { size };
+            let left = read_operand(memory, decoded.operand, width, state, rex_present)?;
+            let right = read_register(state, decoded.reg, width, rex_present);
+            logical_flags(left & right, width, state);
+            state.rip = cursor.address;
+        }
+        // ADD/OR/ADC/SBB/AND/SUB/XOR/CMP r/m, r and r, r/m.
+        0x00..=0x3b if (opcode & 7) <= 3 => {
+            let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+            let operation = opcode >> 3;
+            let width = if opcode & 1 == 0 { 1 } else { size };
+            let (destination, source) = if opcode & 2 == 0 {
+                (decoded.operand, Operand::Register(decoded.reg))
+            } else {
+                (Operand::Register(decoded.reg), decoded.operand)
+            };
+            let left = read_operand(memory, destination, width, state, rex_present)?;
+            let right = read_operand(memory, source, width, state, rex_present)?;
+            let result = alu(operation, left, right, width, state);
+            if operation != 7 {
+                write_operand(memory, destination, width, result, state, rex_present)?;
+            }
+            state.rip = cursor.address;
+        }
+        // ALU r/m, imm8/imm32.
+        0x80 | 0x81 | 0x83 => {
+            let immediate_len = if opcode == 0x81 { 4 } else { 1 };
+            let decoded = decode_modrm_fast(memory, cursor, rex, state, immediate_len)?;
+            let width = if opcode == 0x80 { 1 } else { size };
+            let left = read_operand(memory, decoded.operand, width, state, rex_present)?;
+            let right = match opcode {
+                0x80 => u64::from(cursor.u8(memory)?),
+                0x83 => cursor.u8(memory)? as i8 as i64 as u64,
+                _ => {
+                    let raw = cursor.u32(memory)?;
+                    if width == 8 {
+                        raw as i32 as i64 as u64
+                    } else {
+                        u64::from(raw)
+                    }
+                }
+            };
+            let result = alu(decoded.reg, left, right, width, state);
+            if decoded.reg != 7 {
+                write_operand(memory, decoded.operand, width, result, state, rex_present)?;
+            }
+            state.rip = cursor.address;
+        }
+        // Shifts/rotates by immediate or CL.
+        0xc0 | 0xc1 | 0xd0..=0xd3 => {
+            let immediate_len = if matches!(opcode, 0xc0 | 0xc1) { 1 } else { 0 };
+            let decoded = decode_modrm_fast(memory, cursor, rex, state, immediate_len)?;
+            let width = if opcode & 1 == 0 { 1 } else { size };
+            let count = match opcode {
+                0xc0 | 0xc1 => u64::from(cursor.u8(memory)?),
+                0xd0 | 0xd1 => 1,
+                _ => state.registers[1] & 0x3f,
+            };
+            let value = read_operand(memory, decoded.operand, width, state, rex_present)?;
+            let result = shift(decoded.reg, value, count, width, state);
+            write_operand(memory, decoded.operand, width, result, state, rex_present)?;
+            state.rip = cursor.address;
+        }
+        // INC/DEC/CALL/JMP/PUSH and the byte INC/DEC forms.
+        0xfe | 0xff => {
+            let width = if opcode == 0xfe { 1 } else { size };
+            let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+            if opcode == 0xfe {
+                // The generic decoder reads the operand before validating the group. Keep that
+                // order so an invalid group with a faulting operand reports Memory, not
+                // Unsupported.
+                let value = read_operand(memory, decoded.operand, 1, state, rex_present)?;
+                match decoded.reg {
+                    0 | 1 => {
+                        let result = inc_dec(value, 1, state, decoded.reg == 0);
+                        write_operand(memory, decoded.operand, 1, result, state, rex_present)?;
+                        state.rip = cursor.address;
+                    }
+                    _ => return Err(CpuError::Unsupported { rip: start, opcode }),
+                }
+            } else {
+                match decoded.reg {
+                    0 | 1 => {
+                        let value =
+                            read_operand(memory, decoded.operand, width, state, rex_present)?;
+                        let result = inc_dec(value, width, state, decoded.reg == 0);
+                        write_operand(memory, decoded.operand, width, result, state, rex_present)?;
+                        state.rip = cursor.address;
+                    }
+                    2 => {
+                        let target = read_operand(memory, decoded.operand, 8, state, rex_present)?;
+                        push_u64(memory, state, cursor.address)?;
+                        state.rip = target;
+                    }
+                    4 => {
+                        state.rip = read_operand(memory, decoded.operand, 8, state, rex_present)?;
+                    }
+                    6 => {
+                        let value = read_operand(memory, decoded.operand, 8, state, rex_present)?;
+                        push_u64(memory, state, value)?;
+                        state.rip = cursor.address;
+                    }
+                    _ => return Err(CpuError::Unsupported { rip: start, opcode }),
+                }
+            }
+        }
+        // VEX-encoded SIMD.
+        0xc4 | 0xc5 => {
+            execute_vex(
+                memory,
+                cursor,
+                state,
+                opcode,
+                start,
+                rex_present,
+                false,
+                None,
+                false,
+            )?;
+            state.rip = cursor.address;
+        }
+        // MOV r32/64, imm32/64.
+        0xb8..=0xbf => {
+            let index = (opcode & 7) | rex_extension(rex, 0x01);
+            let value = if size == 8 {
+                cursor.u64(memory)?
+            } else {
+                u64::from(cursor.u32(memory)?)
+            };
+            write_register(state, index, size, value, rex_present);
+            state.rip = cursor.address;
+        }
+        // Short/near branches.
+        0x70..=0x7f => {
+            let displacement = cursor.u8(memory)? as i8;
+            state.rip = if condition(opcode & 0x0f, state) {
+                cursor.address.wrapping_add(displacement as i64 as u64)
+            } else {
+                cursor.address
+            };
+        }
+        0xeb => {
+            let displacement = cursor.u8(memory)? as i8;
+            state.rip = cursor.address.wrapping_add(displacement as i64 as u64);
+        }
+        0xe9 => {
+            let displacement = cursor.i32(memory)?;
+            state.rip = cursor.address.wrapping_add(displacement as i64 as u64);
+        }
+        0x90 => state.rip = cursor.address,
+        // Two-byte forms: MOVZX/MOVSX, IMUL, Jcc rel32, CMOVcc and long NOP.
+        0x0f => {
+            let second = cursor.peek_u8(memory)?;
+            let supported = matches!(
+                second,
+                0x40..=0x4f | 0x80..=0x8f | 0x1f | 0xaf | 0xb6 | 0xb7 | 0xbe | 0xbf
+            );
+            if !supported {
+                return Ok(None);
+            }
+            let _ = cursor.u8(memory)?;
+            match second {
+                0xb6 | 0xb7 | 0xbe | 0xbf => {
+                    let source_width = if second & 1 == 0 { 1 } else { 2 };
+                    let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+                    let raw =
+                        read_operand(memory, decoded.operand, source_width, state, rex_present)?;
+                    let value = if second < 0xbe {
+                        raw
+                    } else if source_width == 1 {
+                        raw as u8 as i8 as i64 as u64
+                    } else {
+                        raw as u16 as i16 as i64 as u64
+                    };
+                    write_register(state, decoded.reg, size, value, rex_present);
+                    state.rip = cursor.address;
+                }
+                0xaf => {
+                    let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+                    let left = read_register(state, decoded.reg, size, rex_present);
+                    let right = read_operand(memory, decoded.operand, size, state, rex_present)?;
+                    let product = if size == 8 {
+                        (left as i64).wrapping_mul(right as i64) as u64
+                    } else {
+                        (left as u32 as i32).wrapping_mul(right as u32 as i32) as u32 as u64
+                    };
+                    write_register(state, decoded.reg, size, product, rex_present);
+                    set_imul_flags(state, size, left, right);
+                    state.rip = cursor.address;
+                }
+                0x80..=0x8f => {
+                    let displacement = cursor.i32(memory)?;
+                    state.rip = if condition(second & 0x0f, state) {
+                        cursor.address.wrapping_add(displacement as i64 as u64)
+                    } else {
+                        cursor.address
+                    };
+                }
+                0x40..=0x4f => {
+                    let decoded = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+                    let value = read_operand(memory, decoded.operand, size, state, rex_present)?;
+                    if condition(second & 0x0f, state) {
+                        write_register(state, decoded.reg, size, value, rex_present);
+                    }
+                    state.rip = cursor.address;
+                }
+                0x1f => {
+                    let _ = decode_modrm_fast(memory, cursor, rex, state, 0)?;
+                    state.rip = cursor.address;
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(Step::Next))
 }
 
 /// Reads the ModR/M byte and any SIB/displacement bytes, resolving the effective address.
 fn decode_modrm(
     memory: &dyn Memory,
-    cursor: &mut Cursor,
+    cursor: &mut Cursor<'_>,
     rex: u8,
     state: &GuestState,
 ) -> Result<Decoded, CpuError> {
@@ -2303,7 +2762,7 @@ fn decode_modrm(
 /// too early.
 fn decode_modrm_with_immediate(
     memory: &dyn Memory,
-    cursor: &mut Cursor,
+    cursor: &mut Cursor<'_>,
     rex: u8,
     state: &GuestState,
     immediate_len: u64,
@@ -2378,6 +2837,7 @@ fn decode_modrm_with_immediate(
     })
 }
 
+#[inline]
 fn read_value(memory: &dyn Memory, address: u64, size: u8) -> Result<u64, CpuError> {
     let mut buffer = [0_u8; 8];
     let length = usize::from(size);
@@ -2385,6 +2845,7 @@ fn read_value(memory: &dyn Memory, address: u64, size: u8) -> Result<u64, CpuErr
     Ok(u64::from_le_bytes(buffer))
 }
 
+#[inline]
 fn write_value(
     memory: &mut dyn Memory,
     address: u64,
@@ -2421,6 +2882,7 @@ fn write_register(state: &mut GuestState, index: u8, size: u8, value: u64, rex_p
     }
 }
 
+#[inline]
 fn read_operand(
     memory: &dyn Memory,
     operand: Operand,
@@ -2434,6 +2896,7 @@ fn read_operand(
     }
 }
 
+#[inline]
 fn write_operand(
     memory: &mut dyn Memory,
     operand: Operand,
@@ -2568,7 +3031,7 @@ fn write_ymm_operand(
 #[allow(clippy::too_many_arguments)]
 fn execute_sse(
     memory: &mut dyn Memory,
-    cursor: &mut Cursor,
+    cursor: &mut Cursor<'_>,
     rex: u8,
     state: &mut GuestState,
     second: u8,
@@ -2856,7 +3319,7 @@ fn f32_to_f16(value: f32, mode: u8) -> u16 {
 #[allow(clippy::too_many_arguments)]
 fn execute_vex(
     memory: &mut dyn Memory,
-    cursor: &mut Cursor,
+    cursor: &mut Cursor<'_>,
     state: &mut GuestState,
     first: u8,
     start: u64,
@@ -5777,7 +6240,7 @@ const MAX_REPETITIONS: u64 = 1_000_000;
 #[allow(clippy::too_many_arguments)]
 fn execute_string(
     memory: &mut dyn Memory,
-    cursor: &mut Cursor,
+    cursor: &mut Cursor<'_>,
     state: &mut GuestState,
     opcode: u8,
     rex: u8,
@@ -5936,21 +6399,20 @@ fn inc_dec(value: u64, size: u8, state: &mut GuestState, increment: bool) -> u64
     } else {
         result == sign - 1
     };
-    let carry = state.rflags & flags::CF;
-    state.rflags &= !flags::ARITHMETIC;
-    state.rflags |= carry | flags::RESERVED;
+    let mut computed = (state.rflags & flags::CF) | flags::RESERVED;
     if overflow {
-        state.rflags |= flags::OF;
+        computed |= flags::OF;
     }
     if (result & 0xff).count_ones().is_multiple_of(2) {
-        state.rflags |= flags::PF;
+        computed |= flags::PF;
     }
     if result == 0 {
-        state.rflags |= flags::ZF;
+        computed |= flags::ZF;
     }
     if result & sign != 0 {
-        state.rflags |= flags::SF;
+        computed |= flags::SF;
     }
+    state.rflags = (state.rflags & !flags::ARITHMETIC) | computed;
     result
 }
 
@@ -5961,6 +6423,7 @@ fn logical_flags(result: u64, size: u8, state: &mut GuestState) {
     set_flags(state, result & width, width, bits, false, false);
 }
 
+#[inline]
 fn set_flags(
     state: &mut GuestState,
     result: u64,
@@ -5971,24 +6434,26 @@ fn set_flags(
 ) {
     let sign = 1_u64 << (bits - 1);
     let parity = (result & 0xff).count_ones().is_multiple_of(2);
-    state.rflags |= flags::RESERVED;
+    let mut computed = flags::RESERVED;
     if carry {
-        state.rflags |= flags::CF;
+        computed |= flags::CF;
     }
     if overflow {
-        state.rflags |= flags::OF;
+        computed |= flags::OF;
     }
     if parity {
-        state.rflags |= flags::PF;
+        computed |= flags::PF;
     }
     if result & width == 0 {
-        state.rflags |= flags::ZF;
+        computed |= flags::ZF;
     }
     if result & sign != 0 {
-        state.rflags |= flags::SF;
+        computed |= flags::SF;
     }
+    state.rflags = (state.rflags & !flags::ARITHMETIC) | computed;
 }
 
+#[inline]
 fn condition(code: u8, state: &GuestState) -> bool {
     match code {
         0x0 => state.flag(flags::OF),
@@ -6521,6 +6986,74 @@ mod tests {
         }
     }
 
+    /// Executable-epoch memory used to exercise the persistent instruction window directly.
+    struct EpochMemory {
+        bytes: std::cell::RefCell<Vec<u8>>,
+        epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        fetch_calls: std::cell::Cell<usize>,
+    }
+
+    impl EpochMemory {
+        fn from_code(code: &[u8]) -> Self {
+            let mut bytes = vec![0xf4; 2048];
+            bytes[..code.len()].copy_from_slice(code);
+            Self {
+                bytes: std::cell::RefCell::new(bytes),
+                epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                fetch_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Memory for EpochMemory {
+        fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+            let bytes = self.bytes.borrow();
+            let end = address
+                .checked_add(out.len() as u64)
+                .ok_or(CpuError::Memory {
+                    rip: address,
+                    length: out.len(),
+                })?;
+            if end > bytes.len() as u64 {
+                return Err(CpuError::Memory {
+                    rip: address,
+                    length: out.len(),
+                });
+            }
+            out.copy_from_slice(&bytes[address as usize..end as usize]);
+            Ok(())
+        }
+
+        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
+            let mut target = self.bytes.borrow_mut();
+            let end = address
+                .checked_add(bytes.len() as u64)
+                .ok_or(CpuError::Memory {
+                    rip: address,
+                    length: bytes.len(),
+                })?;
+            if end > target.len() as u64 {
+                return Err(CpuError::Memory {
+                    rip: address,
+                    length: bytes.len(),
+                });
+            }
+            target[address as usize..end as usize].copy_from_slice(bytes);
+            drop(target);
+            self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+            self.fetch_calls.set(self.fetch_calls.get() + 1);
+            self.read(address, out)
+        }
+
+        fn executable_epoch_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+            Some(std::sync::Arc::clone(&self.epoch))
+        }
+    }
+
     #[test]
     fn cursor_prefetches_one_instruction_window() {
         let memory = CountedMemory::new(
@@ -6529,7 +7062,8 @@ mod tests {
             ],
             None,
         );
-        let mut cursor = Cursor::new(0);
+        let mut cache = InstructionCache::new();
+        let mut cursor = Cursor::new(&mut cache, 0, None);
         assert_eq!(cursor.u8(&memory).expect("opcode"), 0x48);
         assert_eq!(cursor.u8(&memory).expect("opcode"), 0x8b);
         assert_eq!(cursor.u8(&memory).expect("modrm"), 0x44);
@@ -6543,12 +7077,14 @@ mod tests {
         let mut bytes = vec![0_u8; 0x20];
         bytes[0x0e..0x10].copy_from_slice(&0x1234_u16.to_le_bytes());
         let memory = CountedMemory::new(&bytes, Some(0x10));
-        let mut cursor = Cursor::new(0x0e);
+        let mut cache = InstructionCache::new();
+        let mut cursor = Cursor::new(&mut cache, 0x0e, None);
         assert_eq!(cursor.u16(&memory).expect("boundary word"), 0x1234);
         assert_eq!(memory.fetch_calls.get(), 2, "wide miss then exact retry");
 
         let memory = CountedMemory::new(&bytes, Some(0x0e));
-        let mut cursor = Cursor::new(0x0e);
+        let mut cache = InstructionCache::new();
+        let mut cursor = Cursor::new(&mut cache, 0x0e, None);
         assert!(cursor.u16(&memory).is_err(), "the exact fetch still checks");
     }
 
@@ -7347,6 +7883,35 @@ mod tests {
     }
 
     #[test]
+    fn resumed_execution_continues_from_the_instruction_limit() {
+        let code = [0x90, 0x90, 0x90, 0xf4];
+        let mut image = arcane_loader::load(&synthetic(&code, &[])).expect("load");
+        let mut interpreter = Interpreter::new().with_instruction_limit(2);
+        assert_eq!(
+            interpreter
+                .execute(&mut ImageMemory(&mut image), 0x1000)
+                .unwrap_err(),
+            CpuError::InstructionLimit(2)
+        );
+        let state = interpreter
+            .last_state()
+            .cloned()
+            .expect("state at the limit");
+        assert_eq!(state.rip, 0x1002, "the next unexecuted instruction");
+        let run = interpreter
+            .execute_state(&mut ImageMemory(&mut image), state)
+            .expect("resume completes the remaining instructions");
+        assert_eq!(
+            run.instructions, 2,
+            "the revived slice runs the NOP and HLT"
+        );
+        assert_eq!(
+            run.state.rip, 0x1003,
+            "HLT stop keeps the instruction address"
+        );
+    }
+
+    #[test]
     fn last_state_is_captured_after_a_host_failure() {
         // mov rsp, 0x11f0; call qword ptr [rip+0xf0]
         let mut code = vec![0x48, 0xbc];
@@ -7453,7 +8018,7 @@ mod tests {
     }
 
     #[test]
-    fn rex_inc_uses_the_generic_path_and_keeps_64_bit_width() {
+    fn rex_inc_keeps_64_bit_width() {
         // mov rax, 0x7fffffffffffffff; inc rax; hlt
         let mut code = vec![0x48, 0xb8];
         code.extend_from_slice(&0x7fff_ffff_ffff_ffff_u64.to_le_bytes());
@@ -7498,7 +8063,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_inc_and_dec_still_use_the_generic_path() {
+    fn memory_inc_and_dec_update_memory_and_flags() {
         // mov dword [0x1100], 1; dec dword [0x1100]; mov eax, [0x1100]; hlt
         let code = [
             0xc7, 0x04, 0x25, 0x00, 0x11, 0, 0, 1, 0, 0, 0, 0xff, 0x0c, 0x25, 0x00, 0x11, 0, 0,
@@ -7507,6 +8072,135 @@ mod tests {
         let result = run(&code, &[]);
         assert_eq!(result.state.rax(), 0);
         assert!(result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn fast_path_handles_rex_moves_lea_alu_and_shifts() {
+        // mov rbx, 0x100000001; mov rax, rbx; lea rcx, [rbx+8]; add rax, rcx; shl rax, 2; hlt
+        let mut code = vec![0x48, 0xbb];
+        code.extend_from_slice(&0x1_0000_0001_u64.to_le_bytes());
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xd8, 0x48, 0x8d, 0x4b, 0x08, 0x48, 0x01, 0xc8, 0x48, 0xc1, 0xe0, 0x02,
+            0xf4,
+        ]);
+        let result = run(&code, &[]);
+        assert_eq!(result.state.registers[GuestState::RCX], 0x1_0000_0009);
+        assert_eq!(result.state.rax(), 0x8_0000_0028);
+    }
+
+    #[test]
+    fn fast_path_handles_rip_relative_immediate_alu() {
+        // add dword [rip+0x116], 5 (target 0x1120); mov eax, [0x1120]; hlt
+        let code = [
+            0x81, 0x05, 0x16, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x8b, 0x04, 0x25, 0x20,
+            0x11, 0x00, 0x00, 0xf4,
+        ];
+        let result = run(&code, &[(0x1120, 10)]);
+        assert_eq!(result.state.rax(), 15);
+    }
+
+    #[test]
+    fn fast_path_handles_memory_push_jmp_and_call() {
+        // mov esp, 0x11f0; push qword [0x1120]; pop rax; hlt
+        let code = [
+            0xbc, 0xf0, 0x11, 0, 0, 0xff, 0x34, 0x25, 0x20, 0x11, 0, 0, 0x58, 0xf4,
+        ];
+        let result = run(&code, &[(0x1120, 0x1122_3344_5566_7788)]);
+        assert_eq!(result.state.rax(), 0x1122_3344_5566_7788);
+        assert_eq!(result.state.registers[GuestState::RSP], 0x11f0);
+
+        // jmp qword [0x1120] to a routine at 0x1130: mov eax, 42; hlt
+        let mut code = vec![0xff, 0x24, 0x25, 0x20, 0x11, 0, 0];
+        code.resize(0x130, 0xcc);
+        code.extend_from_slice(&[0xb8, 42, 0, 0, 0, 0xf4]);
+        let result = run(&code, &[(0x1120, 0x1130)]);
+        assert_eq!(result.state.rax(), 42);
+
+        // mov esp, 0x11f0; call qword [0x1120]; hlt; then the routine at 0x1130
+        let mut code = vec![
+            0xbc, 0xf0, 0x11, 0, 0, 0xff, 0x14, 0x25, 0x20, 0x11, 0, 0, 0xcc,
+        ];
+        code.resize(0x130, 0xcc);
+        code.extend_from_slice(&[0xb8, 42, 0, 0, 0, 0xf4]);
+        let result = run(&code, &[(0x1120, 0x1130)]);
+        assert_eq!(result.state.rax(), 42);
+        assert_eq!(result.state.registers[GuestState::RSP], 0x11e8);
+    }
+
+    #[test]
+    fn fast_path_handles_movzx_movsx_imul_and_cmov() {
+        let code = [
+            0xb8, 0x80, 0xff, 0xff, 0xff, // mov eax, 0xffffff80
+            0x0f, 0xb6, 0xc8, // movzx ecx, al
+            0x0f, 0xbe, 0xd0, // movsx edx, al
+            0xb8, 3, 0, 0, 0, // mov eax, 3
+            0xbb, 4, 0, 0, 0, // mov ebx, 4
+            0x0f, 0xaf, 0xc3, // imul eax, ebx
+            0x31, 0xc0, // xor eax, eax (sets ZF)
+            0xbb, 7, 0, 0, 0, // mov ebx, 7
+            0x0f, 0x44, 0xc3, // cmove eax, ebx
+            0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.registers[GuestState::RCX], 0x80);
+        assert_eq!(result.state.registers[GuestState::RDX], 0xffff_ff80);
+        assert_eq!(result.state.rax(), 7);
+    }
+
+    #[test]
+    fn invalid_fe_group_reads_a_faulting_operand_before_unsupported() {
+        // fe /2 with an absolute unmapped operand: the generic decoder reads first and reports
+        // Memory; the fast path must keep the same error precedence.
+        let code = [0xfe, 0x14, 0x25, 0x00, 0x00, 0x00, 0x70, 0xf4];
+        let error = try_run(&code, &[]).expect_err("faulting operand must fail");
+        assert!(
+            matches!(error, CpuError::Memory { .. }),
+            "expected Memory, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn unsupported_two_byte_opcode_falls_through_without_consuming_the_second_byte() {
+        let mut image = arcane_loader::load(&synthetic(&[0x0f, 0x0b], &[])).expect("load");
+        let entry = image.entry;
+        let error = Interpreter::new()
+            .run(&mut image)
+            .expect_err("ud2 is unsupported");
+        match error {
+            CpuError::Unsupported { rip, opcode } => {
+                assert_eq!(rip, entry);
+                assert_eq!(opcode, 0x0b);
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn epoch_backed_window_is_reused_across_instructions() {
+        let mut memory = EpochMemory::from_code(&[0x90, 0x90, 0xf4]);
+        let run = Interpreter::new()
+            .execute(&mut memory, 0)
+            .expect("run nop, nop, hlt");
+        assert_eq!(run.instructions, 3);
+        assert_eq!(
+            memory.fetch_calls.get(),
+            1,
+            "all three instructions must share one fetched window"
+        );
+    }
+
+    #[test]
+    fn epoch_bump_invalidates_the_window_before_the_next_instruction() {
+        // mov byte [rip+0], 0xcc writes over the nop after the store.
+        let mut memory = EpochMemory::from_code(&[0xc6, 0x05, 0, 0, 0, 0, 0xcc, 0x90, 0xf4]);
+        let error = Interpreter::new()
+            .execute(&mut memory, 0)
+            .expect_err("the modified instruction must trap");
+        match error {
+            CpuError::Breakpoint { rip, .. } => assert_eq!(rip, 7),
+            other => panic!("expected Breakpoint, got {other:?}"),
+        }
+        assert!(memory.fetch_calls.get() >= 2);
     }
 
     #[test]

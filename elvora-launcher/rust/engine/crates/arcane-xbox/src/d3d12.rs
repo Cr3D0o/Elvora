@@ -13,8 +13,13 @@ pub(crate) use arcane_platform::gpu::{
     MetalBuffer, MetalCommandQueue, MetalResourceStorage, MetalSubmission, MetalTexture,
     MetalTextureSpec, MetalTextureType,
 };
+use arcane_platform::memory_pressure::MemoryPressureEvent;
+use arcane_platform::memory_pressure::MemoryPressureMonitor;
+use arcane_platform::residency::{
+    Kept, KeptCache, ResidencyManager, ResidencyPolicy, ResidencyStats, IDLE_TIMEOUT,
+};
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// `ID3D12Device11`, the interface GTA VI requests at the observed creation call.
 pub(crate) const ID3D12_DEVICE11: [u8; 16] = [
@@ -373,7 +378,7 @@ pub(crate) const HEAP_PROPERTIES_BYTES: usize = 20;
 
 /// The fields of the published 56-byte `D3D12_RESOURCE_DESC`. Fields are read only after the
 /// caller's full descriptor has been validated as readable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ResourceDesc {
     pub dimension: u32,
     pub alignment: u64,
@@ -439,6 +444,7 @@ impl ResourceDesc {
         let mut width = self.width.max(1);
         let mut height = u64::from(self.height.max(1));
         let slices = u64::from(self.depth_or_array.max(1));
+        let samples = u64::from(self.sample_count.max(1));
         for _ in 0..self.mip_levels.max(1) {
             let blocks_x = width.div_ceil(block_width);
             let blocks_y = height.div_ceil(block_height);
@@ -446,7 +452,8 @@ impl ResourceDesc {
                 blocks_x
                     .saturating_mul(blocks_y)
                     .saturating_mul(block_bytes)
-                    .saturating_mul(slices),
+                    .saturating_mul(slices)
+                    .saturating_mul(samples),
             );
             width = (width / 2).max(1);
             height = (height / 2).max(1);
@@ -455,7 +462,7 @@ impl ResourceDesc {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct HeapProperties {
     pub kind: u32,
     pub cpu_pages: u32,
@@ -493,7 +500,7 @@ impl HeapProperties {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ResourceKind {
     Buffer,
     Texture,
@@ -511,11 +518,43 @@ pub(crate) enum NativeResource {
 pub(crate) struct ResourceRecord {
     pub refs: u32,
     pub kind: ResourceKind,
+    pub key: ResourceCacheKey,
     pub desc: ResourceDesc,
     pub heap: HeapProperties,
     pub mapped: Option<u64>,
     pub native: NativeResource,
     pub bytes: u64,
+}
+
+/// Exact identity of a released native allocation that may be reused. Two committed resources
+/// with the same descriptor, heap properties and Metal storage mode need the same native object,
+/// and D3D12 leaves a newly created resource's contents undefined, so reuse is safe once no
+/// queue work can still name the old resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ResourceCacheKey {
+    kind: ResourceKind,
+    desc: ResourceDesc,
+    heap: HeapProperties,
+    storage: MetalResourceStorage,
+}
+
+impl ResourceCacheKey {
+    pub(crate) fn new(
+        desc: ResourceDesc,
+        heap: HeapProperties,
+        storage: MetalResourceStorage,
+    ) -> Self {
+        Self {
+            kind: if desc.is_buffer() {
+                ResourceKind::Buffer
+            } else {
+                ResourceKind::Texture
+            },
+            desc,
+            heap,
+            storage,
+        }
+    }
 }
 
 /// One guest-visible command queue. It owns one real `MTLCommandQueue` and one device
@@ -762,6 +801,66 @@ impl CreateParameters {
     }
 }
 
+/// Idle resource cache and its pressure-trim totals, shared with the macOS memory-pressure
+/// callback, which never takes the GDK lock.
+struct IdleCache {
+    entries: KeptCache<ResourceCacheKey, NativeResource>,
+    pressure_trims: u64,
+    pressure_trimmed_bytes: u64,
+}
+
+impl IdleCache {
+    fn new() -> Self {
+        Self {
+            entries: KeptCache::new(),
+            pressure_trims: 0,
+            pressure_trimmed_bytes: 0,
+        }
+    }
+}
+
+type ResourceCache = Arc<Mutex<IdleCache>>;
+
+fn lock_resource_cache(cache: &ResourceCache) -> MutexGuard<'_, IdleCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn removed_totals(removed: &[Kept<ResourceCacheKey, NativeResource>]) -> (u64, u64) {
+    let bytes = removed
+        .iter()
+        .fold(0_u64, |total, entry| total.saturating_add(entry.bytes));
+    (removed.len() as u64, bytes)
+}
+
+/// Drop every idle cached native allocation under system memory pressure. The lock is released
+/// before the native objects are dropped; the pressure totals are updated in the same locked
+/// snapshot as the cache and stay separate from LRU/limit eviction counters.
+fn clear_cache_for_pressure(cache: &ResourceCache) -> (u64, u64) {
+    let (removed, totals) = {
+        let mut cache = lock_resource_cache(cache);
+        let removed = cache.entries.clear();
+        let totals = removed_totals(&removed);
+        if totals.0 != 0 {
+            cache.pressure_trims = cache.pressure_trims.saturating_add(1);
+            cache.pressure_trimmed_bytes = cache.pressure_trimmed_bytes.saturating_add(totals.1);
+        }
+        (removed, totals)
+    };
+    drop(removed);
+    totals
+}
+
+/// Apply one memory-pressure event to the idle cache. `NORMAL` is a no-op; `WARN` and `CRITICAL`
+/// drop every cached resource. The dispatch callback and the test hook both call this function.
+fn trim_cache_on_memory_pressure(cache: &ResourceCache, event: MemoryPressureEvent) -> (u64, u64) {
+    if !event.is_pressure() {
+        return (0, 0);
+    }
+    clear_cache_for_pressure(cache)
+}
+
 /// The one device state owned by a `Gdk`. The guest object and vtable are process-owned guest
 /// heap storage; the Metal backend is dropped when the last guest reference is released.
 pub(crate) struct State {
@@ -786,13 +885,16 @@ pub(crate) struct State {
     /// shared fallback symbol would hide which unobserved list method the title reached.
     pub(crate) pending_command_list_unsupported_slot: Option<usize>,
     pub(crate) resources: HashMap<u64, ResourceRecord>,
+    resource_cache: ResourceCache,
+    memory_pressure_monitor: Option<MemoryPressureMonitor>,
+    last_pressure_error: Option<String>,
+    pub(crate) residency: ResidencyManager,
     pub(crate) free_resource_objects: Vec<u64>,
     pub(crate) resource_creates: u64,
     pub(crate) resource_failures: u64,
     pub(crate) resource_releases: u64,
     pub(crate) buffer_creates: u64,
     pub(crate) texture_creates: u64,
-    pub(crate) live_native_bytes: u64,
     pub(crate) last_resource_error: Option<String>,
     pub(crate) queues: HashMap<u64, QueueRecord>,
     pub(crate) free_queue_objects: Vec<u64>,
@@ -861,13 +963,16 @@ impl State {
             pending_device_unsupported_slot: None,
             pending_command_list_unsupported_slot: None,
             resources: HashMap::new(),
+            resource_cache: Arc::new(Mutex::new(IdleCache::new())),
+            memory_pressure_monitor: None,
+            last_pressure_error: None,
+            residency: ResidencyManager::new(ResidencyPolicy::disabled()),
             free_resource_objects: Vec::new(),
             resource_creates: 0,
             resource_failures: 0,
             resource_releases: 0,
             buffer_creates: 0,
             texture_creates: 0,
-            live_native_bytes: 0,
             last_resource_error: None,
             queues: HashMap::new(),
             free_queue_objects: Vec::new(),
@@ -913,8 +1018,101 @@ impl State {
     }
 
     pub(crate) fn set_metal(&mut self, metal: Arc<MetalBackend>) {
+        // Cached native objects belong to the backend that was installed before this call.
+        self.clear_resource_cache();
         self.backend = Some(Arc::downgrade(&metal));
         self.metal = Some(metal);
+        if self.memory_pressure_monitor.is_none() {
+            let cache = Arc::clone(&self.resource_cache);
+            match MemoryPressureMonitor::start(move |event| {
+                let _ = trim_cache_on_memory_pressure(&cache, event);
+            }) {
+                Ok(monitor) => {
+                    self.memory_pressure_monitor = Some(monitor);
+                    self.last_pressure_error = None;
+                }
+                Err(error) => self.last_pressure_error = Some(error),
+            }
+        }
+    }
+
+    /// Install the working-set policy and drop cached resources that no longer fit.
+    pub(crate) fn set_residency_policy(&mut self, policy: ResidencyPolicy) {
+        self.expire_idle_resources();
+        self.residency.set_policy(policy);
+        let goal = self.residency.cache_room();
+        let evicted = lock_resource_cache(&self.resource_cache)
+            .entries
+            .trim_to(goal);
+        self.record_evictions(evicted);
+    }
+
+    /// Drop cached entries left idle past [`IDLE_TIMEOUT`]. This runs on resource operations;
+    /// on macOS the memory-pressure monitor clears the idle cache separately on WARN/CRITICAL.
+    pub(crate) fn expire_idle_resources(&mut self) {
+        let evicted = lock_resource_cache(&self.resource_cache)
+            .entries
+            .expire_idle(std::time::Instant::now(), IDLE_TIMEOUT);
+        self.record_evictions(evicted);
+    }
+
+    /// Reuse an exact cached allocation. The caller must still add the resulting record through
+    /// [`Self::add_resource`], so live-byte accounting and admission stay in one place.
+    pub(crate) fn take_cached_resource(
+        &mut self,
+        key: &ResourceCacheKey,
+    ) -> Option<(NativeResource, u64)> {
+        self.expire_idle_resources();
+        let (native, bytes) = lock_resource_cache(&self.resource_cache)
+            .entries
+            .take(key)?;
+        self.residency.record_reuse();
+        Some((native, bytes))
+    }
+
+    /// Trim idle cached resources before a fresh allocation of `incoming_bytes`.
+    pub(crate) fn trim_resources_for(&mut self, incoming_bytes: u64) {
+        self.expire_idle_resources();
+        let goal = self.residency.trim_goal_before(incoming_bytes);
+        let evicted = lock_resource_cache(&self.resource_cache)
+            .entries
+            .trim_to(goal);
+        self.record_evictions(evicted);
+    }
+
+    /// Keep one drained, unmapped native allocation for exact-match reuse within the working-set
+    /// room left by the current policy.
+    pub(crate) fn keep_resource(&mut self, record: ResourceRecord) {
+        self.expire_idle_resources();
+        let ResourceRecord {
+            key, native, bytes, ..
+        } = record;
+        let limit = self.residency.cache_room();
+        let evicted = {
+            let mut cache = lock_resource_cache(&self.resource_cache);
+            cache.entries.insert(key, native, bytes, limit)
+        };
+        if let Some(evicted) = evicted {
+            self.record_evictions(evicted);
+        }
+    }
+
+    /// Drop every cached native object without counting the teardown as LRU eviction.
+    pub(crate) fn clear_resource_cache(&mut self) {
+        let removed = {
+            let mut cache = lock_resource_cache(&self.resource_cache);
+            cache.entries.clear()
+        };
+        drop(removed);
+    }
+
+    fn record_evictions(&mut self, evicted: Vec<Kept<ResourceCacheKey, NativeResource>>) {
+        if evicted.is_empty() {
+            return;
+        }
+        let (count, bytes) = removed_totals(&evicted);
+        self.residency.record_evictions(count, bytes);
+        drop(evicted);
     }
 
     /// Recreate the strong reference from the Part 1 process-owned backend after a final guest
@@ -954,6 +1152,7 @@ impl State {
         if self.refs == 0 {
             self.metal = None;
             self.info = None;
+            self.clear_resource_cache();
         }
         self.refs
     }
@@ -1000,14 +1199,14 @@ impl State {
             ResourceKind::Buffer => self.buffer_creates = self.buffer_creates.saturating_add(1),
             ResourceKind::Texture => self.texture_creates = self.texture_creates.saturating_add(1),
         }
-        self.live_native_bytes = self.live_native_bytes.saturating_add(record.bytes);
+        self.residency.admit_live(record.bytes);
         self.resources.insert(storage, record);
     }
 
     pub(crate) fn take_resource(&mut self, storage: u64) -> Option<ResourceRecord> {
         let record = self.resources.remove(&storage)?;
         self.resource_releases = self.resource_releases.saturating_add(1);
-        self.live_native_bytes = self.live_native_bytes.saturating_sub(record.bytes);
+        self.residency.release_live(record.bytes);
         self.free_resource_objects.push(storage);
         Some(record)
     }
@@ -1109,6 +1308,21 @@ impl State {
     }
 
     pub(crate) fn status(&self) -> Status {
+        let (cached_resources, cached_bytes, pressure_trims, pressure_trimmed_bytes) = {
+            let cache = lock_resource_cache(&self.resource_cache);
+            (
+                cache.entries.len() as u64,
+                cache.entries.bytes(),
+                cache.pressure_trims,
+                cache.pressure_trimmed_bytes,
+            )
+        };
+        let residency = self.residency.stats(
+            cached_resources,
+            cached_bytes,
+            pressure_trims,
+            pressure_trimmed_bytes,
+        );
         Status {
             create_calls: self.create_calls,
             created: self.refs > 0 && self.metal.is_some(),
@@ -1132,8 +1346,10 @@ impl State {
                 .values()
                 .filter(|record| record.kind == ResourceKind::Texture)
                 .count() as u64,
-            live_native_bytes: self.live_native_bytes,
+            live_native_bytes: self.residency.live_bytes(),
             last_resource_error: self.last_resource_error.clone(),
+            residency,
+            last_pressure_error: self.last_pressure_error.clone(),
             queues_created: self.queue_creates,
             queues_live: self.queues.len() as u64,
             queue_releases: self.queue_releases,
@@ -1210,6 +1426,8 @@ pub struct Status {
     pub textures_live: u64,
     pub live_native_bytes: u64,
     pub last_resource_error: Option<String>,
+    pub residency: ResidencyStats,
+    pub last_pressure_error: Option<String>,
     pub queues_created: u64,
     pub queues_live: u64,
     pub queue_releases: u64,
@@ -1253,10 +1471,181 @@ pub struct Status {
 mod tests {
     use super::*;
 
+    fn deliver_pressure(state: &State, event: MemoryPressureEvent) {
+        state
+            .memory_pressure_monitor
+            .as_ref()
+            .expect("memory-pressure monitor")
+            .deliver_for_test(event);
+    }
+
     #[test]
     fn the_real_backend_is_send_and_sync_for_the_gdk_mutex() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<MetalBackend>();
+    }
+
+    #[test]
+    fn memory_pressure_drops_only_cached_idle_resources() {
+        let Ok(metal) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping memory-pressure trim test: this Mac has no Metal device");
+            return;
+        };
+        const U: u64 = 64 << 10;
+        let buffer_desc = |bytes: u64| {
+            let mut raw = [0_u8; RESOURCE_DESC_BYTES];
+            raw[0..4].copy_from_slice(&1_u32.to_le_bytes());
+            raw[16..24].copy_from_slice(&bytes.to_le_bytes());
+            raw[24..28].copy_from_slice(&1_u32.to_le_bytes());
+            raw[28..30].copy_from_slice(&1_u16.to_le_bytes());
+            raw[30..32].copy_from_slice(&1_u16.to_le_bytes());
+            raw[36..40].copy_from_slice(&1_u32.to_le_bytes());
+            ResourceDesc::parse(&raw)
+        };
+        let metal = Arc::new(metal);
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let mut state = State::new();
+        state.set_metal(Arc::clone(&metal));
+        state.set_residency_policy(ResidencyPolicy::new(8 * U, U, 4 * U));
+
+        let live_desc = buffer_desc(U);
+        let live_key = ResourceCacheKey::new(live_desc, heap, MetalResourceStorage::Private);
+        let live_buffer = metal
+            .allocate_buffer(U, MetalResourceStorage::Private)
+            .expect("live Metal buffer");
+        state.add_resource(
+            0x1000,
+            ResourceRecord {
+                refs: 1,
+                kind: ResourceKind::Buffer,
+                key: live_key,
+                desc: live_desc,
+                heap,
+                mapped: None,
+                native: NativeResource::Buffer(live_buffer),
+                bytes: U,
+            },
+        );
+
+        let idle_bytes = 2 * U;
+        let idle_desc = buffer_desc(idle_bytes);
+        let idle_key = ResourceCacheKey::new(idle_desc, heap, MetalResourceStorage::Private);
+        let idle_buffer = metal
+            .allocate_buffer(idle_bytes, MetalResourceStorage::Private)
+            .expect("idle Metal buffer");
+        state.keep_resource(ResourceRecord {
+            refs: 1,
+            kind: ResourceKind::Buffer,
+            key: idle_key,
+            desc: idle_desc,
+            heap,
+            mapped: None,
+            native: NativeResource::Buffer(idle_buffer),
+            bytes: idle_bytes,
+        });
+
+        let before = state.status();
+        assert!(state.memory_pressure_monitor.as_ref().is_some());
+        assert!(before.last_pressure_error.is_none());
+        assert_eq!(before.buffers_live, 1);
+        assert_eq!(before.live_native_bytes, U);
+        assert_eq!(before.residency.cached_resources, 1);
+        assert_eq!(before.residency.cached_bytes, idle_bytes);
+        assert_eq!(before.residency.evictions, 0);
+        assert_eq!(before.residency.pressure_trims, 0);
+        assert_eq!(before.residency.pressure_trimmed_bytes, 0);
+
+        deliver_pressure(&state, MemoryPressureEvent::NORMAL);
+        assert_eq!(state.status().residency.cached_resources, 1);
+
+        deliver_pressure(&state, MemoryPressureEvent::WARN);
+        let after = state.status();
+        assert!(after.last_pressure_error.is_none());
+        assert_eq!(after.residency.cached_resources, 0);
+        assert_eq!(after.residency.cached_bytes, 0);
+        assert_eq!(after.buffers_live, 1);
+        assert_eq!(after.live_native_bytes, U);
+        assert_eq!(after.residency.live_bytes, U);
+        assert_eq!(after.residency.evictions, before.residency.evictions);
+        assert_eq!(
+            after.residency.evicted_bytes,
+            before.residency.evicted_bytes
+        );
+        assert_eq!(after.residency.reuse_hits, before.residency.reuse_hits);
+        assert_eq!(after.residency.pressure_trims, 1);
+        assert_eq!(after.residency.pressure_trimmed_bytes, idle_bytes);
+        assert_eq!(state.resources.len(), 1);
+
+        deliver_pressure(&state, MemoryPressureEvent::CRITICAL);
+        let after_empty = state.status();
+        assert_eq!(after_empty.residency.pressure_trims, 1);
+        assert_eq!(after_empty.residency.pressure_trimmed_bytes, idle_bytes);
+
+        let later_desc = buffer_desc(U);
+        let later_key = ResourceCacheKey::new(later_desc, heap, MetalResourceStorage::Private);
+        let later_buffer = metal
+            .allocate_buffer(U, MetalResourceStorage::Private)
+            .expect("later idle Metal buffer");
+        state.keep_resource(ResourceRecord {
+            refs: 1,
+            kind: ResourceKind::Buffer,
+            key: later_key,
+            desc: later_desc,
+            heap,
+            mapped: None,
+            native: NativeResource::Buffer(later_buffer),
+            bytes: U,
+        });
+        let after_cache = state.status();
+        assert_eq!(after_cache.residency.cached_resources, 1);
+        assert_eq!(after_cache.residency.cached_bytes, U);
+        assert_eq!(after_cache.residency.evictions, before.residency.evictions);
+    }
+
+    #[test]
+    fn texture_estimate_counts_samples_and_cache_key_covers_heap_and_storage() {
+        let mut desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let single_sample = desc.estimated_bytes();
+        assert_eq!(single_sample, 64 * 64 * 4);
+        desc.sample_count = 4;
+        assert_eq!(desc.estimated_bytes(), single_sample * 4);
+
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let key = ResourceCacheKey::new(desc, heap, MetalResourceStorage::Private);
+        let mut other_nodes = heap;
+        other_nodes.creation_nodes = 2;
+        assert_ne!(
+            key,
+            ResourceCacheKey::new(desc, other_nodes, MetalResourceStorage::Private)
+        );
+        assert_ne!(
+            key,
+            ResourceCacheKey::new(desc, heap, MetalResourceStorage::Shared)
+        );
     }
 
     #[test]

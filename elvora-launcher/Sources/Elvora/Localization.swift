@@ -120,6 +120,7 @@ enum T {
         case unlockLeftOutEncrypted, unlockLeftOutNotRelinked
         case unreadableDump
         case xboxTitle, xboxNotSupported, xboxCheckArcane, xboxCheckArcaneDetail, xboxArcaneChecking, xboxArcaneCancel, xboxArcaneCancelled, xboxArcaneBlocked, xboxArcaneReady, xboxArcaneFailed, xboxArcaneStages, xboxArcaneRecheck, xboxArcaneRecheckDetail
+        case xboxPlayNative, xboxPlayNativeDetail, xboxPlayNativeStarting, xboxPlayNativeRunning, xboxPlayNativeStopping, xboxPlayNativeStopped, xboxPlayNativeStop, xboxPlayNativeStopDetail, xboxPlayNativeAlreadyRunning, xboxNativeSessionEnded, xboxNativePreflightSkipped
         case xboxPlayVX, xboxPlayVXDetail, xboxPlayStarting, xboxPlayRunning, xboxPlayStop, xboxPlayStopDetail, xboxPlayStopping, xboxPlayStopped, xboxPlayFailed, xboxPlayReadiness, xboxPlayReadinessReady, xboxPlayOpenLog
         case xboxVXNoExecutable, xboxVXDiagnosticRunning, xboxVXAlreadyRunning, xboxVXStillStopping, xboxVXStopFirst, xboxVXPreflightSkipped, xboxVXTitleExited, xboxVXGPUFailed, xboxVXGPUStopped, xboxRuntimePanel, xboxRuntimePanelDetail
         case togetherIntro, togetherIntroDetail, togetherEmail, togetherSendCode, togetherWithWebsite, togetherWithWebsiteDetail, togetherCodeSent, togetherCode, togetherSignIn, togetherOtherEmail, togetherTypeCode, togetherOpenWebsite, togetherWelcome, togetherSignOut, togetherOnline, togetherConnected, togetherConnecting, togetherSignedOutElsewhere, togetherEmailInvalid, togetherCodeWrong, togetherCodeExpired, togetherCodeLocked, togetherTooMany, togetherUnreachable

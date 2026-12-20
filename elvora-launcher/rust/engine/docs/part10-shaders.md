@@ -99,8 +99,10 @@ loop because no game shader request reaches it.
 
 ### Persistent translated-MSL cache
 
-The GTA image-copy probe stores the **translated MSL**, not a compiled Metal pipeline. On a cache hit
-it skips the RDNA→MSL translation, then still invokes Apple's Metal compiler. It stores MSL only
+The GTA image-copy probe stores the **optimized MSL**, not a compiled Metal pipeline. The RDNA
+body is decoded and optimized before the cache lookup for validation and metrics (`rdna_optimizer=v1`
+fields in the `S SHADER` report); a cache hit reuses the stored source, and Apple's Metal compiler
+still runs on it. The cache identity is `metal:msl3.1:gta-image-copy-msl:v3`. It stores MSL only
 after Metal accepts it. A stale cached MSL that fails to compile is removed and rebuilt from the real
 RDNA input. A cached MSL whose dispatch produces wrong pixels is also invalidated, so the next probe
 rebuilds it. The `S SHADER` line reports `msl_cache=Hit/Miss`, byte count and store state.
