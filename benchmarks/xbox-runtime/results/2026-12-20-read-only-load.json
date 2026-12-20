@@ -1,0 +1,146 @@
+{
+  "generated_at": "2026-12-20T04:28:56Z",
+  "host": {
+    "machine": "arm64",
+    "platform": "macOS-27.2.1-arm64-arm-64bit"
+  },
+  "method": "release arcane under /usr/bin/time -l; maximum resident set size and peak memory footprint from macOS time; instructions_per_second from the astrix line; one warmup followed by the recorded samples",
+  "package": "/Volumes/T7 Shield/PS5/GTA6",
+  "profiles": {
+    "arcane-xbox": {
+      "arguments": [
+        "xbox",
+        "/Volumes/T7 Shield/PS5/GTA6"
+      ],
+      "command": "elvora-launcher/rust/target/release/arcane xbox '/Volumes/T7 Shield/PS5/GTA6'",
+      "limits": {
+        "max_peak_footprint_bytes": 16000000,
+        "max_rss_bytes": 32000000
+      },
+      "samples": [
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 7929856,
+          "peak_footprint_bytes": 2425288,
+          "real_seconds": 0.04,
+          "sys_seconds": 0.0,
+          "user_seconds": 0.0
+        },
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 7995392,
+          "peak_footprint_bytes": 2490824,
+          "real_seconds": 0.04,
+          "sys_seconds": 0.0,
+          "user_seconds": 0.0
+        },
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 7995392,
+          "peak_footprint_bytes": 2490824,
+          "real_seconds": 0.03,
+          "sys_seconds": 0.0,
+          "user_seconds": 0.0
+        }
+      ],
+      "summary": {
+        "max_rss_bytes_max": 7995392,
+        "max_rss_bytes_median": 7995392,
+        "peak_footprint_bytes_max": 2490824,
+        "peak_footprint_bytes_median": 2490824,
+        "real_seconds_median": 0.04
+      }
+    },
+    "xbox-load": {
+      "arguments": [
+        "xbox-load",
+        "/Volumes/T7 Shield/PS5/GTA6"
+      ],
+      "command": "elvora-launcher/rust/target/release/arcane xbox-load '/Volumes/T7 Shield/PS5/GTA6'",
+      "limits": {
+        "max_peak_footprint_bytes": 160000000,
+        "max_rss_bytes": 170000000
+      },
+      "samples": [
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 135282688,
+          "peak_footprint_bytes": 128369264,
+          "real_seconds": 0.09,
+          "sys_seconds": 0.02,
+          "user_seconds": 0.02
+        },
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 135217152,
+          "peak_footprint_bytes": 128320064,
+          "real_seconds": 0.08,
+          "sys_seconds": 0.02,
+          "user_seconds": 0.02
+        },
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 135233536,
+          "peak_footprint_bytes": 128352856,
+          "real_seconds": 0.08,
+          "sys_seconds": 0.02,
+          "user_seconds": 0.02
+        }
+      ],
+      "summary": {
+        "max_rss_bytes_max": 135282688,
+        "max_rss_bytes_median": 135233536,
+        "peak_footprint_bytes_max": 128369264,
+        "peak_footprint_bytes_median": 128352856,
+        "real_seconds_median": 0.08
+      }
+    },
+    "xbox-map": {
+      "arguments": [
+        "xbox-map",
+        "/Volumes/T7 Shield/PS5/GTA6"
+      ],
+      "command": "elvora-launcher/rust/target/release/arcane xbox-map '/Volumes/T7 Shield/PS5/GTA6'",
+      "limits": {
+        "max_peak_footprint_bytes": 205000000,
+        "max_rss_bytes": 240000000
+      },
+      "samples": [
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 193806336,
+          "peak_footprint_bytes": 188334680,
+          "real_seconds": 0.05,
+          "sys_seconds": 0.02,
+          "user_seconds": 0.02
+        },
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 193855488,
+          "peak_footprint_bytes": 188367424,
+          "real_seconds": 0.05,
+          "sys_seconds": 0.03,
+          "user_seconds": 0.02
+        },
+        {
+          "exit_code": 0,
+          "max_rss_bytes": 193806336,
+          "peak_footprint_bytes": 188318272,
+          "real_seconds": 0.05,
+          "sys_seconds": 0.03,
+          "user_seconds": 0.02
+        }
+      ],
+      "summary": {
+        "max_rss_bytes_max": 193855488,
+        "max_rss_bytes_median": 193806336,
+        "peak_footprint_bytes_max": 188367424,
+        "peak_footprint_bytes_median": 188334680,
+        "real_seconds_median": 0.05
+      }
+    }
+  },
+  "samples_per_profile": 3,
+  "schema": 1,
+  "warmups": 1
+}

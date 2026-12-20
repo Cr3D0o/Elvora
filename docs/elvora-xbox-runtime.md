@@ -375,6 +375,12 @@ Streaming the host mapper changed `arcane xbox-map` read-only load from 312.84�
 The 1 MiB reusable buffer accounts for the footprint increase. `arcane xbox` inspect does not map
 the image; it stays at about 7.9–8.0 MB max RSS and 2.4–2.5 MB peak footprint.
 
+The saved 50M benchmark record, limits, and reproduction commands are in
+[`benchmarks/xbox-runtime/README.md`](../benchmarks/xbox-runtime/README.md). The normal Rust test
+suite also runs [`memory_regression.rs`](../elvora-launcher/rust/engine/crates/arcane/tests/memory_regression.rs)
+with synthetic 32 MiB loads and a throughput floor, so a full-file copy or large slowdown fails
+`cargo test -p arcane`.
+
 ### IAT binding (`arcane-xbox::imports`)
 
 Import descriptors, lookup thunks and IAT slots are parsed with every read bounded by the file.

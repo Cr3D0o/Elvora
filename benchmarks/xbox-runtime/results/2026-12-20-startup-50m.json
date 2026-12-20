@@ -1,0 +1,96 @@
+{
+  "generated_at": "2026-12-20T04:29:18Z",
+  "host": {
+    "machine": "arm64",
+    "platform": "macOS-27.2.1-arm64-arm-64bit"
+  },
+  "method": "release arcane under /usr/bin/time -l; maximum resident set size and peak memory footprint from macOS time; instructions_per_second from the astrix line; one warmup followed by the recorded samples",
+  "package": "/Volumes/T7 Shield/PS5/GTA6",
+  "profiles": {
+    "xbox-start-50m": {
+      "arguments": [
+        "xbox-start",
+        "/Volumes/T7 Shield/PS5/GTA6",
+        "--execute",
+        "50000000"
+      ],
+      "command": "elvora-launcher/rust/target/release/arcane xbox-start '/Volumes/T7 Shield/PS5/GTA6' --execute 50000000",
+      "limits": {
+        "max_peak_footprint_bytes": 270000000,
+        "max_rss_bytes": 285000000,
+        "min_median_instructions_per_second": 8000000
+      },
+      "samples": [
+        {
+          "astrix": {
+            "execute_ms": 5403,
+            "guest_heap_peak": 524288,
+            "install_ms": 0,
+            "instructions": 50000000,
+            "instructions_per_second": 9088379,
+            "load_ms": 98,
+            "tls_ms": 0,
+            "total_ms": 5501
+          },
+          "exit_code": 0,
+          "max_rss_bytes": 232144896,
+          "peak_footprint_bytes": 222462960,
+          "real_seconds": 5.58,
+          "sys_seconds": 0.56,
+          "user_seconds": 5.33
+        },
+        {
+          "astrix": {
+            "execute_ms": 5412,
+            "guest_heap_peak": 524288,
+            "install_ms": 0,
+            "instructions": 50000000,
+            "instructions_per_second": 9067372,
+            "load_ms": 101,
+            "tls_ms": 0,
+            "total_ms": 5514
+          },
+          "exit_code": 0,
+          "max_rss_bytes": 232046592,
+          "peak_footprint_bytes": 222364656,
+          "real_seconds": 5.59,
+          "sys_seconds": 0.46,
+          "user_seconds": 5.34
+        },
+        {
+          "astrix": {
+            "execute_ms": 5444,
+            "guest_heap_peak": 524288,
+            "install_ms": 0,
+            "instructions": 50000000,
+            "instructions_per_second": 9018737,
+            "load_ms": 99,
+            "tls_ms": 0,
+            "total_ms": 5544
+          },
+          "exit_code": 0,
+          "max_rss_bytes": 232275968,
+          "peak_footprint_bytes": 222610440,
+          "real_seconds": 5.62,
+          "sys_seconds": 0.44,
+          "user_seconds": 5.37
+        }
+      ],
+      "summary": {
+        "execute_ms_median": 5412,
+        "instructions": 50000000,
+        "instructions_per_second_median": 9067372,
+        "instructions_per_second_min": 9018737,
+        "load_ms_median": 99,
+        "max_rss_bytes_max": 232275968,
+        "max_rss_bytes_median": 232144896,
+        "peak_footprint_bytes_max": 222610440,
+        "peak_footprint_bytes_median": 222462960,
+        "real_seconds_median": 5.59
+      }
+    }
+  },
+  "samples_per_profile": 3,
+  "schema": 1,
+  "warmups": 1
+}
