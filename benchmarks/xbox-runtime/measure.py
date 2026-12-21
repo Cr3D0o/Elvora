@@ -41,6 +41,7 @@ TIMES = re.compile(
     re.MULTILINE,
 )
 ASTRIX = re.compile(r"^astrix:\s*(.*)$", re.MULTILINE)
+GUEST_MEMORY = re.compile(r"^memory:\s*(.*)$", re.MULTILINE)
 SWAP_USED = re.compile(r"used\s*=\s*([0-9.]+)M")
 ASSET_HEADER = re.compile(
     r"^(.+):\s*(\d+)\s+resources,\s*(\d+)\s+prefetch job\(s\)\s+queued\s*$",
@@ -52,6 +53,7 @@ PROFILE_NAMES = (
     "arcane-xbox",
     "xbox-load",
     "xbox-map",
+    "xbox-start-1000",
     "xbox-start-50m",
     "profile-frames",
     "profile-frames-noreadback",
@@ -59,6 +61,8 @@ PROFILE_NAMES = (
 )
 DEFAULT_PROFILES = PROFILE_NAMES
 RENDER_PROFILES = {"profile-frames", "profile-frames-noreadback"}
+START_INSTRUCTIONS = {"xbox-start-1000": 1000, "xbox-start-50m": 50_000_000}
+GUEST_MEMORY_PROFILES = {"xbox-load", *START_INSTRUCTIONS}
 SWAP_POLL_SECONDS = 0.05
 
 # Absolute guard rails for this Mac. They are set between the improved measurements
@@ -77,6 +81,12 @@ LIMITS = {
     "xbox-map": {
         "max_rss_bytes": 240_000_000,
         "max_peak_footprint_bytes": 205_000_000,
+    },
+    "xbox-start-1000": {
+        "max_rss_bytes": 230_000_000,
+        "max_peak_footprint_bytes": 220_000_000,
+        "max_guest_committed_bytes": 240_000_000,
+        "max_real_seconds": 15.0,
     },
     "xbox-start-50m": {
         "max_rss_bytes": 285_000_000,
@@ -101,6 +111,14 @@ LIMITS = {
     },
 }
 
+# Guest committed-memory guard rails for older saved records whose limits cannot
+# change without making those records fail the stale-limit check. The new profile
+# carries its own max_guest_committed_bytes limit in LIMITS.
+GUEST_MEMORY_LIMITS = {
+    "xbox-load": 220_000_000,
+    "xbox-start-50m": 245_000_000,
+}
+
 
 def profile_program(name: str, arcane: Path, xbox_assets: Path) -> Path:
     if name == "asset-load":
@@ -122,6 +140,8 @@ def profile_args(name: str, package: Path) -> list[str]:
         return ["xbox-load", str(package)]
     if name == "xbox-map":
         return ["xbox-map", str(package)]
+    if name == "xbox-start-1000":
+        return ["xbox-start", str(package), "--execute", "1000"]
     if name == "xbox-start-50m":
         return ["xbox-start", str(package), "--execute", "50000000"]
     if name == "profile-frames":
@@ -182,6 +202,31 @@ def parse_astrix(stdout: str) -> dict[str, str] | None:
         key, separator, value = pair.partition("=")
         if separator:
             fields[key] = value
+    return fields
+
+
+def parse_guest_memory(stdout: str) -> dict[str, int | float] | None:
+    matches = GUEST_MEMORY.findall(stdout)
+    if not matches:
+        return None
+    fields: dict[str, int | float] = {}
+    for pair in matches[-1].split():
+        key, separator, value = pair.partition("=")
+        if not separator:
+            continue
+        if key == "fragmentation":
+            try:
+                fields["fragmentation_percent"] = float(value.rstrip("%"))
+            except ValueError:
+                pass
+        else:
+            try:
+                fields[key] = int(value)
+            except ValueError:
+                continue
+    required = ("reserved", "committed", "writable", "regions", "free", "largest_free")
+    if any(not isinstance(fields.get(key), int) for key in required):
+        return None
     return fields
 
 
@@ -435,6 +480,15 @@ def run_sample(
                 f"{profile} did not print a JSON render report:\n{result.stdout}\n{result.stderr}"
             )
         sample["render"] = render
+    guest_memory = parse_guest_memory(result.stdout)
+    if profile in GUEST_MEMORY_PROFILES:
+        if guest_memory is None:
+            raise SystemExit(
+                f"{profile} did not print a complete memory: line:\n{result.stdout}"
+            )
+        sample["guest_memory"] = guest_memory
+    elif guest_memory is not None:
+        sample["guest_memory"] = guest_memory
     if profile == "asset-load":
         asset_load = parse_asset_load(result.stdout)
         if asset_load is None:
@@ -486,14 +540,31 @@ def run_sample(
                 raise SystemExit(
                     f"{profile} reported partial GPU timestamp coverage: {render.get('gpu_timed_frames')}/{frames}"
                 )
-    if profile == "xbox-start-50m":
+    if profile in START_INSTRUCTIONS:
+        expected = START_INSTRUCTIONS[profile]
         if "astrix" not in sample:
             raise SystemExit(f"{profile} did not print an astrix line:\n{result.stdout}")
         astrix_sample = sample["astrix"]
         assert isinstance(astrix_sample, dict)
-        if astrix_sample.get("instructions") != 50_000_000:
+        if astrix_sample.get("instructions") != expected:
             raise SystemExit(
-                f"{profile} executed {astrix_sample.get('instructions')} instructions, not 50000000"
+                f"{profile} executed {astrix_sample.get('instructions')} instructions, not {expected}"
+            )
+        entry_marker = f"executed {expected} instruction(s)"
+        if not any(
+            line.startswith("F ENTRY:") and entry_marker in line
+            for line in result.stdout.splitlines()
+        ):
+            raise SystemExit(
+                f"{profile} F ENTRY line does not report {entry_marker}:\n{result.stdout}"
+            )
+        stop_line = (
+            f"K START: STOPPED — instruction budget {expected} reached after "
+            f"{expected} instruction(s)"
+        )
+        if not any(line.startswith(stop_line) for line in result.stdout.splitlines()):
+            raise SystemExit(
+                f"{profile} did not print the expected stop line {stop_line!r}:\n{result.stdout}"
             )
     return sample
 
@@ -589,24 +660,31 @@ def summarize(profile: str, samples: list[dict[str, object]]) -> dict[str, objec
             "execute_ms",
             "total_ms",
         ):
-            if all(phase in entry for entry in astrix_entries):
-                summary[f"{phase}_median"] = int(
-                    statistics.median(int(entry[phase]) for entry in astrix_entries)
-                )
-    if profile == "xbox-start-50m":
+            value = numeric_median(samples, "astrix", phase)
+            if value is not None:
+                summary[f"{phase}_median"] = int(value)
+    if profile in START_INSTRUCTIONS:
+        expected = START_INSTRUCTIONS[profile]
         astrix = [sample["astrix"] for sample in samples]
         throughputs = [int(entry["instructions_per_second"]) for entry in astrix]  # type: ignore[index]
-        execute_ms = [int(entry["execute_ms"]) for entry in astrix]  # type: ignore[index]
-        load_ms = [int(entry["load_ms"]) for entry in astrix]  # type: ignore[index]
         summary.update(
             {
-                "instructions": 50_000_000,
+                "instructions": expected,
                 "instructions_per_second_min": min(throughputs),
                 "instructions_per_second_median": int(statistics.median(throughputs)),
-                "execute_ms_median": int(statistics.median(execute_ms)),
-                "load_ms_median": int(statistics.median(load_ms)),
             }
         )
+    if any(isinstance(sample.get("guest_memory"), dict) for sample in samples):
+        guest_fields = {
+            "guest_reserved_bytes_median": "reserved",
+            "guest_committed_bytes_median": "committed",
+            "guest_writable_bytes_median": "writable",
+            "guest_regions_median": "regions",
+            "guest_free_bytes_median": "free",
+            "guest_largest_free_bytes_median": "largest_free",
+        }
+        for label, key in guest_fields.items():
+            summary[label] = numeric_median(samples, "guest_memory", key)
     if profile in RENDER_PROFILES:
         render_fields = {
             "mean_frame_ms_median": ("render", "mean_frame_ms"),
@@ -767,6 +845,9 @@ def check_baseline(
                     )
         footprint_limit = limits.get("max_peak_footprint_bytes")
         throughput_limit = limits.get("min_median_instructions_per_second")
+        guest_limit = limits.get("max_guest_committed_bytes")
+        if guest_limit is None:
+            guest_limit = GUEST_MEMORY_LIMITS.get(name)
         line = (
             f"{name}: max_rss={summary.get('max_rss_bytes_max')} B "
             f"(limit {rss_limit}), peak_footprint={summary.get('peak_footprint_bytes_max')} B "
@@ -780,6 +861,21 @@ def check_baseline(
             profile_failures.append(
                 f"{name}: peak footprint {summary['peak_footprint_bytes_max']} exceeds {footprint_limit}"
             )
+        measured_committed = summary.get("guest_committed_bytes_median")
+        if name in GUEST_MEMORY_PROFILES or guest_limit is not None:
+            if guest_limit is not None:
+                line += (
+                    f", guest_committed_bytes_median={measured_committed} B "
+                    f"(limit {guest_limit})"
+                )
+            if measured_committed is None:
+                profile_failures.append(
+                    f"{name}: guest committed memory measurement is missing"
+                )
+            elif guest_limit is not None and int(measured_committed) > int(guest_limit):
+                profile_failures.append(
+                    f"{name}: median guest committed memory {measured_committed} exceeds {guest_limit}"
+                )
         if throughput_limit is not None:
             measured_throughput = summary.get("instructions_per_second_median")
             line += f", throughput_median={measured_throughput} instr/s (min {throughput_limit})"

@@ -4,7 +4,7 @@
 //! imports are extracted for the HLE runtime to bind. Module graphs and cross-module resolution
 //! remain separate milestones; this loader never touches host memory outside its arena.
 
-use arcane_abi::{align_down, align_up};
+use arcane_abi::{align_down, align_up, GUEST_PAGE_SIZE};
 use arcane_elf::{
     ElfError, ElfInfo, Relocation, SceImport, PT_LOAD, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT,
 };
@@ -113,6 +113,11 @@ pub fn load(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
     let reserve = usize::try_from(highest).map_err(|_| {
         LoadError::Image("the image is larger than this machine can address".to_owned())
     })?;
+    // Keep one extra guest page beyond the image for a read-only runtime object such as the
+    // stack canary. It is not committed here, so it costs no physical memory unless mapped.
+    let reserve = reserve.checked_add(GUEST_PAGE_SIZE).ok_or_else(|| {
+        LoadError::Image("the image is larger than this machine can address".to_owned())
+    })?;
     let mut arena = GuestArena::reserve(reserve)?;
 
     let mut ordered = segments.clone();
@@ -209,6 +214,62 @@ fn relocation_imports(relocations: &[Relocation], imports: &[SceImport]) -> Vec<
 }
 
 impl LoadedImage {
+    /// Maps a small guest object on a fresh read-only page after the loaded image segments.
+    /// The object is readable at the returned guest address, cannot be written by guest code,
+    /// and never overlaps or reuses image bytes. Returns the guest address of the object.
+    pub fn map_read_only_object(&mut self, value: &[u8]) -> Result<u64, LoadError> {
+        if value.is_empty() {
+            return Err(LoadError::Image(
+                "a read-only guest object cannot be empty".to_owned(),
+            ));
+        }
+        let page = self.arena.page_size();
+        if value.len() > page {
+            return Err(LoadError::Image(format!(
+                "a read-only guest object of {} bytes exceeds one {page}-byte page",
+                value.len()
+            )));
+        }
+        let highest = self
+            .segments
+            .iter()
+            .filter_map(|segment| segment.vaddr.checked_add(segment.memsz))
+            .max()
+            .unwrap_or(0);
+        let highest = usize::try_from(highest)
+            .map_err(|_| LoadError::Image("a read-only guest object is too large".to_owned()))?;
+        let start = align_up(highest, page).ok_or_else(|| {
+            LoadError::Image("a read-only guest object address overflows".to_owned())
+        })?;
+        let address = u64::try_from(start)
+            .map_err(|_| LoadError::Image("a read-only guest object is too large".to_owned()))?;
+        let end = start
+            .checked_add(page)
+            .ok_or_else(|| LoadError::Image("a read-only guest object overflows".to_owned()))?;
+        if end > self.arena.len() {
+            return Err(LoadError::Image(
+                "no reserved guest page is available for a read-only object".to_owned(),
+            ));
+        }
+        if self.arena.read(start, 1).is_ok() {
+            return Err(LoadError::Image(
+                "the read-only guest object page after the image is already mapped".to_owned(),
+            ));
+        }
+        self.arena.commit(start, page, true)?;
+        let written = self
+            .arena
+            .write(start, value.len())
+            .map(|target| target.copy_from_slice(value))
+            .map_err(LoadError::from);
+        if let Err(error) = written {
+            let _ = self.arena.commit(start, page, false);
+            return Err(error);
+        }
+        self.arena.commit(start, page, false)?;
+        Ok(address)
+    }
+
     /// Patches every import slot with the value `resolve` returns for its exact NID.
     ///
     /// The GOT page is made writable for the write; guest code pages are never made
@@ -339,6 +400,40 @@ mod tests {
         assert_eq!(
             image.arena.read(0x1000, 6).expect("mapped code"),
             &[0xb8, 42, 0, 0, 0, 0xf4]
+        );
+    }
+
+    #[test]
+    fn maps_a_read_only_object_on_a_fresh_page_after_the_image() {
+        let mut image = load(&synthetic(&[0xb8, 42, 0, 0, 0, 0xf4])).expect("load");
+        let value = 0xa55a_3c9e_3779_6b00_u64;
+        let address = image
+            .map_read_only_object(&value.to_le_bytes())
+            .expect("map canary");
+        let offset = usize::try_from(address).expect("object offset");
+        assert!(offset >= 0x1000 + 0x100);
+        assert_eq!(
+            image.arena.read(offset, 8).expect("read canary"),
+            &value.to_le_bytes()
+        );
+        assert!(
+            image.arena.write(offset, 1).is_err(),
+            "a read-only object refuses guest writes"
+        );
+        assert_eq!(
+            image.arena.read(0x1000, 6).expect("entry bytes"),
+            &[0xb8, 42, 0, 0, 0, 0xf4],
+            "the object does not replace image entry bytes"
+        );
+        let error = image
+            .map_read_only_object(&0x1122_3344_5566_7788_u64.to_le_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already mapped"), "{error}");
+        assert_eq!(
+            image.arena.read(offset, 8).expect("original canary"),
+            &value.to_le_bytes(),
+            "a second object cannot rewrite the mapped canary in place"
         );
     }
 

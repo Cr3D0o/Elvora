@@ -266,6 +266,11 @@ impl HostCall for GdkImport {
         state: &mut GuestState,
         memory: &mut dyn Memory,
     ) -> Result<(), CpuError> {
+        if let Some(runtime) = &self.runtime {
+            if let Some(error) = runtime.fatal_error() {
+                return Err(CpuError::Host(format!("guest thread failed: {error}")));
+            }
+        }
         if trace_enabled() {
             eprintln!("[CALL] {}!{}", self.module, self.function);
             if gdk::normalize_module(&self.module) == "xcrdapi"
@@ -1477,6 +1482,10 @@ struct ThreadRuntime {
     semaphore_condition: Condvar,
     conditions: Mutex<HashMap<u64, Arc<GuestCondition>>>,
     tls: Option<Arc<TlsRegistry>>,
+    /// First fatal guest-thread error. A host worker that stops on an unsupported instruction
+    /// must stop the whole run instead of leaving another thread waiting forever on a
+    /// semaphore or event that worker will never signal.
+    fatal: Mutex<Option<String>>,
 }
 
 impl ThreadRuntime {
@@ -1507,12 +1516,58 @@ impl ThreadRuntime {
             semaphore_condition: Condvar::new(),
             conditions: Mutex::new(HashMap::new()),
             tls: None,
+            fatal: Mutex::new(None),
         }
     }
 
     fn with_tls_registry(mut self, tls: Option<Arc<TlsRegistry>>) -> Self {
         self.tls = tls;
         self
+    }
+
+    /// Records the first fatal worker failure. Later failures keep the original cause. Every
+    /// guest wait condition is notified so a thread blocked in a wait wakes and observes it.
+    fn record_fatal(&self, error: String) {
+        if let Ok(mut fatal) = self.fatal.lock() {
+            if fatal.is_none() {
+                *fatal = Some(error);
+            }
+        }
+        self.event_condition.notify_all();
+        self.mutex_condition.notify_all();
+        self.semaphore_condition.notify_all();
+        if let Ok(conditions) = self.conditions.lock() {
+            for condition in conditions.values() {
+                condition.wake.notify_all();
+            }
+        }
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal.lock().ok().and_then(|fatal| fatal.clone())
+    }
+
+    fn fatal_wait_error(&self) -> Result<(), CpuError> {
+        if let Some(error) = self.fatal_error() {
+            return Err(CpuError::Host(format!("guest thread failed: {error}")));
+        }
+        Ok(())
+    }
+
+    /// Sleeps for at most `duration`, checking for a fatal worker failure every 10 ms so a
+    /// guest `Sleep` cannot hide a dead worker for its full timeout.
+    fn sleep_interruptible(&self, duration: Duration) -> Result<(), CpuError> {
+        let started = std::time::Instant::now();
+        loop {
+            self.fatal_wait_error()?;
+            let Some(remaining) = duration.checked_sub(started.elapsed()) else {
+                return Ok(());
+            };
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
     }
 
     fn call(
@@ -1564,7 +1619,7 @@ impl ThreadRuntime {
             "Sleep" => {
                 // Sleep takes a DWORD; a guest register can carry garbage above bit 31.
                 let milliseconds = arguments.first().copied().unwrap_or(0) as u32;
-                std::thread::sleep(Duration::from_millis(u64::from(milliseconds)));
+                self.sleep_interruptible(Duration::from_millis(u64::from(milliseconds)))?;
                 Ok(0)
             }
             other => Err(CpuError::Host(format!(
@@ -1783,7 +1838,9 @@ impl ThreadRuntime {
                             let _ = space.unmap(sentinel.start);
                             space.unmap(stack.start)
                         });
-                        let _ = sender.send(Err(format!("cannot prepare thread TEB/TLS: {error}")));
+                        let message = format!("cannot prepare thread TEB/TLS: {error}");
+                        runtime_for_thread.record_fatal(message.clone());
+                        let _ = sender.send(Err(message));
                         return;
                     }
                     None => (0, None),
@@ -1815,6 +1872,9 @@ impl ThreadRuntime {
                 }
                 if trace_enabled() {
                     eprintln!("[THREAD] worker {} exits: {:?}", id, outcome);
+                }
+                if let Err(error) = &outcome {
+                    runtime_for_thread.record_fatal(error.clone());
                 }
                 let _ = sender.send(outcome);
             });
@@ -2093,26 +2153,35 @@ impl ThreadRuntime {
             })?;
             (receiver, record.join.take())
         };
-        let received = if u64::from(timeout) == INFINITE {
-            receiver
-                .recv()
-                .map_err(|_| "the guest thread disappeared".to_owned())
-        } else {
-            match receiver.recv_timeout(Duration::from_millis(u64::from(timeout))) {
-                Ok(result) => Ok(result),
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Ok(mut threads) = self.threads.lock() {
-                        if let Some(record) =
-                            threads.iter_mut().find(|record| record.handle == handle)
-                        {
-                            record.done = Some(receiver);
-                            record.join = join;
+        let deadline = (u64::from(timeout) != INFINITE)
+            .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
+        let received = loop {
+            self.fatal_wait_error()?;
+            let wait = match deadline {
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        if let Ok(mut threads) = self.threads.lock() {
+                            if let Some(record) =
+                                threads.iter_mut().find(|record| record.handle == handle)
+                            {
+                                record.done = Some(receiver);
+                                record.join = join;
+                            }
                         }
+                        return Ok(WAIT_TIMEOUT);
                     }
-                    return Ok(WAIT_TIMEOUT);
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10))
                 }
+                None => Duration::from_millis(10),
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(result) => break Ok(result),
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    Err("the guest thread disappeared".to_owned())
+                    break Err("the guest thread disappeared".to_owned())
                 }
             }
         };
@@ -2246,6 +2315,7 @@ impl ThreadRuntime {
         let deadline = (u64::from(timeout) != INFINITE)
             .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
         loop {
+            self.fatal_wait_error()?;
             let mutex = mutexes
                 .iter_mut()
                 .find(|mutex| mutex.handle == handle)
@@ -2390,6 +2460,7 @@ impl ThreadRuntime {
         let deadline = (u64::from(timeout) != INFINITE)
             .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
         loop {
+            self.fatal_wait_error()?;
             let semaphore = semaphores
                 .iter_mut()
                 .find(|item| item.handle == handle)
@@ -2435,6 +2506,7 @@ impl ThreadRuntime {
         let deadline = (u64::from(timeout) != INFINITE)
             .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
         loop {
+            self.fatal_wait_error()?;
             let event = events
                 .iter_mut()
                 .find(|event| event.handle == handle)
@@ -2614,6 +2686,7 @@ impl ThreadRuntime {
             .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
         let mut timed_out = false;
         while state.waiters.contains(&waiter) {
+            self.fatal_wait_error()?;
             let Some(deadline) = deadline else {
                 state = condition
                     .wake
@@ -2644,6 +2717,7 @@ impl ThreadRuntime {
         // this thread wakes, so retry without holding the GDK mutex. This is not a fake success:
         // the wait result is real and the guest state is written by the normal enter path.
         loop {
+            self.fatal_wait_error()?;
             let entered = {
                 let mut gdk = gdk
                     .lock()
@@ -3125,6 +3199,46 @@ mod tests {
 
     fn gdk() -> Gdk {
         Gdk::new(0x1234_5678, crate::gdk::HEAP_GUEST_BASE, 0x4_0000)
+    }
+
+    #[test]
+    fn a_worker_failure_interrupts_a_blocked_event_wait_and_keeps_the_first_cause() {
+        use std::sync::mpsc;
+
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let handle = test_event(&runtime, false, false);
+        let (started, started_receiver) = mpsc::channel();
+        let waiter = {
+            let runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || {
+                started.send(()).expect("started");
+                let began = std::time::Instant::now();
+                let result = runtime.wait_event(handle, INFINITE as u32);
+                (result, began.elapsed())
+            })
+        };
+        started_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("waiter entered the event wait");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        runtime.record_fatal("unsupported opcode 0x0e at 0x145c5ff9d".to_owned());
+        runtime.record_fatal("later error".to_owned());
+        let (result, elapsed) = waiter.join().expect("waiter");
+        let error = result
+            .expect_err("a fatal worker must stop the wait")
+            .to_string();
+        assert!(
+            error.contains("guest thread failed: unsupported opcode 0x0e at 0x145c5ff9d"),
+            "{error}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the blocking wait was not interrupted promptly: {elapsed:?}"
+        );
+        assert_eq!(
+            runtime.fatal_error().as_deref(),
+            Some("unsupported opcode 0x0e at 0x145c5ff9d")
+        );
     }
 
     #[test]

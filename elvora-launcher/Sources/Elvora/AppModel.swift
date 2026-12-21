@@ -219,29 +219,6 @@ struct XboxArcaneState: Equatable {
     var isInspecting: Bool
 }
 
-/// One run of VORTEX on an Xbox title: starting, playing, stopping, or the last report after it
-/// ended. The runtime itself is the separate GPL VIctory program.
-struct XboxVXState: Equatable {
-    enum Phase: Equatable {
-        case starting, running, stopping, stopped, failed
-    }
-
-    let gameID: String
-    var phase: Phase
-    var status: String
-    var output: String?
-    var performance: String?
-    var log: URL?
-    /// What the finished run's own frame lines said and what the next launch will apply.
-    var tuning: String? = nil
-    /// The cache identity and placement the run planned, kept after it stops for the panel.
-    var cache: VXCacheState? = nil
-    /// False while the first fault-tracked run uses the prefix to seed wide-store lists.
-    var cacheApplied: Bool? = nil
-
-    var isLive: Bool { phase == .starting || phase == .running || phase == .stopping }
-}
-
 /// One native Play session of an Xbox title in the custom built Rust ARCANE launcher.
 struct XboxNativeState: Equatable {
     enum Phase: Equatable {
@@ -266,12 +243,6 @@ private enum XboxPreflightOutcome: Sendable {
 private enum XboxArcaneOutcome: Sendable {
     case report(ArcanePlay.Report)
     case failure(String)
-}
-
-/// A prepared ARCANE runtime session or the words of its failure, crossing back to the main actor.
-private enum XboxVXOutcome: Sendable {
-    case started(VXPlay.Session, VXEvidenceBaseline)
-    case failed(String)
 }
 
 enum HomeFocus: Equatable {
@@ -679,41 +650,22 @@ final class AppModel: ObservableObject {
     @Published var xboxArcane: XboxArcaneState?
     private var xboxArcaneTask: Task<Void, Never>?
     private var xboxArcaneRun: ArcanePlay.Run?
-    /// The live native ARCANE Xbox Play session. It is the custom built Rust launcher; the old
-    /// external VIctory/VORTEX Play route is no longer called.
+    /// The live native ARCANE Xbox Play session.
     @Published var xboxNative: XboxNativeState?
     private var xboxNativeRun: ArcanePlay.Run?
     private var xboxNativeTask: Task<Void, Never>?
     /// The native session child's process ID for the local control snapshot.
     var xboxNativeProcessIdentifier: Int32? { xboxNativeRun?.processIdentifier }
-    /// VORTEX's legacy run state, kept for its performance evidence and migration tests.
-    @Published var xboxVX: XboxVXState?
     /// The title's recorded pipeline selection and the bounded warm derived from it. It is a
     /// separate local phase: it never starts the title and never calls the runtime's host prebuild.
     @Published var xboxVXPreparation: VXPreparationState?
     /// The runtime prerequisites for that title, read when its panel opens.
     @Published var xboxVXReadiness: VXPlay.Readiness?
     var xboxVXReadinessGameID: String?
-    private var xboxVXSession: VXPlay.Session?
-    private var xboxVXTask: Task<Void, Never>?
-    private var xboxVXStatusTask: Task<Void, Never>?
-    var xboxVXStopTask: Task<Void, Never>?
-    /// Set when Stop had to force the process tree down. A forced stop can still print an exit
-    /// line, so it must not be treated as a clean recording or prepared launch.
-    private var vxForcedStopToken: String?
     var xboxVXWarmTask: Task<Void, Never>?
     var xboxVXWarmCancellation: VXWarmCancellation?
     var xboxVXPrebuildTask: Task<Void, Never>?
     var xboxVXPrebuildCancellation: VXWarmCancellation?
-    /// Reads only what the runtime appended since the last poll, so a long run does not make the
-    /// launcher re-read a growing log every two seconds.
-    private var vxTail: VXLogTail?
-    /// The measured report windows and host sample for the live overlay. It is deliberately not
-    /// `@Published`: a two-second frame report must not redraw the launcher's home screen.
-    var vxLiveStats = VXLiveStats()
-    /// The click-through panel above the running VORTEX title, when its existing overlay setting
-    /// is on. It observes its own small model, not `AppModel`.
-    var vxPerformanceOverlay: VXPerformanceOverlayPanel?
     /// The preparation counts the picker asks about, loaded once per game instead of reading the
     /// manifest, warm and prebuild stores from a SwiftUI body.
     @Published var vxPreparationProgressByGame: [String: VXPreparationProgress] = [:]
@@ -756,8 +708,6 @@ final class AppModel: ObservableObject {
         let game = selectedGame
         let cache = currentVXCache
         let preparation = xboxVXPreparation?.gameID == game?.id ? xboxVXPreparation : nil
-        let cacheApplied = currentVXCacheApplied
-        let log = xboxVX?.gameID == game?.id ? xboxVX?.log : nil
         let titleID = cache?.identity.titleID ?? game?.titleID
         let hasXbox = game?.xbox != nil
         let key = [game?.id ?? "",
@@ -769,8 +719,6 @@ final class AppModel: ObservableObject {
                    preparation?.manifest?.fingerprint ?? "",
                    preparation?.result?.id.uuidString ?? "",
                    preparation?.prebuild?.id.uuidString ?? "",
-                   cacheApplied.map { $0 ? "applied" : "seeded" } ?? "unknown",
-                   log?.path ?? "",
                    String(performanceLabSnapshotRevision)].joined(separator: "|")
         if performanceLabSnapshotKey == key {
             return performanceLabSnapshotValueKey == key ? performanceLabSnapshot : nil
@@ -793,7 +741,7 @@ final class AppModel: ObservableObject {
                 snapshot = await Task.detached(priority: .utility) {
                     PerformanceLabSnapshot.read(
                         titleID: titleID, hasXbox: hasXbox, cache: cache,
-                        live: preparation, cacheApplied: cacheApplied, log: log,
+                        live: preparation, cacheApplied: nil, log: nil,
                         isCancelled: { cancellation.isCancelled })
                 }.value
             }
@@ -902,39 +850,6 @@ final class AppModel: ObservableObject {
         vxCacheReportCancellation = nil
     }
 
-    /// Counts polls; the process-tree sample runs every third one (about six seconds).
-    private var vxPollTick = 0
-    /// The run whose report was already settled, so one run joins the evidence once.
-    private var vxAnalyzed: String?
-    /// When the title asked for its player (`XUserAddAsync`), and whether the launcher has
-    /// already typed the account picker's A for it. The picker is the title's first screen and
-    /// lists no profiles in VORTEX, so the only local player is chosen once, automatically.
-    private var vxUserRequestedAt: Date?
-    private var vxPlayerConfirmed = false
-    /// macOS memory-pressure notices while a VORTEX run is live.
-    private var vxPressure: DispatchSourceMemoryPressure?
-    /// The host-only VORTEX capture for the live run; nil when no launch has produced one.
-    var vxCapture: PerformanceCapture?
-    /// The runtime tree's process IDs from the latest host sample. The overlay uses them to find
-    /// the Wine title window without ever claiming an unrelated Wine application's window.
-    var vxProcessIdentifiers: [pid_t] = []
-    var vxCaptureStarted: Date?
-    var vxCaptureSampling = false
-    /// Peaks retained after the host capture is finished, so the settled A/B run can carry the
-    /// same memory evidence the capture already measured.
-    var vxCapturePeakResidentMB: Double?
-    var vxCapturePeakFootprintMB: Double?
-    var vxCapturePeakSwapMB: Int?
-    var vxCapturePressureEvents = 0
-    var vxCapturePeakPressureLevel = 0
-    var vxCaptureMemorySamples = 0
-    var vxCapturePeakCPUPercent: Double?
-    var vxCaptureCPUPercentSum = 0.0
-    var vxCaptureCPUSamples = 0
-    var vxCaptureWasUnderPressure = false
-    /// Cache/manifest state read immediately before this run started, so a first cold run is not
-    /// relabelled warm by the cache it just wrote.
-    var vxEvidenceBaseline: VXEvidenceBaseline?
     /// Settings → Steam (SteamPanel.swift).
     @Published var steam = SteamState()
     /// How this launch came from Steam (set before the app starts, from the arguments).
@@ -2017,6 +1932,16 @@ final class AppModel: ObservableObject {
     func state(of game: Game) -> GameState {
         if starting?.id == game.id { return .starting }
         if running?.game.id == game.id { return stopping ? .stopping : .running }
+        // A live native ARCANE session is the game's state, so the card, grid label and control
+        // snapshot agree with Play while it starts, runs and stops.
+        if let native = xboxNative, native.gameID == game.id {
+            switch native.phase {
+            case .starting: return .starting
+            case .running: return .running
+            case .stopping: return .stopping
+            case .stopped, .failed: break
+            }
+        }
         // The built-in Rust title ships with the launcher and is always ready to play.
         if game.executable == .native { return .installed(outdated: false) }
         // An Xbox Series title is shown as what it is: found, identified, not startable yet.
@@ -2083,22 +2008,9 @@ final class AppModel: ObservableObject {
     func update(_ game: Game, _ change: (inout GameSettings) -> Void) {
         var value = settings(for: game)
         let language = value.language
-        let overlay = value.overlay
-        let overlayStyle = value.overlayStyle
         change(&value)
         preferences.games[game.id] = value
         if value.language != language { loadTrophies(game, again: true) }
-        // The Performance Overlay setting and its corner/style apply to a title that is already
-        // running too, not only the next launch: off closes the panel, on opens it over the game.
-        if value.overlay != overlay || value.overlayStyle != overlayStyle,
-           xboxVX?.gameID == game.id, xboxVX?.isLive == true,
-           let session = xboxVXSession {
-            if value.overlay == .off {
-                stopVXPerformanceOverlay()
-            } else {
-                startVXPerformanceOverlay(game: game, session: session)
-            }
-        }
     }
 
     /// Where a game's keyboard and mouse layout is written before it starts.
@@ -2906,6 +2818,12 @@ final class AppModel: ObservableObject {
             else if starting?.id != game.id { startOpenRoad(game) }
             return
         }
+        // Play on the live native session opens its panel instead of starting another action,
+        // whatever live phase the state reports. Another title keeps the existing .xbox path.
+        if let native = xboxNative, native.isLive, native.gameID == game.id {
+            openXboxRuntime(game)
+            return
+        }
         switch state(of: game) {
         case .installed:
             // A copy made by another engine is rebuilt on the way (play); a game someone the
@@ -2916,14 +2834,10 @@ final class AppModel: ObservableObject {
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
         case .xbox:
-            // Play starts the custom built Rust ARCANE Xbox session. A second press while it is
-            // live opens its panel, where Stop and the exact stop report are.
-            if let native = xboxNative, native.isLive {
-                if native.gameID == game.id {
-                    openXboxRuntime(game)
-                } else {
-                    show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill")
-                }
+            // Play starts the custom built Rust ARCANE Xbox session. A live session for this
+            // title already returned above; a live session for another title blocks the launch.
+            if xboxNative?.isLive == true {
+                show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill")
             } else {
                 playViaArcane(game)
             }
@@ -4447,592 +4361,11 @@ final class AppModel: ObservableObject {
 
     // MARK: Xbox play and preflight
 
-    /// Starts an Xbox title on VORTEX: the user's separate VIctory
-    /// checkout under Wine, with Metal doing the GPU work. It stages only a flat symlink view when
-    /// the dump is nested, keeps one run at a time, and reads the runtime's own log.
-    func playViaVX(_ game: Game, recordPipelines: Bool = false) {
-        guard let image = game.xbox else {
-            xboxPlayFailure = T.text(.xboxVXNoExecutable)
-            xboxPlayFailureGameID = game.id
-            show(T.text(.xboxPlayFailed), symbol: "exclamationmark.triangle.fill")
-            openXboxReport(game)
-            return
-        }
-        // The native diagnostic maps an Xbox image; running both would fight over the title
-        // and its Wine prefix, even when they are different titles.
-        if let active = running?.game ?? starting {
-            show(T.format(.gameCloseFirst, active.name), symbol: "xmark.app")
-            return
-        }
-        if xboxArcane?.isInspecting == true {
-            show(T.text(.xboxVXDiagnosticRunning), symbol: "exclamationmark.triangle.fill")
-            return
-        }
-        if let current = xboxVX, current.isLive {
-            if current.gameID == game.id { openXboxRuntime(game) }
-            else { show(T.text(.xboxVXAlreadyRunning), symbol: "exclamationmark.triangle.fill") }
-            return
-        }
-        guard xboxVXSession == nil, xboxVXStopTask == nil else {
-            show(T.text(.xboxVXStillStopping), symbol: "exclamationmark.triangle.fill")
-            return
-        }
-
-        let id = game.id
-        let executable = image.path
-        // The runtime's key file for GTA VI's empty account picker. Each launch gets a fresh
-        // file; `start` empties it and `finish` removes it, so no key outlives its run. Other
-        // titles pass no file and are never sent input by the launcher.
-        let accountKeys = !recordPipelines && VXPlay.selectsOnlyPlayer(titleID: game.titleID)
-            ? FileManager.default.temporaryDirectory
-                .appendingPathComponent("Elvora", isDirectory: true)
-                .appendingPathComponent("vx-account-\(UUID().uuidString).keys")
-            : nil
-        // One heavy title job at a time: a report scan must not compete with the runtime's CPU.
-        xboxReportTask?.cancel()
-        xboxReportRun?.cancel()
-        xboxReportTask = nil
-        xboxReportRun = nil
-        xboxVXTask?.cancel()
-        xboxVXStatusTask?.cancel()
-        xboxVX = XboxVXState(gameID: id, phase: .starting,
-                                       status: T.text(.xboxPlayStarting), output: nil,
-                                       performance: nil, log: nil)
-        xboxVXTask = Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { () -> XboxVXOutcome in
-                do {
-                    // One owner for stage, readiness and plan: deciding the staging here once
-                    // handed `plan` the nested dump it refuses, before any runtime log existed.
-                    let tuning = VXTuningStore().load()
-                    let plan = try VXPlay.preparePlay(executable: executable,
-                                                     tuning: tuning,
-                                                     titleID: game.titleID,
-                                                     build: game.version,
-                                                     scene: tuning.scene ?? .unknown,
-                                                     recordPipelines: recordPipelines,
-                                                     accountKeys: accountKeys)
-                    let baseline = VXEvidenceCollector.baseline(plan: plan)
-                    return .started(try VXPlay.start(plan), baseline)
-                } catch {
-                    return .failed((error as? VXPlay.Failure)?.message ?? error.localizedDescription)
-                }
-            }.value
-            guard let self else {
-                if case .started(let session, _) = outcome {
-                    await Task.detached(priority: .userInitiated) {
-                        _ = VXPlay.stop(session, timeout: 2)
-                    }.value
-                }
-                return
-            }
-            guard !Task.isCancelled, self.xboxVX?.gameID == id else {
-                if case .started(let session, _) = outcome {
-                    let stopped = await Task.detached(priority: .userInitiated) {
-                        VXPlay.stop(session, timeout: 2)
-                    }.value
-                    // If the forced stop could not reap the process, keep the handle so Stop can
-                    // try again instead of dropping the only reference to a live Wine tree.
-                    if !stopped.exited, self.xboxVX?.gameID == id {
-                        self.xboxVXSession = session
-                        self.xboxVX?.phase = .running
-                        self.xboxVX?.status = T.text(.xboxVXStillStopping)
-                    }
-                }
-                return
-            }
-            self.xboxVXTask = nil
-            switch outcome {
-            case .started(let session, let baseline):
-                self.xboxVXSession = session
-                self.vxEvidenceBaseline = baseline
-                self.startVXCapture(game: game, session: session)
-                self.vxTail = VXLogTail()
-                self.vxPollTick = 0
-                self.vxLiveStats = VXLiveStats()
-                self.vxProcessIdentifiers = []
-                self.vxAnalyzed = nil
-                self.vxUserRequestedAt = nil
-                self.vxPlayerConfirmed = false
-                self.vxForcedStopToken = nil
-                self.startVXPressureWatch()
-                self.xboxVX = XboxVXState(gameID: id, phase: .running,
-                                                    status: T.text(.xboxPlayRunning), output: nil,
-                                                    performance: session.plan.performance.summary,
-                                                    log: session.plan.log,
-                                                    cache: session.plan.cache,
-                                                    cacheApplied: session.plan.cacheApplied)
-                self.startVXPerformanceOverlay(game: game, session: session)
-                self.show(T.text(.xboxPlayRunning), symbol: "play.fill")
-                self.pollVX(id: id, session: session)
-            case .failed(let message):
-                self.recordVXFailure(message, game: game)
-                self.xboxVX = XboxVXState(gameID: id, phase: .failed, status: message,
-                                                    output: nil, performance: nil, log: nil)
-                if self.xboxVXPreparation?.gameID == id {
-                    self.xboxVXPreparation?.phase = .failed
-                    self.xboxVXPreparation?.message = message
-                }
-                self.show(T.text(.xboxPlayFailed), symbol: "exclamationmark.triangle.fill")
-                self.openXboxReport(game)
-            }
-        }
-    }
-
-    /// A VORTEX start failure before the runtime runs leaves no runtime log of its own, so one line
-    /// is kept here for a terminal to read after the panel is gone.
-    private func recordVXFailure(_ message: String, game: Game) {
-        let oneLine = message.replacingOccurrences(of: "\n", with: " | ")
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(game.titleID) \(oneLine)"
-        GameLog.append(line, to: GameLog.folder.appendingPathComponent("Launcher/xbox-play.log"))
-    }
-
-    /// Reads the runtime's log while the title is live and settles the panel when the script ends.
-    private func pollVX(id: String, session: VXPlay.Session) {
-        xboxVXStatusTask?.cancel()
-        xboxVXStatusTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard let self, self.xboxVXSession?.plan.runToken == session.plan.runToken else { return }
-                self.vxPollTick += 1
-                let fresh = self.vxTail?.poll(session.plan.log) ?? []
-                self.vxLiveStats.append(fresh)
-                self.updateVXPerformanceOverlay()
-                let status: VXPlay.Status
-                var statusFailure: String?
-                do {
-                    status = try VXPlay.status(head: self.vxTail?.head ?? "", tail: self.vxTail?.tail ?? [])
-                } catch {
-                    status = VXPlay.Status(tail: self.vxTail?.tail ?? [])
-                    statusFailure = "Runtime status could not be read: \(error.localizedDescription)"
-                }
-                // A process-tree sample forks `ps`; every third poll (about six seconds) is
-                // enough for host CPU and resident memory, and leaves the title alone.
-                if self.vxPollTick % 3 == 1 {
-                    self.sampleVXCapture(processIdentifier: session.process.processIdentifier)
-                }
-                self.xboxVX?.status = statusFailure ?? status.summary
-                self.xboxVX?.output = statusFailure ?? status.tail.suffix(12).joined(separator: "\n")
-                if !session.process.isRunning {
-                    self.finishVX(id: id, status: status, session: session)
-                    return
-                }
-                // The account picker is the title's first screen. VORTEX returns one offline
-                // local user, so the picker has exactly one choice and draws no profile list to
-                // click; choosing it after the picker has settled turns the blank screen into the
-                // game's own loading screen. The plan has no key file when the user already set
-                // VICTORY_KEYS_FILE, so their scripted keys are never joined.
-                if session.plan.accountKeys != nil, self.vxTail?.sawUserRequest == true,
-                   self.vxUserRequestedAt == nil {
-                    self.vxUserRequestedAt = Date()
-                }
-                if let requested = self.vxUserRequestedAt, !self.vxPlayerConfirmed,
-                   Date().timeIntervalSince(requested) >= VXPlay.accountPickerConfirmDelay,
-                   VXPlay.confirmDefaultPlayer(session.plan) {
-                    self.vxPlayerConfirmed = true
-                }
-            }
-        }
-    }
-
-    /// Removes the live session but keeps its last report visible, so the panel does not go blank.
-    private func finishVX(id: String, status: VXPlay.Status, session: VXPlay.Session) {
-        guard xboxVX?.gameID == id else { return }
-        // The run may have added shader and pipeline files; measure the identity again when the
-        // Performance lab is next shown.
-        invalidateVXCacheReport()
-        invalidatePerformanceLabSnapshot()
-        stopVXPerformanceOverlay()
-        finishVXCapture()
-        stopVXPressureWatch()
-        vxTail = nil
-        settleVXRun(id: id, status: status, session: session)
-        xboxVXSession = nil
-        xboxVXTask = nil
-        xboxVXStatusTask = nil
-        xboxVX?.phase = .stopped
-        if let failure = status.gpuFailure {
-            let message: String
-            switch failure {
-            case .outOfMemory:
-                message = T.format(.xboxVXGPUFailed, session.plan.performance.memoryGB)
-            case .stoppedQueue:
-                message = T.text(.xboxVXGPUStopped)
-            }
-            xboxVX?.status = message
-            // The panel may be closed when the runtime dies. A toast makes the reason visible
-            // from the library instead of leaving a black-screen quit unexplained.
-            show(message, symbol: "exclamationmark.triangle.fill")
-        } else {
-            xboxVX?.status = status.titleExit.map { T.format(.xboxVXTitleExited, $0) }
-                ?? T.text(.xboxPlayStopped)
-        }
-        let output = status.tail.suffix(12).joined(separator: "\n")
-        if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { xboxVX?.output = output }
-    }
-
-    /// Counts one finished run: its frame report joins the A/B evidence, the resolution governor
-    /// keeps or reverts the lowered scale, and the budget ladder sees a clean or an
-    /// out-of-memory run. It runs off the main actor and never invents a frame the runtime did
-    /// not print.
-    private func settleVXRun(id: String, status: VXPlay.Status, session: VXPlay.Session) {
-        let token = session.plan.runToken
-        guard vxAnalyzed != token else { return }
-        vxAnalyzed = token
-        let log = session.plan.log
-        let optimised = session.plan.performance.mode == .optimised
-        let mode = session.plan.performance.mode.rawValue
-            + (session.plan.performance.tuning.lowDetail ? "-lowdetail" : "")
-            + (session.plan.performance.ceilingProbe ? "-ceiling" : "")
-        let profile = optimised ? session.plan.profile : "checkout-default"
-        let build = status.build ?? "unknown"
-        let ladderRequested = session.plan.environment["VX_GPU_BUDGET_LADDER"] == "1"
-        let plannedBudget = session.plan.performance.gpuBudgetMB
-        let created = (try? log.resourceValues(forKeys: [.creationDateKey]))?.creationDate
-        let duration = max(0, Date().timeIntervalSince(created ?? Date()))
-        let plan = session.plan
-        let recording = plan.recordPipelines
-        let forcedStop = vxForcedStopToken == token
-        let capturePeakResidentMB = vxCapturePeakResidentMB
-        let capturePeakFootprintMB = vxCapturePeakFootprintMB
-        let capturePeakSwapMB = vxCapturePeakSwapMB
-        let capturePressureEvents = vxCapturePressureEvents
-        let capturePeakPressureLevel = vxCapturePeakPressureLevel
-        let captureMemorySamples = vxCaptureMemorySamples
-        let capturePeakCPUPercent = vxCapturePeakCPUPercent
-        let captureCPUPercentSum = vxCaptureCPUPercentSum
-        let captureCPUSamples = vxCaptureCPUSamples
-        let baseline = vxEvidenceBaseline
-        Task.detached(priority: .utility) { [weak self] in
-            let text: String
-            var logReadFailure: String?
-            do {
-                text = try String(contentsOf: log, encoding: .utf8)
-            } catch {
-                text = ""
-                logReadFailure = "Runtime log could not be read: \(error.localizedDescription)"
-            }
-            // One parse of the runtime's frame report, reused by the summary and the governor.
-            var parsedFrames: (samples: [VXFrameSample], unparsed: Int) = (samples: [], unparsed: 0)
-            var summary: VXFrameSummary?
-            var frameParseFailure: String?
-            do {
-                parsedFrames = try VXFrameLog.parse(in: text)
-                summary = try VXFrameLog.summarize(parsedFrames.samples,
-                                                    warmupFrames: plan.warmupFrames,
-                                                    unparsedFrameLines: parsedFrames.unparsed)
-            } catch {
-                summary = nil
-                frameParseFailure = "Frame report evidence could not be summarized: \(error.localizedDescription)"
-            }
-            let samples = parsedFrames.samples
-            // Rank 5 evidence is parsed from the runtime's own summary line, never inferred from
-            // the switch being on: a missing line means the runtime did no ahead work. One Rust
-            // parse covers the ahead summary, pipeline counters, startup timestamps and signals.
-            var logEvidence = VXLogEvidence()
-            var signals = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false,
-                                       titleExit: status.titleExit)
-            var logParseFailure: String?
-            do {
-                logEvidence = try VXLogEvidence.read(logText: text, createdAt: created,
-                                                     titleExit: status.titleExit)
-                signals = logEvidence.signals
-            } catch {
-                // Without the Rust log parse, do not treat the run as clean evidence or archive
-                // a manifest for it. Keep the cause separate from a title crash.
-                signals = VXRunSignals(outOfMemory: false, stoppedQueue: false, crashed: false,
-                                       titleExit: status.titleExit, logUnreadable: true)
-                logParseFailure = "Runtime log evidence could not be read: \(error.localizedDescription)"
-            }
-            if let logReadFailure {
-                signals.logUnreadable = true
-                logParseFailure = logReadFailure
-            }
-            let pipelineAhead = logEvidence.pipelineAhead
-            // Pipeline counters are the runtime's own lines. Warm and prebuild job evidence is
-            // attached only when its manifest fingerprint is exactly the manifest this run used.
-            var pipeline = logEvidence.pipeline ?? VXPipelineEvidence()
-            let exactManifest = baseline?.manifest?.fingerprint
-            let warm = baseline?.warm.flatMap { result in
-                result.manifestFingerprint == exactManifest ? result : nil
-            }
-            let prebuild = baseline?.prebuild.flatMap { result in
-                result.manifestFingerprint == exactManifest ? result : nil
-            }
-            pipeline.attach(warm: warm, prebuild: prebuild)
-            let startup = logEvidence.startup
-            let system = VXSystemEvidence(
-                peakResidentMB: captureMemorySamples > 0 ? capturePeakResidentMB : nil,
-                peakFootprintMB: captureMemorySamples > 0 ? capturePeakFootprintMB : nil,
-                peakSystemSwapUsedMB: captureMemorySamples > 0 ? capturePeakSwapMB : nil,
-                pressureEvents: captureMemorySamples > 0 ? capturePressureEvents : nil,
-                peakPressureLevel: captureMemorySamples > 0 ? capturePeakPressureLevel : nil,
-                memorySamples: captureMemorySamples > 0 ? captureMemorySamples : nil,
-                meanHostCPUPercent: captureCPUSamples > 0
-                    ? captureCPUPercentSum / Double(captureCPUSamples) : nil,
-                peakHostCPUPercent: captureCPUSamples > 0 ? capturePeakCPUPercent : nil,
-                cpuSamples: captureCPUSamples > 0 ? captureCPUSamples : nil,
-                medianGPUTimeMS: summary?.medianGPUMS,
-                medianCopiesMBPerFrame: summary?.medianCopiesMBPerFrame,
-                medianTexturesMBPerFrame: summary?.medianTexturesMBPerFrame,
-                medianCopyBackMBPerFrame: summary?.medianCopiesBackMBPerFrame)
-            var limitations: [String] = []
-            if let frameParseFailure {
-                limitations.append(frameParseFailure)
-            }
-            if let logParseFailure {
-                limitations.append(logParseFailure)
-            }
-            if duration < VXABPolicy.minimumRunSeconds {
-                limitations.append(String(format: "Run was %.0f s, below the protocol's 600 s; it is history, not a five-run A/B sample.", duration))
-            }
-            if plan.scene == .unknown {
-                limitations.append("Scene was not recorded; comparisons that need a scene remain invalid.")
-            }
-            if !signals.isClean && !signals.logUnreadable {
-                limitations.append("Run was not clean (out-of-memory, stopped queue, crash or a non-zero title exit); it is archived as evidence but excluded from the A/B history.")
-            }
-            let versions = VXEvidenceCollector.versions(
-                plan: plan, statusBuild: status.build,
-                appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-                machine: AppModel.machineModel)
-            var run = summary.map {
-                VXEvidenceCollector.makeRun(
-                    plan: plan, mode: mode, profile: profile, build: build, titleID: id,
-                    durationSeconds: duration, summary: $0, frameSamples: samples,
-                    baseline: baseline ?? VXEvidenceBaseline(),
-                    pipeline: pipeline.hasRuntimeCounters || warm != nil || prebuild != nil ? pipeline : nil,
-                    startup: startup, pipelineAhead: pipelineAhead, system: system,
-                    versions: versions, logPath: log.path, limitations: limitations)
-            }
-            // The full document, including raw report windows, is archived before the compact
-            // 100-run tuning history is updated. A successful archive lets the tuning file drop
-            // the raw samples; a failed one keeps them so no measurement is lost.
-            var evidenceArchived = false
-            if let recorded = run {
-                evidenceArchived = (try? VXEvidenceArchive().record(recorded)) != nil
-                if evidenceArchived {
-                    run?.context?.frameSamples = nil
-                }
-            }
-            // The recording run is the only run allowed to archive a manifest. A forced stop,
-            // OOM or crash leaves the old manifest in place and reports why nothing changed.
-            let archived: VXManifest?
-            var recordingMessage: String?
-            var recordingFailure: String?
-            if recording {
-                let clean = signals.isClean && status.titleExit == "0" && !forcedStop
-                do {
-                    archived = try VXManifestRecorder.archive(plan: plan, build: build,
-                                                              runToken: token, clean: clean)
-                } catch {
-                    archived = nil
-                    recordingFailure = error.localizedDescription
-                }
-                if let archived {
-                    recordingMessage = "Recorded \(archived.keys.count) pipeline key(s) from a clean run (\(archived.shortFingerprint))\(archived.truncated ? "; first-pass cap reached" : "")."
-                } else if let recordingFailure {
-                    recordingMessage = "The recording run was clean but the manifest could not be saved: \(recordingFailure). The previous manifest was kept."
-                } else if clean {
-                    recordingMessage = "The recording run was clean but produced no early-pipeline list; the previous manifest was kept."
-                } else if signals.logUnreadable {
-                    recordingMessage = "The recording run's log could not be read, so no manifest was archived; the previous manifest was kept."
-                } else {
-                    recordingMessage = "The recording run was not clean (exit must be 0 and no forced stop), so no manifest was archived; the previous manifest was kept."
-                }
-            } else {
-                archived = nil
-            }
-            // A prepared launch gets its first frame attached to the exact warmed manifest. A
-            // cold run or a mismatched identity attaches nothing and leaves the result alone.
-            let cleanRun = signals.isClean && status.titleExit == "0" && !forcedStop
-            var preparedFailure: String?
-            let prepared: VXWarmResult?
-            do {
-                prepared = try VXManifestRecorder.attachStartup(plan: plan, startup: startup,
-                                                                runToken: token, clean: cleanRun)
-            } catch {
-                prepared = nil
-                preparedFailure = error.localizedDescription
-            }
-            let store = VXTuningStore()
-            // One serialized read-modify-write: a pressure notice or a panel toggle made while
-            // this run was settling is not overwritten.
-            let updated = try? store.update { state in
-                state.recordReport(run, samples: samples, signals: signals, optimised: optimised,
-                                   ceilingProbe: plan.performance.ceilingProbe,
-                                   plannedBudget: plannedBudget,
-                                   ladderRequested: ladderRequested)
-            }
-            let state = updated ?? store.load()
-            let note = Self.vxRunNote(state: state, summary: summary, titleID: id,
-                                      pipelineAhead: pipelineAhead,
-                                      evidenceArchived: evidenceArchived)
-            await MainActor.run { [weak self] in
-                guard let self, self.xboxVX?.gameID == id else { return }
-                self.xboxVX?.tuning = note
-                if recording {
-                    self.xboxVXPreparation = VXPreparationState(gameID: id, phase: archived == nil ? .failed : .idle,
-                                                                message: recordingMessage,
-                                                                manifest: archived ?? self.currentVXManifest(gameID: id),
-                                                                result: archived == nil ? nil : self.currentVXWarmResult(gameID: id))
-                } else if let preparedFailure {
-                    self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .failed,
-                                                                message: "The run finished but its first frame could not be attached: \(preparedFailure)",
-                                                                manifest: self.currentVXManifest(gameID: id),
-                                                                result: self.currentVXWarmResult(gameID: id))
-                } else if let prepared {
-                    let ttff = prepared.timeToFirstFrameSeconds.map { String(format: "%.2f s after start", $0) } ?? "not timestamped in this log"
-                    self.xboxVXPreparation = VXPreparationState(gameID: id, phase: .idle,
-                                                                message: "Prepared launch: first frame \(ttff).",
-                                                                manifest: self.currentVXManifest(gameID: id),
-                                                                result: prepared)
-                }
-                self.refreshVXPreparationProgress(gameID: id)
-                // The run has just written tuning and evidence; the next Performance build must
-                // read the new snapshot, not the one prepared before the run settled.
-                self.invalidatePerformanceLabSnapshot()
-            }
-        }
-    }
-
-    /// The one paragraph the panel keeps after a run: the measured frame report, the tuning that
-    /// survives, and what the A/B still needs.
-    nonisolated static func vxRunNote(state: VXTuningState, summary: VXFrameSummary?,
-                                      titleID: String,
-                                      pipelineAhead: VXPipelineAheadEvidence? = nil,
-                                      evidenceArchived: Bool = false) -> String {
-        var parts: [String] = []
-        if let summary {
-            let dropped = summary.droppedPerFrameMedian.map { String(format: "%.2f draws/frame", $0) }
-                ?? "not reported"
-            parts.append(String(format: "This run: %d report windows after %d warm-up, p50 %.1f ms (%.1f fps), p95 %.1f ms, p99 %.1f ms, max %.1f ms, 1%% low %.1f fps, report CV %.1f%%, %d draws, dropped draws %@.",
-                                summary.frames, summary.skippedWarmupFrames,
-                                summary.medianFrameTimeMS, summary.medianFPS,
-                                summary.p95FrameTimeMS, summary.p99FrameTimeMS,
-                                summary.maxFrameTimeMS, summary.onePercentLowFPS,
-                                summary.frameTimeCVPercent, summary.medianDrawsPerFrame, dropped))
-            parts.append(evidenceArchived
-                ? "Raw evidence was archived with its scene, cache and manifest context."
-                : "Raw samples stayed in the compact tuning history because the evidence archive failed.")
-        }
-        if let pipelineAhead {
-            parts.append("Pipeline ahead: \(pipelineAhead.summary).")
-        }
-        parts.append(state.summary(titleID: titleID) + ".")
-        parts.append(state.abEvaluation(titleID: titleID).summary)
-        if let next = state.renderScale {
-            parts.append("Next launch renders at scale \(VXTuning.scaleText(next)).")
-        }
-        return parts.joined(separator: " ")
-    }
-
-    /// macOS memory pressure while the title runs. The live title cannot be resized, so the
-    /// watchdog records the event and the next launch gives host memory up sooner.
-    private func startVXPressureWatch() {
-        stopVXPressureWatch()
-        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-        source.setEventHandler { [weak self] in
-            guard let self, self.xboxVX?.isLive == true else { return }
-            let store = VXTuningStore()
-            let state = (try? store.update { $0.recordPressure() }) ?? store.load()
-            // Pause the runtime's ahead workers at the first warning or critical notice. The
-            // marker is cleared before the next launch, so a run cannot inherit a stale pause.
-            // Only claim a pause when the zero-byte marker was actually written; a read-only
-            // cache must report that the guard could not engage.
-            var aheadPaused = false
-            if self.xboxVX?.cacheApplied == true, let cacheURL = self.xboxVX?.cache?.cacheURL {
-                do {
-                    try VXPipelineAheadPolicy.setPaused(true, cacheURL: cacheURL)
-                    aheadPaused = true
-                } catch {
-                    aheadPaused = false
-                }
-            }
-            self.show(aheadPaused
-                       ? "Memory pressure: pipeline-ahead work paused for this run; the next VORTEX launch keeps more memory free."
-                       : "Memory pressure: the pipeline-ahead pause marker could not be written; the next VORTEX launch keeps more memory free.",
-                       symbol: "memorychip")
-            self.xboxVX?.tuning = state.summary(titleID: self.xboxVX?.gameID)
-            self.invalidatePerformanceLabSnapshot()
-        }
-        source.resume()
-        vxPressure = source
-    }
-
-    private func stopVXPressureWatch() {
-        if xboxVX?.cacheApplied == true, let cacheURL = xboxVX?.cache?.cacheURL {
-            VXPipelineAheadPolicy.clearPause(cacheURL: cacheURL)
-        }
-        vxPressure?.cancel()
-        vxPressure = nil
-    }
-
-    /// Stops the runtime: a start still being prepared is cancelled, a live run is asked through
-    /// its quit file and only then through `wineserver -k`.
-    func stopVX(_ game: Game) {
-        guard xboxVX?.gameID == game.id, xboxVX?.phase != .stopping else { return }
-        if xboxVX?.phase == .starting {
-            // Keep the task until it settles so a quit right after Stop still waits for it.
-            let task = xboxVXTask
-            task?.cancel()
-            xboxVX?.phase = .stopping
-            xboxVX?.status = T.text(.xboxPlayStopping)
-            let id = game.id
-            // The detached start cannot be cancelled once it is inside VXPlay.start; the
-            // outer task stops any session it produces. Wait for that before saying stopped.
-            Task { [weak self] in
-                _ = await task?.value
-                guard let self, self.xboxVX?.gameID == id else { return }
-                self.xboxVXTask = nil
-                // The cancelled start keeps its session only when the forced stop failed; leave
-                // that run live so Stop can retry instead of hiding a Wine tree.
-                guard self.xboxVXSession == nil else { return }
-                self.xboxVX?.phase = .stopped
-                self.xboxVX?.status = T.text(.xboxPlayStopped)
-                self.show(T.text(.xboxPlayStopped), symbol: "stop.circle")
-            }
-            return
-        }
-        guard let session = xboxVXSession, xboxVXStopTask == nil else { return }
-        xboxVX?.phase = .stopping
-        xboxVX?.status = T.text(.xboxPlayStopping)
-        let id = game.id
-        let token = session.plan.runToken
-        let stopTask = Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) {
-                VXPlay.stop(session, timeout: 20)
-            }.value
-            guard let self, self.xboxVX?.gameID == id else { return }
-            self.xboxVXStopTask = nil
-            // A newer run may have started while the old stop was finishing: never finish it.
-            guard self.xboxVXSession?.plan.runToken == token else { return }
-            if outcome.forced { self.vxForcedStopToken = token }
-            if outcome.exited {
-                self.finishVX(id: id, status: (try? VXPlay.status(for: session)) ?? VXPlay.Status(), session: session)
-                self.show(T.text(.xboxPlayStopped), symbol: "stop.circle")
-            } else {
-                self.xboxVX?.phase = .running
-                self.xboxVX?.status = T.text(.xboxVXStillStopping)
-            }
-        }
-        xboxVXStopTask = stopTask
-    }
-
-    /// The cache state for the title the panel is actually showing. A stopped run of another
-    /// title must not supply the action target, so the game ID is checked before either source.
+    /// The cache state for the title the panel is actually showing. Readiness for another title
+    /// must not supply the action target, so the game ID is checked first.
     var currentVXCache: VXCacheState? {
-        guard let game = selectedGame else { return nil }
-        if let state = xboxVX, state.gameID == game.id, let cache = state.cache { return cache }
-        if xboxVXReadinessGameID == game.id { return xboxVXReadiness?.cache }
-        return nil
-    }
-
-    /// Whether the selected title's cache was actually applied, or the first fault-tracked run
-    /// is seeding its wide-store lists through the Wine prefix. Readiness alone cannot know.
-    var currentVXCacheApplied: Bool? {
-        guard let game = selectedGame, let state = xboxVX, state.gameID == game.id else { return nil }
-        return state.cacheApplied
+        guard let game = selectedGame, xboxVXReadinessGameID == game.id else { return nil }
+        return xboxVXReadiness?.cache
     }
 
     /// Reads the runtime's prerequisites for the panel without launching it.
@@ -5056,19 +4389,15 @@ final class AppModel: ObservableObject {
     }
 
     /// Moves one title identity's app-owned cache aside. It never deletes anything, never touches
-    /// the Wine prefix, saves or the shared D3DMetal cache, and refuses any live run or heavy job.
+    /// the Wine prefix, saves or the shared D3DMetal cache, and refuses any warm or prebuild job.
     func quarantineVXCache() {
         let cache = currentVXCache
         guard let cache else {
             show("No VORTEX cache identity is recorded in this launcher session.", symbol: "archivebox")
             return
         }
-        guard xboxVX?.isLive != true else {
-            show("Stop the VORTEX title before quarantining its cache.", symbol: "stop.circle")
-            return
-        }
-        guard xboxVXWarmTask == nil, xboxVXPrebuildTask == nil, xboxVXStopTask == nil else {
-            show("Finish the VORTEX warm, prebuild or stop before quarantining its cache.",
+        guard xboxVXWarmTask == nil, xboxVXPrebuildTask == nil else {
+            show("Finish the VORTEX warm or prebuild before quarantining its cache.",
                  symbol: "hourglass")
             return
         }
@@ -5084,47 +4413,6 @@ final class AppModel: ObservableObject {
         } catch {
             show("The VORTEX cache was not moved: \(error.localizedDescription)",
                  symbol: "exclamationmark.triangle.fill")
-        }
-    }
-
-    /// Stops a live runtime as part of quitting; nil when there is nothing to stop. A run still
-    /// starting is waited for, so the detached start cannot create Wine after the launcher quits.
-    func stopVXOnQuit() -> Task<Void, Never>? {
-        finishVXCapture()
-        stopVXPressureWatch()
-        vxTail = nil
-        xboxVXStatusTask?.cancel()
-        xboxVXStatusTask = nil
-        if let prebuild = xboxVXPrebuildTask {
-            xboxVXPrebuildCancellation?.cancel()
-            _ = prebuild
-        }
-        if let warm = xboxVXWarmTask {
-            xboxVXWarmCancellation?.cancel()
-            return Task { @MainActor in _ = await warm.value }
-        }
-        if let stopping = xboxVXStopTask {
-            return Task { @MainActor in _ = await stopping.value }
-        }
-        if let session = xboxVXSession {
-            xboxVXTask?.cancel()
-            xboxVXTask = nil
-            let token = session.plan.runToken
-            return Task { @MainActor [weak self] in
-                _ = await Task.detached(priority: .userInitiated) {
-                    VXPlay.stop(session, timeout: 5)
-                }.value
-                if self?.xboxVXSession?.plan.runToken == token {
-                    self?.xboxVXSession = nil
-                }
-            }
-        }
-        guard let task = xboxVXTask else { return nil }
-        xboxVXTask = nil
-        task.cancel()
-        return Task { @MainActor in
-            // The outer task waits for the detached start, then stops the session it made.
-            _ = await task.value
         }
     }
 
@@ -5145,10 +4433,6 @@ final class AppModel: ObservableObject {
         }
         if let active = running?.game ?? starting {
             show(T.format(.gameCloseFirst, active.name), symbol: "xmark.app")
-            return false
-        }
-        if xboxVX?.isLive == true {
-            show(T.text(.xboxVXStopFirst), symbol: "exclamationmark.triangle.fill")
             return false
         }
         guard let image = game.xbox else {
@@ -5244,8 +4528,19 @@ final class AppModel: ObservableObject {
                     self.openXboxReport(game)
                 }
             }
+            // The panel skips the bundled preflight while a session is live. Load it now so the
+            // open panel does not keep the stale skip notice after the session stops.
+            if self.shouldRefreshXboxReportAfterNativeSession(game) { self.readXboxReport(game) }
         }
         return true
+    }
+
+    /// True when the open Xbox panel still shows the live-session skip notice after the native
+    /// session ended and needs the bundled preflight report instead.
+    func shouldRefreshXboxReportAfterNativeSession(_ game: Game) -> Bool {
+        overlay == .xboxReport && selectedGame?.id == game.id
+            && xboxReport?.text == T.text(.xboxNativePreflightSkipped)
+            && xboxNative?.isLive != true
     }
 
     /// Receives one output line of the live native session and updates the visible state.
@@ -5283,8 +4578,8 @@ final class AppModel: ObservableObject {
     /// Runs the bounded ARCANE diagnostic check, separate from Play. It executes a fixed budget
     /// and shows the exact stop; it never opens a native Play session.
     func runArcaneCheck(_ game: Game) {
-        if xboxVX?.isLive == true || xboxNative?.isLive == true {
-            show(T.text(.xboxVXStopFirst), symbol: "exclamationmark.triangle.fill")
+        if xboxNative?.isLive == true {
+            show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill")
             return
         }
         guard let image = game.xbox else {
@@ -5389,10 +4684,7 @@ final class AppModel: ObservableObject {
     /// Opens the panel while the runtime is live without running the bundled preflight on a title
     /// that is already using the CPU and GPU.
     func openXboxRuntime(_ game: Game) {
-        let skipped = xboxNative?.isLive == true || xboxArcane?.isInspecting == true
-            ? T.text(.xboxNativePreflightSkipped)
-            : T.text(.xboxVXPreflightSkipped)
-        xboxReport = XboxReportState(gameID: game.id, text: skipped)
+        xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxNativePreflightSkipped))
         open(.xboxReport)
     }
 
@@ -5401,10 +4693,6 @@ final class AppModel: ObservableObject {
         // A report scan must not run while any Xbox title is playing, even another title.
         if xboxNative?.isLive == true || xboxArcane?.isInspecting == true {
             xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxNativePreflightSkipped))
-            return
-        }
-        if xboxVX?.isLive == true {
-            xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxVXPreflightSkipped))
             return
         }
         xboxReportTask?.cancel()

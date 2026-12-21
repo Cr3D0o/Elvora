@@ -91,8 +91,8 @@ fn usage() -> ExitCode {
          arcane xbox-apis <dump-folder-or-image> [--probe-unresolved] [--support-dir <dir>]\n       \
          [--no-support-dlls]   (read-only TSV import inventory)\n       \
          arcane xbox-stages <dump-folder-or-image>\n       \
-         arcane run <elf> [--root <game-root>] [--frames <n>] [--present]\n       \
-         (bring-up run; --present shows its software frames in a Metal window)\n       \
+         arcane run <elf> [--root <game-root>] [--frames <n>] [--execute <n>] [--present]\n       \
+         [--strict-imports]   (bring-up run; traps unnamed imports unless strict)\n       \
          arcane session   (reads Initialize from stdin; paths come from it)"
     );
     ExitCode::from(2)
@@ -1873,18 +1873,8 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     };
     let load_time = load_started.elapsed();
     print!("{}", loaded.render());
-    if let Some(diagnostics) = loaded.diagnostics() {
-        println!(
-            "memory: reserved={} committed={} writable={} regions={} free={} largest_free={} fragmentation={}.{:02}%",
-            diagnostics.memory.reserved_bytes,
-            diagnostics.memory.committed_bytes,
-            diagnostics.memory.writable_bytes,
-            diagnostics.regions,
-            diagnostics.free_bytes,
-            diagnostics.largest_free,
-            diagnostics.fragmentation_basis_points / 100,
-            diagnostics.fragmentation_basis_points % 100
-        );
+    if let Some(line) = loaded.memory_line() {
+        println!("{line}");
     }
     if limit == 0 {
         println!(
@@ -2536,6 +2526,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_command_list_error.as_deref().unwrap_or("none")
             )
         };
+        let frame_clock = status.frame_clock_h_gfx_text();
         let queues = if status.queues_created == 0 {
             "; no command queue was created".to_owned()
         } else {
@@ -2564,7 +2555,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}{frame_clock}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
@@ -2578,7 +2569,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 }
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}{frame_clock}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
                 status.last_method_hresult.unwrap_or(0),
@@ -2657,6 +2648,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         loaded.all_imports_resolved(),
         loaded.unresolved_imports()
     );
+    if let Some(line) = loaded.memory_line() {
+        println!("{line}");
+    }
     println!("{gfx_line}");
     println!("{asset_line}");
     println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
@@ -3554,6 +3548,8 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from("."));
     let mut frames = 1_u32;
     let mut present = false;
+    let mut execute: Option<u64> = None;
+    let mut strict_imports = false;
     let mut index = 0;
     while index < options.len() {
         match options[index].as_str() {
@@ -3573,7 +3569,20 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
                 };
                 frames = value;
             }
+            "--execute" => {
+                index += 1;
+                let Some(value) = options.get(index).and_then(|value| value.parse().ok()) else {
+                    eprintln!("ARCANE: --execute needs a positive instruction count");
+                    return ExitCode::from(2);
+                };
+                if value == 0 {
+                    eprintln!("ARCANE: --execute needs a positive instruction count");
+                    return ExitCode::from(2);
+                }
+                execute = Some(value);
+            }
             "--present" => present = true,
+            "--strict-imports" => strict_imports = true,
             other => {
                 eprintln!("ARCANE: unknown option {other}");
                 return ExitCode::from(2);
@@ -3582,10 +3591,13 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
         index += 1;
     }
 
-    let config = EngineConfig {
+    let mut config = EngineConfig {
         max_frames: frames,
         ..EngineConfig::new(path, root)
     };
+    if let Some(limit) = execute {
+        config.max_instructions = limit;
+    }
     let width = config.width;
     let height = config.height;
     let mut engine = match Engine::open(config) {
@@ -3613,24 +3625,76 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
         None
     };
     let mut hle = Hle::new();
+    let (builtin, data) = if strict_imports {
+        (0, 0)
+    } else {
+        let handlers = arcane_hle::ps5::register_builtins(&mut hle);
+        let canary = match engine.map_stack_chk_guard(arcane_hle::ps5::STACK_CHK_GUARD_VALUE) {
+            Ok(address) => address,
+            Err(error) => {
+                eprintln!("ARCANE: cannot map the __stack_chk_guard object: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let data = arcane_hle::ps5::register_data_builtins(&mut hle, canary);
+        (handlers, data)
+    };
+    if !strict_imports {
+        let mut real = 0_usize;
+        let mut traps = 0_usize;
+        for entry in &engine.image().imports {
+            let name = arcane_hle::ImportName::from_sce(&entry.import);
+            if hle.has_provider(&name) {
+                real += 1;
+            } else {
+                traps += 1;
+            }
+        }
+        println!(
+            "imports: {real} bound ({builtin} built-in handler(s), {data} data export(s)), {traps} diagnostic trap(s); traps are not providers"
+        );
+    }
     #[cfg(target_os = "macos")]
     let mut window_closed = false;
     #[cfg(target_os = "macos")]
     let run_result = match presenter.as_mut() {
-        Some(presenter) => engine.run_with_frame_sink(&mut hle, |frame| {
-            if !presenter.pump_events() {
-                window_closed = true;
-                return Ok(());
+        Some(presenter) => {
+            let sink = |frame: &arcane_platform::gpu::Framebuffer| {
+                if !presenter.pump_events() {
+                    window_closed = true;
+                    return Ok(());
+                }
+                presenter
+                    .present(frame.pixels())
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            };
+            if strict_imports {
+                engine.run_with_frame_sink(&mut hle, sink)
+            } else {
+                engine
+                    .run_with_unresolved_traps_and_frame_sink(&mut hle, sink)
+                    .map(|trap_run| trap_run.run)
             }
-            presenter
-                .present(frame.pixels())
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        }),
-        None => engine.run(&mut hle),
+        }
+        None => {
+            if strict_imports {
+                engine.run(&mut hle)
+            } else {
+                engine
+                    .run_with_unresolved_traps(&mut hle)
+                    .map(|trap_run| trap_run.run)
+            }
+        }
     };
     #[cfg(not(target_os = "macos"))]
-    let run_result = engine.run(&mut hle);
+    let run_result = if strict_imports {
+        engine.run(&mut hle)
+    } else {
+        engine
+            .run_with_unresolved_traps(&mut hle)
+            .map(|trap_run| trap_run.run)
+    };
     #[cfg(target_os = "macos")]
     if let Some(presenter) = presenter.as_mut() {
         if let Err(error) = presenter.wait_all() {
@@ -3658,6 +3722,9 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
                 memory.committed_host_pages
             );
             println!("frame: {}x{}", run.frame.width(), run.frame.height());
+            if strict_imports {
+                println!("imports: {} bound, 0 diagnostic trap(s)", run.bound_imports);
+            }
             #[cfg(target_os = "macos")]
             if let Some(presenter) = &presenter {
                 let stats = presenter.stats();

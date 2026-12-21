@@ -1,5 +1,5 @@
 @testable import Elvora
-import ElvoraCore
+@testable import ElvoraCore
 import XCTest
 
 /// Settings rows the Mac launcher took over from the original launcher: the launcher volume, the phone
@@ -291,5 +291,162 @@ final class DesktopParityTests: XCTestCase {
         XCTAssertEqual(snapshot.games.first { $0.id == game.id }?.state, "running")
         XCTAssertEqual(snapshot.running?.gameID, game.id)
         XCTAssertFalse(snapshot.stopping)
+    }
+
+    func testTheXboxGridStateAndControlSnapshotFollowTheLiveNativeSession() throws {
+        let model = try LauncherFixture.model()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Elvora-xbox-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let xbox = Game(folder: root, titleID: "XBOX00001", name: "Xbox Title", version: "",
+                        icon: nil, background: nil, music: nil, executable: .xbox)
+        let other = try XCTUnwrap(model.games.first)
+        model.preview(games: [xbox, other], root: root)
+        let otherState = model.state(of: other)
+        let phases: [(XboxNativeState.Phase, GameState, String, Bool)] = [
+            (.starting, .starting, "starting", false),
+            (.running, .running, "running", false),
+            (.stopping, .stopping, "stopping", true),
+        ]
+        for (phase, expected, name, stopping) in phases {
+            model.xboxNative = XboxNativeState(gameID: xbox.id, phase: phase, status: name, output: nil)
+            XCTAssertEqual(model.state(of: xbox), expected, "\(name) state")
+            XCTAssertEqual(model.state(of: other), otherState, "another title keeps its state")
+            let snapshot = model.controlSnapshot()
+            let card = try XCTUnwrap(snapshot.games.first { $0.id == xbox.id })
+            XCTAssertEqual(card.state, name)
+            XCTAssertFalse(card.installed, "the Xbox title is not an installed PS5-style copy")
+            XCTAssertTrue(card.xbox)
+            XCTAssertEqual(snapshot.running?.gameID, xbox.id)
+            XCTAssertEqual(snapshot.running?.stopping, stopping)
+            XCTAssertEqual(snapshot.stopping, stopping)
+            XCTAssertEqual(snapshot.startingGameID, phase == .starting ? xbox.id : nil)
+        }
+        for phase in [XboxNativeState.Phase.stopped, .failed] {
+            model.xboxNative = XboxNativeState(gameID: xbox.id, phase: phase, status: "ended", output: nil)
+            XCTAssertEqual(model.state(of: xbox), .xbox, "an ended session falls back to the Xbox card")
+            let snapshot = model.controlSnapshot()
+            let card = try XCTUnwrap(snapshot.games.first { $0.id == xbox.id })
+            XCTAssertEqual(card.state, "xbox")
+            XCTAssertFalse(card.installed)
+            XCTAssertNil(snapshot.running)
+        }
+    }
+
+    func testPlayOpensTheNativeSessionPanelWhileTheSessionIsLive() throws {
+        let model = try LauncherFixture.model()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Elvora-xbox-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let xbox = Game(folder: root, titleID: "XBOX00001", name: "Xbox Title", version: "",
+                        icon: nil, background: nil, music: nil, executable: .xbox)
+        model.preview(games: [xbox], root: root)
+        model.selected = 0
+        for phase in [XboxNativeState.Phase.starting, .running, .stopping] {
+            model.xboxNative = XboxNativeState(gameID: xbox.id, phase: phase, status: "live", output: nil)
+            model.overlay = nil
+            model.xboxReport = nil
+            model.primaryAction(xbox)
+            XCTAssertEqual(model.overlay, .xboxReport, "Play opens the native panel for \(phase)")
+            XCTAssertEqual(model.xboxReport?.gameID, xbox.id)
+            XCTAssertEqual(model.xboxReport?.text, T.text(.xboxNativePreflightSkipped))
+            XCTAssertEqual(model.xboxNative?.phase, phase, "Play does not restart the live session")
+        }
+    }
+
+    func testTheLiveNativeXboxPanelHasNoExternalStopRow() throws {
+        let model = try LauncherFixture.model()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Elvora-xbox-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let xbox = Game(folder: root, titleID: "XBOX00001", name: "Xbox Title", version: "",
+                        icon: nil, background: nil, music: nil, executable: .xbox)
+        model.preview(games: [xbox], root: root)
+        model.selected = 0
+        model.xboxNative = XboxNativeState(gameID: xbox.id, phase: .running, status: "running", output: nil)
+        model.open(.gameSettings)
+        let rows = try XCTUnwrap(model.panelCategories().first?.rows)
+        XCTAssertNil(rows.first { $0.id == "stopGame" }, "native Xbox uses its own panel stop action")
+    }
+
+    func testTheBoundedArcaneCheckWaitsWhileTheNativeSessionIsLive() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxNative = XboxNativeState(gameID: game.id, phase: .running, status: "running", output: nil)
+        model.runArcaneCheck(game)
+        XCTAssertEqual(model.toast?.text, T.text(.xboxPlayNativeAlreadyRunning))
+        XCTAssertNil(model.xboxArcane, "no bounded check starts during a live native session")
+    }
+
+    func testTheNativeXboxStatusRowShowsALatestOutputPreviewWithoutRepeatingTheTitle() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        let transcript = (1...300).map { "session: slice \($0) instructions=1000000 total_instructions=\($0 * 1_000_000)" }
+            .joined(separator: "\n")
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        model.xboxNative = XboxNativeState(gameID: game.id, phase: .running,
+                                           status: T.text(.xboxPlayNativeRunning), output: transcript)
+        let live = try row(model.xboxReportRows(), "xbox-native-status")
+        let liveDetail = try XCTUnwrap(live.detail)
+        XCTAssertFalse(liveDetail.contains(T.text(.xboxPlayNativeRunning)), "the title is not repeated")
+        XCTAssertFalse(liveDetail.contains("session: slice 1 instructions"), "old output is left out")
+        XCTAssertTrue(liveDetail.contains("session: slice 300 instructions"), "latest output is shown")
+        XCTAssertLessThan(liveDetail.count, 700, "the row is a short preview, not the whole transcript")
+        XCTAssertEqual(live.previewLines, 10)
+        model.xboxNative?.phase = .stopped
+        model.xboxNative?.status = T.text(.xboxPlayNativeStopped)
+        let stopped = try row(model.xboxReportRows(), "xbox-native-status")
+        let stoppedDetail = try XCTUnwrap(stopped.detail)
+        XCTAssertFalse(stoppedDetail.contains(T.text(.xboxPlayNativeStopped)), "the stopped title is not repeated")
+        XCTAssertTrue(stoppedDetail.contains("session: slice 300 instructions"))
+        model.xboxNative?.status = "Unsupported: ARCANE did not establish full compatibility.\nD IAT: NOT RUN — hidden blocker\nK START: STOPPED"
+        model.xboxNative?.output = transcript + "\nsession: ended — stopped_by_request=true\nverdict: native session stopped by request\ngdk dispatch: 2048 retained record(s)"
+        let summary = try row(model.xboxReportRows(), "xbox-native-status")
+        let summaryDetail = try XCTUnwrap(summary.detail)
+        XCTAssertTrue(summaryDetail.hasPrefix("Unsupported: ARCANE did not establish full compatibility."))
+        XCTAssertFalse(summaryDetail.contains("D IAT"), "the full stage list stays out of the status row")
+        XCTAssertTrue(summaryDetail.contains("verdict: native session stopped by request"), "the final verdict stays visible")
+        XCTAssertFalse(summaryDetail.contains("gdk dispatch"), "the dispatch counter stays out of the status preview")
+    }
+
+    func testTheXboxReportRowsKeepTheirResultsInBoundedPreviews() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxReport = XboxReportState(gameID: game.id, text: "Elvora macOS compatibility report\nRoot: /Volumes/T7 Shield/PS5/GTA6\nCompatibility: Unsupported — a required provider is missing\nVerdict: The dump is readable.")
+        let reportRow = try row(model.xboxReportRows(), "xbox-report")
+        let reportDetail = try XCTUnwrap(reportRow.detail)
+        XCTAssertTrue(reportDetail.hasPrefix(T.text(.xboxNotSupported)))
+        XCTAssertTrue(reportDetail.contains("Compatibility: Unsupported — a required provider is missing"))
+        XCTAssertTrue(reportDetail.contains("Verdict: The dump is readable."))
+        XCTAssertFalse(reportDetail.contains("Root: /Volumes"), "the body is not repeated before the verdict")
+        XCTAssertEqual(reportRow.previewLines, 18)
+        let diagnostic = "Unsupported: ARCANE did not establish full compatibility.\nD IAT: NOT RUN — hidden blocker\nJ RENDER: BLOCKED — 0 frames\nK START: STOPPED — native session stopped by request\nverdict: native session stopped by request"
+        model.xboxArcane = XboxArcaneState(gameID: game.id, status: diagnostic, output: "session: slice 1\nsession: ended", isInspecting: false)
+        let statusRow = try row(model.xboxReportRows(), "xbox-arcane-status")
+        let statusDetail = try XCTUnwrap(statusRow.detail)
+        XCTAssertFalse(statusDetail.contains("D IAT"), "the blocker list stays out of the result preview")
+        XCTAssertTrue(statusDetail.contains("K START: STOPPED"))
+        XCTAssertTrue(statusDetail.contains("verdict: native session stopped by request"))
+        XCTAssertEqual(statusRow.previewLines, 12)
+    }
+
+    func testTheOpenXboxPanelRefreshesTheLiveSkipNoticeAfterTheSessionEnds() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.open(.xboxReport)
+        model.xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxNativePreflightSkipped))
+        model.xboxNative = XboxNativeState(gameID: game.id, phase: .running, status: "running", output: nil)
+        XCTAssertFalse(model.shouldRefreshXboxReportAfterNativeSession(game), "a live session keeps the skip notice")
+        model.xboxNative?.phase = .stopped
+        XCTAssertTrue(model.shouldRefreshXboxReportAfterNativeSession(game), "a stopped session loads the report")
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        XCTAssertFalse(model.shouldRefreshXboxReportAfterNativeSession(game), "an existing report is kept")
+        model.xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxNativePreflightSkipped))
+        model.overlay = nil
+        XCTAssertFalse(model.shouldRefreshXboxReportAfterNativeSession(game), "a closed panel is not refreshed")
     }
 }

@@ -221,9 +221,9 @@ final class VXPerformanceOverlayPanel {
 
     /// The title's largest normal-layer window, from the launcher process when macOS names it,
     /// else a VORTEX-owned window or one whose title carries the game's name. The runtime's game
-    /// window belongs to a child process, not to the shell `VXPlay.start` returned, so the fallback
-    /// is needed. A generic Wine window is never claimed: if the title's window cannot be named,
-    /// the panel uses the title's screen after measured frames begin instead.
+    /// window belongs to a child process, so the fallback is needed. A generic Wine window is
+    /// never claimed: if the title's window cannot be named, the panel uses the title's screen
+    /// after measured frames begin instead.
     private static func gameWindow(pid: pid_t, gameName: String,
                                    processPIDs: [pid_t]) -> CGRect? {
         if let direct = AppModel.windowFrame(of: pid) { return direct }
@@ -645,41 +645,5 @@ struct VXPreparationCard: View {
         }
         if progress.manifestTruncated { return TVX.text(.overlayTruncated) }
         return nil
-    }
-}
-
-extension AppModel {
-    /// Starts the per-run overlay from the game's existing Performance Overlay setting. No new
-    /// setting is introduced; off means no panel, and the game's chosen corner and style drive it.
-    func startVXPerformanceOverlay(game: Game, session: VXPlay.Session) {
-        stopVXPerformanceOverlay()
-        let settings = settings(for: game)
-        guard settings.overlay != .off else { return }
-        refreshVXPreparationProgress(for: game)
-        let panel = VXPerformanceOverlayPanel(
-            gameName: game.name,
-            stats: vxLiveStats,
-            progress: vxPreparationProgress(for: game.id),
-            style: settings.style,
-            corner: settings.overlay,
-            accent: accent,
-            pid: session.process.processIdentifier,
-            processPIDs: vxProcessIdentifiers)
-        panel.show()
-        vxPerformanceOverlay = panel
-        updateVXPerformanceOverlay()
-    }
-
-    /// The panel follows the latest report window and host sample. Its view observes its own
-    /// small model, so this does not publish a change on `AppModel`.
-    func updateVXPerformanceOverlay() {
-        guard let panel = vxPerformanceOverlay, let gameID = xboxVX?.gameID else { return }
-        panel.update(stats: vxLiveStats, progress: vxPreparationProgress(for: gameID),
-                     processPIDs: vxProcessIdentifiers)
-    }
-
-    func stopVXPerformanceOverlay() {
-        vxPerformanceOverlay?.close()
-        vxPerformanceOverlay = nil
     }
 }

@@ -545,6 +545,23 @@ impl LoadedXbox {
         self.space.with(|space| space.diagnostics()).ok()
     }
 
+    /// Formats one guest memory snapshot line for the CLI. Shared by `xbox-load` and
+    /// `xbox-start` so both commands report the same fields and units.
+    pub fn memory_line(&self) -> Option<String> {
+        let diagnostics = self.diagnostics()?;
+        Some(format!(
+            "memory: reserved={} committed={} writable={} regions={} free={} largest_free={} fragmentation={}.{:02}%",
+            diagnostics.memory.reserved_bytes,
+            diagnostics.memory.committed_bytes,
+            diagnostics.memory.writable_bytes,
+            diagnostics.regions,
+            diagnostics.free_bytes,
+            diagnostics.largest_free,
+            diagnostics.fragmentation_basis_points / 100,
+            diagnostics.fragmentation_basis_points % 100
+        ))
+    }
+
     /// Runs every loaded module's TLS callbacks with `DLL_PROCESS_ATTACH`, in load order, before
     /// the title's entry point: support images first (dependencies before dependants), then the
     /// title.

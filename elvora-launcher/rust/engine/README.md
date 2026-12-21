@@ -64,9 +64,14 @@ printf '%s\n' '{"protocol_version":1,"session_id":"s","nonce":"n","game_root":"/
 
 `selftest` builds a tiny ELF in memory and runs it through the real runtime; it is expected to
 print `rax = 42`. `inspect` on the real GTA V image reports 14 program headers, 52 `DT_NEEDED`
-libraries, 55 SCE import libraries, 1,411 NID imports and its relocation table. `run` on that image
-currently fails deliberately with the first unbound import identity—the runtime never installs a
-silent zero for a missing host implementation.
+libraries, 55 SCE import libraries, 1,411 NID imports and its relocation table. `run` registers
+clean-room PS5 CRT/libc and pthread mutex lock/unlock handlers and gives every remaining import
+an explicit diagnostic trap by default: the real image enters guest code and stops at the first
+called unsupported import with its exact identity and arguments. The `__stack_chk_guard` data
+export points at a dedicated read-only guest page holding the 8-byte canary; it never aliases
+the image entry bytes. Traps are never counted as providers. `--strict-imports` restores the
+fail-fast unbound-import error, and `--execute <n>` sets the instruction budget. The runtime
+never installs a silent zero for a missing host implementation.
 
 ## Runtime contract
 
@@ -86,6 +91,8 @@ EOF will become a shutdown signal when the fd transport lands.
 
 - Clean-room only. No copied AnyPS5, Kyty, shadPS4, RPCSX, SDK, firmware or game code/data.
 - A missing import is an error with its exact identity, not a guessed success.
+- A fatal guest-worker error stops the run and wakes blocked guest waits; it is never
+  silently dropped or left to hang another thread.
 - Guest code pages are data. The CPU backend reads them; a JIT will publish its own executable
   arena and invalidate translated blocks when guest pages change.
 - No game dumps, decrypted executables, saves, profiles or keys belong in this repository.

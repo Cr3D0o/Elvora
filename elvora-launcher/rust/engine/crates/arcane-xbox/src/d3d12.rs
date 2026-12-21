@@ -1101,6 +1101,13 @@ pub(crate) const DEVICE_METHODS: [&str; DEVICE_SLOT_COUNT] = {
     // 73 (0x248), not the desktop slot 12. Its observed signature has six arguments including
     // `this`: a 16-byte descriptor, allocator, initial PSO, RIID and output pointer.
     methods[73] = "D3D12CreateCommandListX";
+    // Public sibling evidence identifies slots 78..=81 as the console frame-pacing clock. The
+    // naming and ABI are external evidence, not a measured local contract; only the argument
+    // shapes observed on the title (33,333 us, period 3, null output/handle blocks) are exercised.
+    methods[78] = "D3D12SetFrameIntervalX";
+    methods[79] = "D3D12ScheduleFrameEventX";
+    methods[80] = "D3D12WaitFrameEventX";
+    methods[81] = "D3D12GetFrameStatisticsX";
     methods
 };
 
@@ -1120,6 +1127,10 @@ pub(crate) fn argument_count(function: &str) -> Option<usize> {
         "D3D12CreateCommandListX" => 6,
         "D3D12CreateCommittedResource" => 8,
         "D3D12CreateFence" => 5,
+        "D3D12SetFrameIntervalX" => 5,
+        "D3D12ScheduleFrameEventX" => 5,
+        "D3D12WaitFrameEventX" => 6,
+        "D3D12GetFrameStatisticsX" => 5,
         "D3D12DeviceSlot49" => 8,
         "D3D12DeviceUnsupported" => 8,
         _ => return None,
@@ -1218,6 +1229,40 @@ fn trim_cache_on_memory_pressure(cache: &ResourceCache, event: MemoryPressureEve
         lock_resource_cache(cache).pressure_active = false;
     }
     (0, 0)
+}
+
+/// Console frame event types: origin, then two later points in the frame.
+pub(crate) const FRAME_EVENT_TYPES: usize = 3;
+const MAX_FRAME_RECORDS: usize = 64;
+/// `S_FALSE`, the non-failing result used by the frame clock when it has no new state to report.
+pub(crate) const FRAME_CLOCK_S_FALSE: u32 = 1;
+/// Result for the call that schedules the first event and starts the clock.
+pub(crate) const FRAME_CLOCK_STARTED: u32 = 0x1000_0000;
+const FRAME_E_INVALIDARG: u32 = 0x8007_0057;
+const FRAME_TOKEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// One scheduled point in the frame clock. Offsets are held relative to the frame interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameEventState {
+    pub(crate) offset_us: u32,
+    pub(crate) scheduled: bool,
+}
+
+/// One logical frame handed to the guest. The token is issued at the origin wait; a matching
+/// single-plane `PresentX` records the flip time. Timestamps use the existing 10 MHz host QPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameRecord {
+    pub(crate) token: u64,
+    pub(crate) origin_qpc: u64,
+    pub(crate) flip_qpc: Option<u64>,
+}
+
+/// The record `GetFrameStatisticsX` writes for one frame token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameStatistics {
+    pub(crate) kind: u32,
+    pub(crate) origin_qpc: u64,
+    pub(crate) flip_qpc: u64,
 }
 
 /// The one device state owned by a `Gdk`. The guest object and vtable are process-owned guest
@@ -1320,6 +1365,20 @@ pub(crate) struct State {
     pub(crate) first_present: Option<PresentTrace>,
     pub(crate) last_present: Option<PresentTrace>,
     pub(crate) last_present_error: Option<String>,
+    pub(crate) frame_interval_us: Option<u32>,
+    pub(crate) frame_periodicity: Option<u32>,
+    pub(crate) frame_clock_active: bool,
+    pub(crate) frame_clock_started: u64,
+    pub(crate) frame_events_scheduled: u64,
+    pub(crate) frame_events_unscheduled: u64,
+    pub(crate) frame_waits: u64,
+    pub(crate) frame_tokens_issued: u64,
+    pub(crate) frame_statistics_calls: u64,
+    pub(crate) frames_flipped: u64,
+    pub(crate) last_frame_error: Option<String>,
+    frame_events: [FrameEventState; FRAME_EVENT_TYPES],
+    frame_sequence: u64,
+    frame_records: Vec<FrameRecord>,
 }
 
 impl State {
@@ -1406,6 +1465,183 @@ impl State {
             first_present: None,
             last_present: None,
             last_present_error: None,
+            frame_interval_us: None,
+            frame_periodicity: None,
+            frame_clock_active: false,
+            frame_clock_started: 0,
+            frame_events_scheduled: 0,
+            frame_events_unscheduled: 0,
+            frame_waits: 0,
+            frame_tokens_issued: 0,
+            frame_statistics_calls: 0,
+            frames_flipped: 0,
+            last_frame_error: None,
+            frame_events: [FrameEventState::default(); FRAME_EVENT_TYPES],
+            frame_sequence: 0,
+            frame_records: Vec::new(),
+        }
+    }
+
+    /// Records the title's frame cadence. A non-zero interval must name a positive whole-frame
+    /// period; zero stops the clock and clears every scheduled event.
+    pub(crate) fn set_frame_interval(&mut self, interval_us: u32, periodicity: u32) -> u32 {
+        if interval_us > 1_000_000 || (interval_us != 0 && !(1..=8).contains(&periodicity)) {
+            self.last_frame_error = Some(format!(
+                "SetFrameIntervalX rejected interval={interval_us} us periodicity={periodicity}"
+            ));
+            return FRAME_E_INVALIDARG;
+        }
+        let changed = self.frame_interval_us != Some(interval_us);
+        self.frame_interval_us = Some(interval_us);
+        self.frame_periodicity = Some(periodicity);
+        if interval_us == 0 {
+            self.frame_clock_active = false;
+            self.frame_events = [FrameEventState::default(); FRAME_EVENT_TYPES];
+        } else if changed {
+            // A new interval invalidates the old schedule. The title sets its interval before
+            // scheduling the origin, so this matches the observed call order.
+            self.frame_clock_active = false;
+            self.frame_events = [FrameEventState::default(); FRAME_EVENT_TYPES];
+        }
+        self.last_frame_error = None;
+        FRAME_CLOCK_S_FALSE
+    }
+
+    /// Schedules or unschedules one frame event type. The first successful schedule starts the
+    /// logical clock; a later schedule on the running clock reports `S_FALSE`.
+    pub(crate) fn schedule_frame_event(
+        &mut self,
+        kind: u32,
+        offset_us: u32,
+        unschedule: bool,
+    ) -> u32 {
+        let kind_index = kind as usize;
+        if kind_index >= FRAME_EVENT_TYPES {
+            self.last_frame_error = Some(format!("ScheduleFrameEventX rejected event type {kind}"));
+            return FRAME_E_INVALIDARG;
+        }
+        let interval = self.frame_interval_us.unwrap_or(0);
+        if interval == 0 {
+            self.last_frame_error =
+                Some("ScheduleFrameEventX needs a non-zero frame interval".to_owned());
+            return FRAME_E_INVALIDARG;
+        }
+        if unschedule {
+            self.frame_events[kind_index].scheduled = false;
+            self.frame_events_unscheduled = self.frame_events_unscheduled.saturating_add(1);
+            self.last_frame_error = None;
+            return FRAME_CLOCK_S_FALSE;
+        }
+        if !self.frame_clock_active && kind != 0 {
+            self.last_frame_error =
+                Some("ScheduleFrameEventX must schedule the origin before later events".to_owned());
+            return FRAME_E_INVALIDARG;
+        }
+        let mut hresult = FRAME_CLOCK_S_FALSE;
+        if !self.frame_clock_active {
+            self.frame_clock_active = true;
+            self.frame_clock_started = self.frame_clock_started.saturating_add(1);
+            hresult = FRAME_CLOCK_STARTED;
+        }
+        self.frame_events[kind_index] = FrameEventState {
+            offset_us: offset_us % interval.max(1),
+            scheduled: true,
+        };
+        self.frame_events_scheduled = self.frame_events_scheduled.saturating_add(1);
+        self.last_frame_error = None;
+        hresult
+    }
+
+    /// Advances the logical clock once. The interpreter is single-threaded, so a wait never
+    /// sleeps for the guest's timeout: when the scheduled event exists it completes immediately
+    /// and an origin wait issues the next frame token. This is a diagnostic frame clock, not
+    /// wall-clock pacing or a claim that a title frame was presented.
+    pub(crate) fn wait_frame_event(
+        &mut self,
+        kind: u32,
+        flags: u32,
+        now_qpc: u64,
+    ) -> (u32, Option<u64>) {
+        let kind_index = kind as usize;
+        self.frame_waits = self.frame_waits.saturating_add(1);
+        if kind_index >= FRAME_EVENT_TYPES {
+            self.last_frame_error = Some(format!("WaitFrameEventX rejected event type {kind}"));
+            return (FRAME_E_INVALIDARG, None);
+        }
+        let ready = self.frame_clock_active && self.frame_events[kind_index].scheduled;
+        if ready {
+            self.last_frame_error = None;
+            if kind == 0 {
+                return (0, Some(self.issue_frame_token(now_qpc)));
+            }
+            return (0, None);
+        }
+        // Flag bit 1 asks for a frame token even when the wait reaches its timeout. The title's
+        // observed waits pass no flags; keep the bounded timeout path explicit for callers that do.
+        if kind == 0 && flags & 2 != 0 {
+            self.last_frame_error = None;
+            return (FRAME_CLOCK_S_FALSE, Some(self.issue_frame_token(now_qpc)));
+        }
+        self.last_frame_error = Some(format!(
+            "WaitFrameEventX type {kind} is not scheduled on an active frame clock"
+        ));
+        (FRAME_CLOCK_S_FALSE, None)
+    }
+
+    fn issue_frame_token(&mut self, now_qpc: u64) -> u64 {
+        self.frame_sequence = self.frame_sequence.wrapping_add(1) & FRAME_TOKEN_MASK;
+        if self.frame_sequence == 0 {
+            self.frame_sequence = 1;
+        }
+        let token = self.frame_sequence;
+        self.frame_tokens_issued = self.frame_tokens_issued.saturating_add(1);
+        if self.frame_records.len() >= MAX_FRAME_RECORDS {
+            self.frame_records.remove(0);
+        }
+        self.frame_records.push(FrameRecord {
+            token,
+            origin_qpc: now_qpc,
+            flip_qpc: None,
+        });
+        token
+    }
+
+    /// Answers one `GetFrameStatisticsX` query. An unknown token is an explicit failure; a
+    /// known frame reports its origin and uses the origin until the matching `PresentX` flips it.
+    pub(crate) fn frame_statistics(&mut self, token: u64) -> Result<FrameStatistics, String> {
+        self.frame_statistics_calls = self.frame_statistics_calls.saturating_add(1);
+        let Some(record) = self
+            .frame_records
+            .iter()
+            .find(|record| record.token == token)
+        else {
+            let message = format!("GetFrameStatisticsX has no record for frame token 0x{token:x}");
+            self.last_frame_error = Some(message.clone());
+            return Err(message);
+        };
+        self.last_frame_error = None;
+        Ok(FrameStatistics {
+            kind: 0,
+            origin_qpc: record.origin_qpc,
+            flip_qpc: record.flip_qpc.unwrap_or(record.origin_qpc),
+        })
+    }
+
+    /// Marks the frame named by a successful `PresentX` as flipped. The first flip for a token is
+    /// counted; repeated presents of the same token keep the first flip time.
+    pub(crate) fn mark_frame_flipped(&mut self, token: u64, now_qpc: u64) {
+        if token == 0 {
+            return;
+        }
+        if let Some(record) = self
+            .frame_records
+            .iter_mut()
+            .find(|record| record.token == token)
+        {
+            if record.flip_qpc.is_none() {
+                record.flip_qpc = Some(now_qpc.max(record.origin_qpc));
+                self.frames_flipped = self.frames_flipped.saturating_add(1);
+            }
         }
     }
 
@@ -1910,6 +2146,17 @@ impl State {
             first_present: self.first_present.clone(),
             last_present: self.last_present.clone(),
             last_present_error: self.last_present_error.clone(),
+            frame_interval_us: self.frame_interval_us,
+            frame_periodicity: self.frame_periodicity,
+            frame_clock_active: self.frame_clock_active,
+            frame_clock_started: self.frame_clock_started,
+            frame_events_scheduled: self.frame_events_scheduled,
+            frame_events_unscheduled: self.frame_events_unscheduled,
+            frame_waits: self.frame_waits,
+            frame_tokens_issued: self.frame_tokens_issued,
+            frame_statistics_calls: self.frame_statistics_calls,
+            frames_flipped: self.frames_flipped,
+            last_frame_error: self.last_frame_error.clone(),
         }
     }
 }
@@ -2208,6 +2455,49 @@ pub struct Status {
     pub first_present: Option<PresentTrace>,
     pub last_present: Option<PresentTrace>,
     pub last_present_error: Option<String>,
+    pub frame_interval_us: Option<u32>,
+    pub frame_periodicity: Option<u32>,
+    pub frame_clock_active: bool,
+    pub frame_clock_started: u64,
+    pub frame_events_scheduled: u64,
+    pub frame_events_unscheduled: u64,
+    pub frame_waits: u64,
+    pub frame_tokens_issued: u64,
+    pub frame_statistics_calls: u64,
+    pub frames_flipped: u64,
+    pub last_frame_error: Option<String>,
+}
+
+impl Status {
+    /// Formats the frame-clock suffix that `xbox-start` appends to its H GFX line. Returns an
+    /// empty string when the guest never touched the frame clock.
+    pub fn frame_clock_h_gfx_text(&self) -> String {
+        if !(self.frame_clock_active
+            || self.frame_interval_us.is_some()
+            || self.frame_clock_started != 0
+            || self.frame_waits != 0
+            || self.frame_statistics_calls != 0
+            || self.last_frame_error.is_some())
+        {
+            return String::new();
+        }
+        format!(
+            "; frame clock interval_us={} periodicity={} active={} starts={} scheduled={} unscheduled={} waits={} tokens={} statistics={} flipped={} error={}",
+            self.frame_interval_us
+                .map_or_else(|| "none".to_owned(), |value| value.to_string()),
+            self.frame_periodicity
+                .map_or_else(|| "none".to_owned(), |value| value.to_string()),
+            self.frame_clock_active,
+            self.frame_clock_started,
+            self.frame_events_scheduled,
+            self.frame_events_unscheduled,
+            self.frame_waits,
+            self.frame_tokens_issued,
+            self.frame_statistics_calls,
+            self.frames_flipped,
+            self.last_frame_error.as_deref().unwrap_or("none")
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2960,5 +3250,144 @@ mod tests {
         assert!(XboxPresentParameters::parse(&raw_views)
             .validate_supported()
             .is_err());
+    }
+
+    #[test]
+    fn frame_clock_slots_are_named_and_record_the_title_cadence() {
+        assert_eq!(
+            &DEVICE_METHODS[78..=81],
+            [
+                "D3D12SetFrameIntervalX",
+                "D3D12ScheduleFrameEventX",
+                "D3D12WaitFrameEventX",
+                "D3D12GetFrameStatisticsX",
+            ]
+        );
+        assert_eq!(argument_count("D3D12SetFrameIntervalX"), Some(5));
+        assert_eq!(argument_count("D3D12ScheduleFrameEventX"), Some(5));
+        assert_eq!(argument_count("D3D12WaitFrameEventX"), Some(6));
+        assert_eq!(argument_count("D3D12GetFrameStatisticsX"), Some(5));
+
+        let mut state = State::new();
+        assert_eq!(state.set_frame_interval(33_333, 3), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.frame_interval_us, Some(33_333));
+        assert_eq!(state.frame_periodicity, Some(3));
+        assert!(!state.frame_clock_active);
+        assert_eq!(state.schedule_frame_event(2, 0, false), FRAME_E_INVALIDARG);
+        assert_eq!(state.schedule_frame_event(0, 0, false), FRAME_CLOCK_STARTED);
+        assert!(state.frame_clock_active);
+        assert_eq!(state.frame_clock_started, 1);
+        assert_eq!(state.schedule_frame_event(2, 0, false), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.frame_events_scheduled, 2);
+        assert_eq!(state.schedule_frame_event(9, 0, false), FRAME_E_INVALIDARG);
+        assert_eq!(state.schedule_frame_event(0, 0, true), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.frame_events_unscheduled, 1);
+        assert!(!state.frame_events[0].scheduled);
+
+        assert_eq!(state.set_frame_interval(1_000_001, 1), FRAME_E_INVALIDARG);
+        assert_eq!(state.set_frame_interval(33_333, 0), FRAME_E_INVALIDARG);
+        assert_eq!(state.set_frame_interval(0, 0), FRAME_CLOCK_S_FALSE);
+        assert!(!state.frame_clock_active);
+        assert!(!state.frame_events[2].scheduled);
+        assert_eq!(state.schedule_frame_event(0, 0, false), FRAME_E_INVALIDARG);
+    }
+
+    #[test]
+    fn frame_clock_issues_tokens_and_reports_origin_and_flip_statistics() {
+        let mut state = State::new();
+        assert_eq!(state.set_frame_interval(33_333, 3), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.schedule_frame_event(0, 0, false), FRAME_CLOCK_STARTED);
+        assert_eq!(state.schedule_frame_event(2, 0, false), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.wait_frame_event(2, 0, 900), (0, None));
+        let (hresult, first) = state.wait_frame_event(0, 0, 1_000);
+        assert_eq!(hresult, 0);
+        let first = first.expect("origin token");
+        let (_, second) = state.wait_frame_event(0, 0, 5_000);
+        let second = second.expect("second origin token");
+        assert!(second > first);
+        assert_eq!(state.frame_tokens_issued, 2);
+        assert_eq!(state.frame_waits, 3);
+
+        let stats = state.frame_statistics(first).expect("known token");
+        assert_eq!(stats.kind, 0);
+        assert_eq!(stats.origin_qpc, 1_000);
+        assert_eq!(
+            stats.flip_qpc, 1_000,
+            "an unflipped frame reports its origin"
+        );
+        state.mark_frame_flipped(first, 1_200);
+        state.mark_frame_flipped(first, 1_300);
+        assert_eq!(state.frames_flipped, 1);
+        let stats = state.frame_statistics(first).expect("flipped token");
+        assert_eq!(stats.flip_qpc, 1_200, "the first flip time is kept");
+        assert!(state.frame_statistics(0xdead_beef).is_err());
+        assert_eq!(state.frame_statistics_calls, 3);
+        assert!(state.last_frame_error.is_some());
+    }
+
+    #[test]
+    fn h_gfx_frame_clock_text_reports_only_observed_clock_state() {
+        let mut untouched = State::new();
+        assert_eq!(untouched.status().frame_clock_h_gfx_text(), "");
+        assert_eq!(
+            untouched.set_frame_interval(1_000_001, 1),
+            FRAME_E_INVALIDARG
+        );
+        assert!(untouched
+            .status()
+            .frame_clock_h_gfx_text()
+            .contains("error=SetFrameIntervalX rejected interval=1000001 us periodicity=1"));
+        let mut statistics_only = State::new();
+        assert!(statistics_only.frame_statistics(0xdead_beef).is_err());
+        let text = statistics_only.status().frame_clock_h_gfx_text();
+        assert!(text.contains("statistics=1"), "{text}");
+        assert!(
+            text.contains("error=GetFrameStatisticsX has no record"),
+            "{text}"
+        );
+
+        let mut state = State::new();
+        assert_eq!(state.set_frame_interval(33_333, 3), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.schedule_frame_event(0, 0, false), FRAME_CLOCK_STARTED);
+        let (hresult, token) = state.wait_frame_event(0, 0, 1_000);
+        assert_eq!(hresult, 0);
+        assert!(token.is_some());
+        let text = state.status().frame_clock_h_gfx_text();
+        assert_eq!(
+            text,
+            "; frame clock interval_us=33333 periodicity=3 active=true starts=1 scheduled=1 unscheduled=0 waits=1 tokens=1 statistics=0 flipped=0 error=none"
+        );
+        state.mark_frame_flipped(token.expect("token"), 1_200);
+        let _ = state.frame_statistics(token.expect("token"));
+        assert_eq!(
+            state.status().frame_clock_h_gfx_text(),
+            "; frame clock interval_us=33333 periodicity=3 active=true starts=1 scheduled=1 unscheduled=0 waits=1 tokens=1 statistics=1 flipped=1 error=none"
+        );
+        assert!(state.frame_statistics(0xdead_beef).is_err());
+        assert!(state
+            .status()
+            .frame_clock_h_gfx_text()
+            .contains("error=GetFrameStatisticsX has no record for frame token 0xdeadbeef"));
+    }
+
+    #[test]
+    fn frame_clock_timeout_and_unschedule_are_explicit() {
+        let mut state = State::new();
+        assert_eq!(state.set_frame_interval(33_333, 3), FRAME_CLOCK_S_FALSE);
+        let (hresult, token) = state.wait_frame_event(0, 0, 100);
+        assert_eq!(hresult, FRAME_CLOCK_S_FALSE);
+        assert!(token.is_none());
+        assert!(state
+            .last_frame_error
+            .as_deref()
+            .unwrap()
+            .contains("not scheduled"));
+        let (hresult, token) = state.wait_frame_event(0, 2, 200);
+        assert_eq!(hresult, FRAME_CLOCK_S_FALSE);
+        assert!(token.is_some(), "flag bit 1 issues a token on timeout");
+        assert_eq!(state.wait_frame_event(7, 0, 0).0, FRAME_E_INVALIDARG);
+        assert_eq!(state.schedule_frame_event(0, 0, false), FRAME_CLOCK_STARTED);
+        assert_eq!(state.schedule_frame_event(0, 0, true), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.wait_frame_event(0, 0, 300).0, FRAME_CLOCK_S_FALSE);
     }
 }

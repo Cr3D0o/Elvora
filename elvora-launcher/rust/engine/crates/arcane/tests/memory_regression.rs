@@ -26,6 +26,9 @@ const MIN_INSTRUCTIONS_PER_SECOND: u64 = 6_000_000;
 /// a return of eager guest/GPU commits, which previously held roughly 18x more memory.
 const MAX_STARTUP_RSS_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STARTUP_FOOTPRINT_BYTES: u64 = 32 * 1024 * 1024;
+/// Lazy GPU windows reserve 48 GiB of guest address space but must commit only touched pages.
+/// A return of eager GPU commits would add tens of GiB to guest committed bytes.
+const MAX_GUEST_COMMITTED_BYTES: u64 = 64 * 1024 * 1024;
 
 struct Scratch(PathBuf);
 
@@ -158,6 +161,64 @@ fn astrix_field(stdout: &str, key: &str) -> String {
         .unwrap_or_else(|| panic!("missing astrix field {key:?}:\n{line}"))
 }
 
+fn memory_field(stdout: &str, key: &str) -> u64 {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("memory:"))
+        .unwrap_or_else(|| panic!("missing guest memory line:\n{stdout}"));
+    line["memory:".len()..]
+        .split_whitespace()
+        .find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == key).then(|| value.parse::<u64>().ok()).flatten()
+        })
+        .unwrap_or_else(|| panic!("missing guest memory field {key:?}:\n{line}"))
+}
+
+fn assert_startup_contract(result: &Measured, instructions: u64) {
+    assert_eq!(
+        astrix_field(&result.stdout, "instructions"),
+        instructions.to_string(),
+        "the bounded run did not execute exactly {instructions} instructions"
+    );
+    let entry = format!("executed {instructions} instruction(s)");
+    assert!(
+        result.stdout.contains(&entry),
+        "missing F ENTRY execution count {entry:?}:\n{}",
+        result.stdout
+    );
+    let stop = format!(
+        "K START: STOPPED — instruction budget {instructions} reached after {instructions} instruction(s)"
+    );
+    assert!(
+        result.stdout.contains(&stop),
+        "missing exact stop line {stop:?}:\n{}",
+        result.stdout
+    );
+    let committed = memory_field(&result.stdout, "committed");
+    assert!(
+        committed > 0,
+        "xbox-start reported zero guest committed memory"
+    );
+    assert!(
+        committed <= MAX_GUEST_COMMITTED_BYTES,
+        "xbox-start guest committed memory {committed} exceeds {MAX_GUEST_COMMITTED_BYTES} bytes; lazy GPU commitment may have regressed"
+    );
+    assert!(
+        result.max_rss_bytes <= MAX_STARTUP_RSS_BYTES,
+        "xbox-start max RSS {} exceeds {} bytes; lazy startup memory may have regressed",
+        result.max_rss_bytes,
+        MAX_STARTUP_RSS_BYTES
+    );
+    assert!(
+        result.peak_footprint_bytes <= MAX_STARTUP_FOOTPRINT_BYTES,
+        "xbox-start peak footprint {} exceeds {} bytes; lazy startup memory may have regressed",
+        result.peak_footprint_bytes,
+        MAX_STARTUP_FOOTPRINT_BYTES
+    );
+}
+
 #[test]
 fn title_load_and_host_mapper_stay_below_streaming_memory_limits() {
     let scratch = Scratch::new("streaming");
@@ -184,6 +245,13 @@ fn title_load_and_host_mapper_stay_below_streaming_memory_limits() {
             result.peak_footprint_bytes,
             MAX_FOOTPRINT_BYTES
         );
+        if command == "xbox-load" {
+            let committed = memory_field(&result.stdout, "committed");
+            assert!(
+                committed > 0 && committed <= MAX_GUEST_COMMITTED_BYTES,
+                "xbox-load guest committed memory {committed} lies outside 1..={MAX_GUEST_COMMITTED_BYTES}; lazy host commits may have regressed"
+            );
+        }
     }
 }
 
@@ -203,23 +271,7 @@ fn startup_instruction_throughput_stays_above_floor() {
             "xbox-start failed:\nstdout:\n{}\nstderr:\n{}",
             result.stdout, result.stderr
         );
-        assert_eq!(
-            astrix_field(&result.stdout, "instructions"),
-            instructions,
-            "the bounded run did not execute exactly {THROUGHPUT_INSTRUCTIONS} instructions"
-        );
-        assert!(
-            result.max_rss_bytes <= MAX_STARTUP_RSS_BYTES,
-            "xbox-start max RSS {} exceeds {} bytes; lazy startup memory may have regressed",
-            result.max_rss_bytes,
-            MAX_STARTUP_RSS_BYTES
-        );
-        assert!(
-            result.peak_footprint_bytes <= MAX_STARTUP_FOOTPRINT_BYTES,
-            "xbox-start peak footprint {} exceeds {} bytes; lazy startup memory may have regressed",
-            result.peak_footprint_bytes,
-            MAX_STARTUP_FOOTPRINT_BYTES
-        );
+        assert_startup_contract(&result, THROUGHPUT_INSTRUCTIONS);
         let throughput: u64 = astrix_field(&result.stdout, "instructions_per_second")
             .parse()
             .expect("integer throughput");
@@ -231,4 +283,19 @@ fn startup_instruction_throughput_stays_above_floor() {
         median >= MIN_INSTRUCTIONS_PER_SECOND,
         "median throughput {median} instructions/s is below the {MIN_INSTRUCTIONS_PER_SECOND} floor"
     );
+}
+
+#[test]
+fn startup_thousand_instructions_execute_exactly() {
+    let scratch = Scratch::new("startup-1000");
+    let folder = scratch.0.to_str().expect("utf-8 temp path");
+    fs::write(scratch.0.join("game_scarlett_master.exe"), pe(0x200))
+        .expect("write synthetic title");
+    let result = run_measured(&["xbox-start", folder, "--execute", "1000"]);
+    assert!(
+        result.success,
+        "xbox-start 1000 failed:\nstdout:\n{}\nstderr:\n{}",
+        result.stdout, result.stderr
+    );
+    assert_startup_contract(&result, 1_000);
 }

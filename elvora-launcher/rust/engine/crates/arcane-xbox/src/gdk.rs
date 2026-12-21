@@ -91,6 +91,8 @@ const E_POINTER: u64 = 0x8000_4003;
 const E_NOINTERFACE: u64 = 0x8000_4002;
 const E_NOTIMPL: u64 = 0x8000_4001;
 const E_FAIL: u64 = 0x8000_4005;
+/// Size of one `D3D12XBOX_FRAME_STATISTICS` record written by `GetFrameStatisticsX`.
+const FRAME_STATISTICS_RECORD_BYTES: usize = 0x40;
 /// `DXGI_ERROR_UNSUPPORTED`: the host cannot create the requested graphics device.
 const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
 /// `DXGI_ERROR_DEVICE_REMOVED`: a native Metal command buffer completed with an error.
@@ -3953,6 +3955,18 @@ impl Gdk {
     /// names the guest queue/resource and the checksum of pixels sampled by Metal's present pass.
     #[cfg(target_os = "macos")]
     pub fn d3d12_present_probe(&mut self, memory: &mut dyn Memory) -> Result<String, String> {
+        self.d3d12_present_probe_with_token(memory, 0x6A75_0001)
+    }
+
+    /// The same real-Metal present pass as [`Self::d3d12_present_probe`], with a caller-chosen
+    /// frame token in the plane block. The frame clock test uses this to present a token issued
+    /// by `WaitFrameEventX` and then read its flip time through `GetFrameStatisticsX`.
+    #[cfg(target_os = "macos")]
+    fn d3d12_present_probe_with_token(
+        &mut self,
+        memory: &mut dyn Memory,
+        frame_token: u64,
+    ) -> Result<String, String> {
         const WIDTH: u32 = 16;
         const HEIGHT: u32 = 16;
         let mut probe_device = 0_u64;
@@ -4146,7 +4160,7 @@ impl Gdk {
             let plane_ptr =
                 self.probe_alloc(memory, crate::d3d12::XBOX_PRESENT_PLANE_BYTES as u64)?;
             let mut raw_plane = [0_u8; crate::d3d12::XBOX_PRESENT_PLANE_BYTES];
-            raw_plane[0..8].copy_from_slice(&0x6A75_0001_u64.to_le_bytes());
+            raw_plane[0..8].copy_from_slice(&frame_token.to_le_bytes());
             raw_plane[8..12].copy_from_slice(&1_u32.to_le_bytes());
             raw_plane[16..24].copy_from_slice(&resource_array.to_le_bytes());
             raw_plane[24..32].copy_from_slice(&rect_ptr.to_le_bytes());
@@ -4187,7 +4201,7 @@ impl Gdk {
                     status.present_attempts, status.presents, status.present_planes
                 ));
             }
-            if trace.frame_token != 0x6A75_0001 || trace.resource != probe_resource {
+            if trace.frame_token != frame_token || trace.resource != probe_resource {
                 return Err("present trace does not name the guest token and resource".to_owned());
             }
             if trace.width != WIDTH || trace.height != HEIGHT || trace.format != 28 {
@@ -4892,6 +4906,185 @@ impl Gdk {
             "D3D12CreateFence" => self.d3d12_create_fence(memory, arguments),
             "D3D12CreateCommandAllocator" => self.d3d12_create_command_allocator(memory, arguments),
             "D3D12CreateCommandListX" => self.d3d12_create_command_list_x(memory, arguments),
+            // Console frame clock (device slots 78..=81). Public sibling evidence names these
+            // calls and their argument shapes; only the title's observed 33,333 us / period 3 /
+            // null output and handle-block path is exercised by the real title so far.
+            "D3D12SetFrameIntervalX" => {
+                let Some(interval) = arguments
+                    .get(2)
+                    .copied()
+                    .and_then(|value| u32::try_from(value).ok())
+                else {
+                    self.d3d12.last_frame_error =
+                        Some("SetFrameIntervalX interval does not fit UINT32".to_owned());
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                let Some(periodicity) = arguments
+                    .get(3)
+                    .copied()
+                    .and_then(|value| u32::try_from(value).ok())
+                else {
+                    self.d3d12.last_frame_error =
+                        Some("SetFrameIntervalX periodicity does not fit UINT32".to_owned());
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                let hresult = self.d3d12.set_frame_interval(interval, periodicity);
+                self.d3d12.note(function, hresult);
+                Ok((u64::from(hresult), GdkStatus::Success))
+            }
+            "D3D12ScheduleFrameEventX" => {
+                let Some(kind) = arguments
+                    .get(1)
+                    .copied()
+                    .and_then(|value| u32::try_from(value).ok())
+                else {
+                    self.d3d12.last_frame_error =
+                        Some("ScheduleFrameEventX event type does not fit UINT32".to_owned());
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                let Some(offset_us) = arguments
+                    .get(2)
+                    .copied()
+                    .and_then(|value| u32::try_from(value).ok())
+                else {
+                    self.d3d12.last_frame_error =
+                        Some("ScheduleFrameEventX offset does not fit UINT32".to_owned());
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                let handle_block = arguments.get(3).copied().unwrap_or(0);
+                if handle_block != 0 {
+                    if memory.read(handle_block, &mut [0_u8; 16]).is_err() {
+                        self.d3d12.last_frame_error =
+                            Some("ScheduleFrameEventX handle block is not readable".to_owned());
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let mut count = [0_u8; 4];
+                    if memory.read(handle_block, &mut count).is_err() {
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    if u32::from_le_bytes(count) != 0 {
+                        self.d3d12.last_frame_error = Some(
+                            "ScheduleFrameEventX ancillary handle signalling is not implemented"
+                                .to_owned(),
+                        );
+                        self.d3d12.note(function, E_NOTIMPL as u32);
+                        return Ok((E_NOTIMPL, GdkStatus::Success));
+                    }
+                }
+                // Bit 0 removes the event from the clock. The title's observed call may leave
+                // stale high bits in the fifth argument slot; only the low flag bit is defined.
+                let unschedule = arguments.get(4).copied().unwrap_or(0) & 1 != 0;
+                let hresult = self.d3d12.schedule_frame_event(kind, offset_us, unschedule);
+                self.d3d12.note(function, hresult);
+                Ok((u64::from(hresult), GdkStatus::Success))
+            }
+            "D3D12WaitFrameEventX" => {
+                let Some(kind) = arguments
+                    .get(1)
+                    .copied()
+                    .and_then(|value| u32::try_from(value).ok())
+                else {
+                    self.d3d12.last_frame_error =
+                        Some("WaitFrameEventX event type does not fit UINT32".to_owned());
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                let timeout_ms = arguments.get(2).copied().unwrap_or(0);
+                if timeout_ms > u64::from(u32::MAX) {
+                    self.d3d12.last_frame_error =
+                        Some("WaitFrameEventX timeout does not fit UINT32".to_owned());
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let handle_block = arguments.get(3).copied().unwrap_or(0);
+                if handle_block != 0 {
+                    if memory.read(handle_block, &mut [0_u8; 16]).is_err() {
+                        self.d3d12.last_frame_error =
+                            Some("WaitFrameEventX handle block is not readable".to_owned());
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let mut count = [0_u8; 4];
+                    if memory.read(handle_block, &mut count).is_err() {
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    if u32::from_le_bytes(count) != 0 {
+                        self.d3d12.last_frame_error = Some(
+                            "WaitFrameEventX ancillary handle waits are not implemented".to_owned(),
+                        );
+                        self.d3d12.note(function, E_NOTIMPL as u32);
+                        return Ok((E_NOTIMPL, GdkStatus::Success));
+                    }
+                }
+                let flags = arguments
+                    .get(4)
+                    .copied()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(0);
+                let token_out = arguments.get(5).copied().unwrap_or(0);
+                let (hresult, token) =
+                    self.d3d12
+                        .wait_frame_event(kind, flags, crate::windows::qpc());
+                if let Some(token) = token {
+                    if token_out != 0 && write_pointer(memory, token_out, token).is_err() {
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                }
+                self.d3d12.note(function, hresult);
+                Ok((u64::from(hresult), GdkStatus::Success))
+            }
+            "D3D12GetFrameStatisticsX" => {
+                let token = arguments.get(1).copied().unwrap_or(0);
+                let count_pointer = arguments.get(3).copied().unwrap_or(0);
+                let stats_pointer = arguments.get(4).copied().unwrap_or(0);
+                if count_pointer == 0 || stats_pointer == 0 {
+                    self.d3d12.last_frame_error = Some(
+                        "GetFrameStatisticsX requires non-null count and statistics pointers"
+                            .to_owned(),
+                    );
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let mut raw_count = [0_u8; 4];
+                if memory.read(count_pointer, &mut raw_count).is_err() {
+                    self.d3d12.note(function, E_POINTER as u32);
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let requested = u32::from_le_bytes(raw_count);
+                let statistics = match self.d3d12.frame_statistics(token) {
+                    Ok(statistics) => statistics,
+                    Err(_) => {
+                        self.d3d12.note(function, E_FAIL as u32);
+                        return Ok((E_FAIL, GdkStatus::Success));
+                    }
+                };
+                let written = if requested == 0 { 0_u32 } else { 1_u32 };
+                if write_pointer(memory, count_pointer, u64::from(written)).is_err() {
+                    self.d3d12.note(function, E_POINTER as u32);
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                if written == 1 {
+                    let mut record = [0_u8; FRAME_STATISTICS_RECORD_BYTES];
+                    record[0..4].copy_from_slice(&statistics.kind.to_le_bytes());
+                    record[0x10..0x18]
+                        .copy_from_slice(&(statistics.origin_qpc as i64).to_le_bytes());
+                    record[0x18..0x20].copy_from_slice(&(statistics.flip_qpc as i64).to_le_bytes());
+                    if memory.write(stats_pointer, &record).is_err() {
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                }
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
             "D3D12DeviceUnsupported" => {
                 if let Some(slot) = self.d3d12.pending_device_unsupported_slot.take() {
                     self.d3d12.note_unsupported(slot, E_NOTIMPL as u32);
@@ -6505,6 +6698,8 @@ impl Gdk {
                     .list_type;
                 self.d3d12.presents = self.d3d12.presents.saturating_add(1);
                 self.d3d12.present_planes = self.d3d12.present_planes.saturating_add(1);
+                self.d3d12
+                    .mark_frame_flipped(trace.frame_token, crate::windows::qpc());
                 if self.d3d12.first_present.is_none() {
                     self.d3d12.first_present = Some(trace.clone());
                 }
@@ -18384,5 +18579,186 @@ mod tests {
         let status = gdk.d3d12_status();
         assert_eq!(status.gpu_va_ranges, 0);
         assert_eq!(status.gpu_va_bytes, 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_frame_clock_handles_title_calls_without_unsupported_slots() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping D3D12 frame-clock test: this Mac has no Metal device");
+            return;
+        };
+        // Prime the monotonic 10 MHz clock so the first frame origin is non-zero.
+        let _ = crate::windows::qpc();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+
+        // The observed title call leaves a high value in the fifth argument slot. Only the
+        // interval and periodicity are significant for this call; it must still return S_FALSE.
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12SetFrameIntervalX",
+                &[device, 0, 33_333, 3, 0x1_0000_0000],
+            )
+            .expect("set interval");
+        assert_eq!(result.value, 1, "SetFrameIntervalX returns S_FALSE");
+        assert_eq!(gdk.d3d12_status().frame_interval_us, Some(33_333));
+        assert_eq!(gdk.d3d12_status().frame_periodicity, Some(3));
+
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12ScheduleFrameEventX",
+                &[device, 0, 0, 0, 0],
+            )
+            .expect("schedule origin");
+        assert_eq!(
+            result.value, 0x1000_0000,
+            "scheduling the origin starts the clock"
+        );
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12ScheduleFrameEventX",
+                &[device, 2, 0, 0, 0xffff_0000_0000],
+            )
+            .expect("schedule later event");
+        assert_eq!(result.value, 1, "a later event returns S_FALSE");
+
+        image
+            .write(0x300, &u64::MAX.to_le_bytes())
+            .expect("token sentinel");
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12WaitFrameEventX",
+                &[device, 0, 16, 0, 0, 0x300],
+            )
+            .expect("wait origin");
+        assert_eq!(result.value, 0);
+        let token = read_u64(&image, 0x300);
+        assert_ne!(token, 0);
+        assert_ne!(token, u64::MAX);
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12WaitFrameEventX",
+                &[device, 2, 16, 0, 0, 0],
+            )
+            .expect("wait later event");
+        assert_eq!(result.value, 0);
+
+        image
+            .write(0x310, &1_u32.to_le_bytes())
+            .expect("statistics count");
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12GetFrameStatisticsX",
+                &[device, token, 0, 0x310, 0x320],
+            )
+            .expect("frame statistics");
+        assert_eq!(result.value, 0);
+        assert_eq!(
+            u32::from_le_bytes(image.0[0x310..0x314].try_into().unwrap()),
+            1
+        );
+        let origin = i64::from_le_bytes(image.0[0x330..0x338].try_into().unwrap());
+        let flip = i64::from_le_bytes(image.0[0x338..0x340].try_into().unwrap());
+        assert!(origin > 0, "the clock origin is recorded");
+        assert_eq!(flip, origin, "no matching present yet");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12GetFrameStatisticsX",
+                &[device, 0xdead_beef, 0, 0x310, 0x320]
+            )
+            .expect("unknown token")
+            .value,
+            E_FAIL
+        );
+        // Present a real Metal plane carrying the token issued by WaitFrameEventX, then read
+        // that token's statistics again. The link is proven through the same PresentX dispatch
+        // the title calls, not by marking the frame flipped directly.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let report = gdk
+            .d3d12_present_probe_with_token(&mut image, token)
+            .expect("present issued frame token");
+        assert!(report.contains(&format!("token=0x{token:x}")), "{report}");
+        image
+            .write(0x310, &1_u32.to_le_bytes())
+            .expect("flipped statistics count");
+        image
+            .write(0x320, &[0_u8; 0x40])
+            .expect("clear flipped statistics");
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12GetFrameStatisticsX",
+                &[device, token, 0, 0x310, 0x320],
+            )
+            .expect("flipped frame statistics");
+        assert_eq!(result.value, 0);
+        let flipped_origin = i64::from_le_bytes(image.0[0x330..0x338].try_into().unwrap());
+        let flipped_flip = i64::from_le_bytes(image.0[0x338..0x340].try_into().unwrap());
+        assert_eq!(flipped_origin, origin);
+        assert!(
+            flipped_flip > flipped_origin,
+            "PresentX must record a flip time later than the wait origin"
+        );
+        assert_eq!(gdk.d3d12_status().frames_flipped, 1);
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12SetFrameIntervalX",
+                &[device, 0, 0, 0, 0],
+            )
+            .expect("stop clock");
+        assert_eq!(result.value, 1);
+        let status = gdk.d3d12_status();
+        assert!(!status.frame_clock_active);
+        assert_eq!(status.frame_clock_started, 1);
+        assert_eq!(status.frame_events_scheduled, 2);
+        assert_eq!(status.frame_waits, 2);
+        assert_eq!(status.frame_tokens_issued, 1);
+        assert_eq!(status.frame_statistics_calls, 3);
+        assert_eq!(status.frames_flipped, 1);
+        assert_eq!(status.unsupported_slots, Vec::<usize>::new());
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
+                .expect("device release")
+                .value,
+            0
+        );
     }
 }

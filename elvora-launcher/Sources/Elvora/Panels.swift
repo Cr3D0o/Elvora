@@ -37,6 +37,9 @@ struct PanelRow: Identifiable {
     var wraps = false
     /// The detail is a report whose columns line up only in a monospaced face (the Xbox preflight).
     var monospaced = false
+    /// The most detail lines to draw; nil keeps every wrapped line. Bounds long reports so one row
+    /// cannot grow taller than the panel and hide the rows below it.
+    var previewLines: Int?
     /// What △ does on this row, with the hint saying so (a Hub theme: Wear on my profile).
     var option: Option?
     /// A stepper's value that goes round, as degrees do: past one end it comes back at the other.
@@ -198,15 +201,11 @@ extension AppModel {
             body = "…"
         }
         var rows: [PanelRow] = []
-        let anyRuntimeLive = xboxVX?.isLive == true || xboxNative?.isLive == true
+        let anyRuntimeLive = xboxNative?.isLive == true
         if let game = selectedGame {
             let native = xboxNative?.gameID == game.id ? xboxNative : nil
             let arcane = xboxArcane?.gameID == game.id ? xboxArcane : nil
             if let native, native.isLive {
-                let detail = [native.status, native.output]
-                    .compactMap { $0 }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: "\n\n")
                 let title: String
                 switch native.phase {
                 case .starting: title = T.text(.xboxPlayNativeStarting)
@@ -214,8 +213,8 @@ extension AppModel {
                 default: title = T.text(.xboxPlayNativeRunning)
                 }
                 rows.append(PanelRow(id: "xbox-native-status", title: title,
-                                     detail: detail, symbol: "play.fill", kind: .info(""),
-                                     wraps: true, monospaced: true))
+                                     detail: xboxNativeDetail(native, title: title), symbol: "play.fill", kind: .info(""),
+                                     wraps: true, monospaced: true, previewLines: 10))
                 if native.phase != .stopping {
                     rows.append(PanelRow(id: "xbox-native-stop", title: T.text(.xboxPlayNativeStop),
                                          detail: T.text(.xboxPlayNativeStopDetail), symbol: "stop.fill",
@@ -230,21 +229,18 @@ extension AppModel {
                                          _ = self?.playViaArcane(game)
                                      }))
                 if let native {
-                    let detail = [native.status, native.output]
-                        .compactMap { $0 }
-                        .filter { !$0.isEmpty }
-                        .joined(separator: "\n\n")
-                    rows.append(PanelRow(id: "xbox-native-status",
-                                         title: native.phase == .failed ? T.text(.xboxArcaneFailed) : T.text(.xboxPlayNativeStopped),
-                                         detail: detail, symbol: native.phase == .failed ? "exclamationmark.triangle" : "stop.circle",
-                                         kind: .info(""), wraps: true, monospaced: true))
+                    let title = native.phase == .failed ? T.text(.xboxArcaneFailed) : T.text(.xboxPlayNativeStopped)
+                    rows.append(PanelRow(id: "xbox-native-status", title: title,
+                                         detail: xboxNativeDetail(native, title: title),
+                                         symbol: native.phase == .failed ? "exclamationmark.triangle" : "stop.circle",
+                                         kind: .info(""), wraps: true, monospaced: true, previewLines: 10))
                 }
             }
             let failure = xboxPlayFailureGameID == game.id ? (xboxPlayFailure.map { "\n\n" + $0 } ?? "") : ""
             if !anyRuntimeLive, arcane?.isInspecting == true {
                 rows.append(PanelRow(id: "xbox-arcane-status", title: T.text(.xboxArcaneStages),
                                      detail: T.text(.xboxArcaneChecking), symbol: "hourglass",
-                                     kind: .info(""), wraps: true, monospaced: true))
+                                     kind: .info(""), wraps: true, monospaced: true, previewLines: 10))
                 rows.append(PanelRow(id: "xbox-arcane-cancel", title: T.text(.xboxArcaneCancel),
                                      symbol: "stop.fill", kind: .action(destructive: false) { [weak self] in
                                          self?.cancelArcane(game)
@@ -257,10 +253,9 @@ extension AppModel {
                                          self?.runArcaneCheck(game)
                                      }))
                 if let arcane {
-                    let output = arcane.output.map { "\n\n" + $0 } ?? ""
                     rows.append(PanelRow(id: "xbox-arcane-status", title: T.text(.xboxArcaneStages),
-                                         detail: arcane.status + output, symbol: "terminal",
-                                         kind: .info(""), wraps: true, monospaced: true))
+                                         detail: Self.xboxArcaneDetail(status: arcane.status, output: arcane.output), symbol: "terminal",
+                                         kind: .info(""), wraps: true, monospaced: true, previewLines: 12))
                     rows.append(PanelRow(id: "xbox-arcane-recheck", title: T.text(.xboxArcaneRecheck),
                                          detail: T.text(.xboxArcaneRecheckDetail), symbol: "arrow.clockwise",
                                          kind: .action(destructive: false) { [weak self] in self?.recheckArcane(game) }))
@@ -268,9 +263,9 @@ extension AppModel {
             }
         }
         rows.append(PanelRow(id: "xbox-report", title: T.text(.xboxTitle),
-                             detail: T.text(.xboxNotSupported) + "\n\n" + body,
+                             detail: Self.xboxReportPreview(notice: T.text(.xboxNotSupported), body: body),
                              symbol: report.isReading ? "hourglass" : (report.failure == nil ? "xbox.logo" : "exclamationmark.triangle"),
-                             kind: .info(""), wraps: true, monospaced: true))
+                             kind: .info(""), wraps: true, monospaced: true, previewLines: 18))
         // Retry stays above Copy while the report arrives, so the focus does not jump.
         if let game = selectedGame, !anyRuntimeLive {
             rows.append(PanelRow(id: "xbox-retry", title: T.text(.retry), symbol: "arrow.clockwise",
@@ -281,6 +276,58 @@ extension AppModel {
                                  kind: .action(destructive: false) { [weak self] in self?.copyXboxReport() }))
         }
         return rows
+    }
+
+    /// The detail of a native Xbox session row. The row title already names the phase, so only a
+    /// different status is added, then the last few output lines. The whole buffered transcript
+    /// in one row makes it taller than the panel and pushes Stop and the report off screen.
+    private func xboxNativeDetail(_ native: XboxNativeState, title: String) -> String? {
+        // A full multi-line summary hides the final output under the row's line limit. Keep its
+        // headline only; the diagnostic and report rows carry the detailed stage list.
+        let headline = native.status
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        let status = headline == title ? nil : headline
+        let output = Self.xboxSessionTail(native.output)
+        let parts = [status, output].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// The last lines of the live session output, bounded so one row stays readable in the panel.
+    /// The GDK dispatch counter is left out; the stop and verdict lines are the result to keep.
+    static func xboxSessionTail(_ output: String?, lines: Int = 3) -> String? {
+        guard let output else { return nil }
+        let all = output.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("gdk dispatch:") }
+        guard !all.isEmpty else { return nil }
+        var tail = Array(all.suffix(lines))
+        if all.count > lines { tail.insert("…", at: 0) }
+        return tail.joined(separator: "\n")
+    }
+
+    /// The ARCANE start report's headline and result lines, or its latest output when it has no
+    /// result lines. The top of the stage list would hide the final stop under the row's limit.
+    static func xboxArcaneDetail(status: String, output: String?) -> String {
+        let lines = status.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard let headline = lines.first else { return xboxSessionTail(output, lines: 3) ?? "" }
+        let results = lines.dropFirst().filter {
+            $0.hasPrefix("J RENDER:") || $0.hasPrefix("K START:") || $0.hasPrefix("verdict:")
+        }
+        if !results.isEmpty { return ([headline] + results).joined(separator: "\n") }
+        return ([headline, xboxSessionTail(output, lines: 3)].compactMap { $0 }).joined(separator: "\n")
+    }
+
+    /// The bundled preflight report row: its notice and the compatibility and verdict lines when
+    /// the report has them. The Copy report row holds the full text.
+    static func xboxReportPreview(notice: String, body: String) -> String {
+        let key = body.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("Compatibility:") || $0.hasPrefix("Verdict:") }
+        return notice + "\n\n" + (key.isEmpty ? body : key.joined(separator: "\n"))
     }
 
     /// The no-space panel: how much the unlock needs and what is free, and the ways out.
@@ -616,7 +663,7 @@ extension AppModel {
             rows.append(PanelRow(id: "xboxRuntime", title: T.text(.xboxRuntimePanel),
                                  detail: T.text(.xboxRuntimePanelDetail), symbol: "xbox.logo",
                                  kind: .action(destructive: false) { [weak self] in
-                                     if self?.xboxVX?.isLive == true || self?.xboxNative?.isLive == true {
+                                     if self?.xboxNative?.isLive == true {
                                          self?.openXboxRuntime(game)
                                      } else {
                                          self?.openXboxReport(game)
@@ -659,7 +706,8 @@ extension AppModel {
         rows.append(PanelRow(id: "addUpdate", title: TFiles.text(.addUpdate), detail: TFiles.text(.addUpdateDetail), symbol: "plus.square.on.square",
                              kind: .action(destructive: false) { [weak self] in self?.addUpdate(game) }))
         let state = state(of: game)
-        if case .running = state {
+        // A live native Xbox session stops through its own panel, not the external game runner.
+        if case .running = state, running?.game.id == game.id {
             rows.insert(PanelRow(id: "stopGame", title: TH.text(.stopGame), detail: TH.text(.stopGameDetail), symbol: "stop.circle",
                                  kind: .action(destructive: true) { [weak self] in
                 self?.closeOverlay()
@@ -1677,6 +1725,11 @@ struct RowView: View {
         }
     }
 
+    private func detailLineLimit(_ row: PanelRow) -> Int? {
+        if let preview = row.previewLines { return preview }
+        return row.wraps ? nil : 2
+    }
+
     @ViewBuilder private var content: some View {
         let foreground: Color = focused ? .black : .white
         HStack(spacing: 14 * scale) {
@@ -1714,7 +1767,9 @@ struct RowView: View {
                     .foregroundStyle(destructive && !focused ? Color(red: 1, green: 0.6, blue: 0.55) : foreground.opacity(row.focusable ? 1 : 0.62))
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail = row.detail {
-                    Text(detail).font(row.monospaced ? .system(size: 12 * scale, design: .monospaced) : .display(13 * scale)).foregroundStyle(foreground.opacity(0.55)).lineLimit(row.wraps ? nil : 2).truncationMode(.middle)
+                    Text(detail).font(row.monospaced ? .system(size: 12 * scale, design: .monospaced) : .display(13 * scale)).foregroundStyle(foreground.opacity(0.55))
+                        .lineLimit(detailLineLimit(row))
+                        .truncationMode(row.monospaced ? .tail : .middle)
                         .fixedSize(horizontal: false, vertical: row.wraps)
                         .fixedSize(horizontal: false, vertical: true)
                 }

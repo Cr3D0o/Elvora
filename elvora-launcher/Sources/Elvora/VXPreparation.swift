@@ -177,17 +177,13 @@ extension AppModel {
                 self.invalidateVXCacheReport()
                 self.invalidatePerformanceLabSnapshot()
             }
-            if self.vxPerformanceOverlay != nil, self.xboxVX?.gameID == id {
-                self.updateVXPerformanceOverlay()
-            }
         }
     }
 
     /// The cache identity the picker should count against. An explicit preparation state with a
-    /// manifest wins; otherwise the live run or readiness for exactly this title. A different
-    /// selected game's cache is never borrowed for another game ID.
+    /// manifest wins; otherwise the readiness for exactly this title. A different selected game's
+    /// cache is never borrowed for another game ID.
     func vxCacheState(for gameID: String) -> VXCacheState? {
-        if let state = xboxVX, state.gameID == gameID { return state.cache }
         if xboxVXReadinessGameID == gameID { return xboxVXReadiness?.cache }
         return nil
     }

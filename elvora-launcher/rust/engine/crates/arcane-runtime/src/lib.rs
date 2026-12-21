@@ -14,7 +14,7 @@ pub use performance::{
 
 use arcane_cpu::{CpuBackend, CpuError, Interpreter, RunResult};
 use arcane_elf::ElfInfo;
-use arcane_hle::Hle;
+use arcane_hle::{AttachReport, Hle};
 use arcane_loader::{load, LoadError, LoadedImage};
 use arcane_mem::MemoryStats;
 use arcane_platform::fs::{FsError, GameRoot};
@@ -170,6 +170,15 @@ impl Engine {
         &self.image
     }
 
+    /// Maps a dedicated read-only guest object holding the PS5 stack canary value and returns
+    /// its guest address. The object lives on its own page after the image and never aliases
+    /// image entry bytes.
+    pub fn map_stack_chk_guard(&mut self, value: u64) -> Result<u64, EngineError> {
+        self.image
+            .map_read_only_object(&value.to_le_bytes())
+            .map_err(EngineError::from)
+    }
+
     pub fn framebuffer(&self) -> &Framebuffer {
         self.gpu.framebuffer()
     }
@@ -198,14 +207,44 @@ impl Engine {
     ///
     /// This default path does not start a timer or allocate a per-frame sample buffer.
     pub fn run(&mut self, hle: &mut Hle) -> Result<EngineRun, EngineError> {
-        Ok(self.run_internal(hle, false, None)?.0)
+        Ok(self.run_internal(hle, false, false, None)?.0)
+    }
+
+    /// Runs the guest with real handlers where present and explicit diagnostic trap tokens for
+    /// every other import. A trap stops only if the guest calls that import, with its exact
+    /// identity and arguments; traps are never counted as bound providers.
+    pub fn run_with_unresolved_traps(&mut self, hle: &mut Hle) -> Result<TrapRun, EngineError> {
+        let (run, _, attach) = self.run_internal(hle, false, true, None)?;
+        Ok(TrapRun {
+            run,
+            bound_imports: attach.bound,
+            trap_imports: attach.traps,
+        })
+    }
+
+    /// The trap-enabled equivalent of [`Self::run_with_frame_sink`]. Software bring-up frames
+    /// are still delivered to the sink only after the guest exits; they are not game frames.
+    pub fn run_with_unresolved_traps_and_frame_sink<F>(
+        &mut self,
+        hle: &mut Hle,
+        mut sink: F,
+    ) -> Result<TrapRun, EngineError>
+    where
+        F: FnMut(&Framebuffer) -> Result<(), String>,
+    {
+        let (run, _, attach) = self.run_internal(hle, false, true, Some(&mut sink))?;
+        Ok(TrapRun {
+            run,
+            bound_imports: attach.bound,
+            trap_imports: attach.traps,
+        })
     }
 
     /// The same execution as [`Self::run`], with per-software-frame timing enabled. These frames
     /// are deterministic bring-up frames, not presented game frames; the returned basis is
     /// [`FrameBasis::SoftwareFrame`].
     pub fn run_with_profile(&mut self, hle: &mut Hle) -> Result<ProfiledEngineRun, EngineError> {
-        let (run, stats) = self.run_internal(hle, true, None)?;
+        let (run, stats, _) = self.run_internal(hle, true, false, None)?;
         Ok(ProfiledEngineRun {
             run,
             stats: stats.expect("profiled runs always produce a non-empty frame series"),
@@ -223,24 +262,33 @@ impl Engine {
     where
         F: FnMut(&Framebuffer) -> Result<(), String>,
     {
-        Ok(self.run_internal(hle, false, Some(&mut sink))?.0)
+        Ok(self.run_internal(hle, false, false, Some(&mut sink))?.0)
     }
 
     fn run_internal(
         &mut self,
         hle: &mut Hle,
         profile: bool,
+        allow_traps: bool,
         mut frame_sink: Option<FrameSink<'_>>,
-    ) -> Result<(EngineRun, Option<FrameStats>), EngineError> {
+    ) -> Result<(EngineRun, Option<FrameStats>, AttachReport), EngineError> {
         let stack_top = stack_top(&self.image).unwrap_or(self.image.entry);
         let mut interpreter =
             Interpreter::new().with_instruction_limit(self.config.max_instructions);
         if stack_top != 0 {
             interpreter = interpreter.with_stack_top(stack_top);
         }
-        let bound = hle
-            .attach(&mut self.image, &mut interpreter)
-            .map_err(|error| EngineError::Hle(error.to_string()))?;
+        let attach = if allow_traps {
+            hle.attach_with_traps(&mut self.image, &mut interpreter)
+                .map_err(|error| EngineError::Hle(error.to_string()))?
+        } else {
+            AttachReport {
+                bound: hle
+                    .attach(&mut self.image, &mut interpreter)
+                    .map_err(|error| EngineError::Hle(error.to_string()))?,
+                traps: 0,
+            }
+        };
         let result = interpreter.run(&mut self.image)?;
 
         let mut frame_times = if profile {
@@ -271,11 +319,12 @@ impl Engine {
         Ok((
             EngineRun {
                 result,
-                bound_imports: bound,
+                bound_imports: attach.bound,
                 memory: self.image.arena.stats(),
                 frame: self.gpu.framebuffer().clone(),
             },
             stats,
+            attach,
         ))
     }
 }
@@ -293,6 +342,14 @@ pub struct EngineRun {
     pub bound_imports: usize,
     pub memory: MemoryStats,
     pub frame: Framebuffer,
+}
+
+/// A trap-enabled run plus its exact import accounting. `bound_imports` are real providers;
+/// `trap_imports` are diagnostic tokens that are not providers.
+pub struct TrapRun {
+    pub run: EngineRun,
+    pub bound_imports: usize,
+    pub trap_imports: usize,
 }
 
 /// Draw the deterministic software bring-up triangle, shifting it across the frame as the
@@ -591,6 +648,46 @@ mod tests {
         assert_eq!(run.result.state.rax(), 42);
         assert_eq!(run.result.state.rip, 0x1010);
         assert_eq!(engine.frames(), 2);
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn an_unresolved_import_trap_stops_the_guest_with_its_exact_identity() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "arcane-runtime-trap-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(folder.join("game")).expect("game root");
+        let image = folder.join("game/eboot.elf");
+        std::fs::write(&image, import_fixture()).expect("image");
+        let mut engine = Engine::open(EngineConfig {
+            max_frames: 1,
+            width: 16,
+            height: 16,
+            ..EngineConfig::new(&image, folder.join("game"))
+        })
+        .expect("open");
+        let error = match engine.run_with_unresolved_traps(&mut Hle::new()) {
+            Ok(_) => panic!("the missing import must trap when called"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, EngineError::Cpu(_)));
+        let message = error.to_string();
+        assert!(
+            message.contains("unresolved import trap: GtuZGmN-tKw#A#B"),
+            "{message}"
+        );
+        assert!(message.contains("guest return 0x1010"), "{message}");
+        assert!(message.contains("args=["), "{message}");
+        assert_eq!(
+            engine.frames(),
+            0,
+            "no software frame is produced after a trap stop"
+        );
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
 

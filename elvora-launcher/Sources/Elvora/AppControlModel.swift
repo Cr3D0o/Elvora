@@ -42,19 +42,9 @@ extension AppModel {
                 case .failed: stateName = "failed"
                 case .installed(let stale): stateName = "installed"; installed = true; outdated = stale
                 case .xbox: stateName = "xbox"
-                case .starting: stateName = "starting"; installed = true
-                case .running: stateName = "running"; installed = true
-                case .stopping: stateName = "stopping"; installed = true
-                }
-                // The native ARCANE session is the Xbox title's live state, separate from the
-                // PlayStation-style installed copy above.
-                if let native = xboxNative, native.gameID == game.id {
-                    switch native.phase {
-                    case .starting: stateName = "starting"
-                    case .running: stateName = "running"
-                    case .stopping: stateName = "stopping"
-                    case .stopped, .failed: break
-                    }
+                case .starting: stateName = "starting"; installed = game.executable != .xbox
+                case .running: stateName = "running"; installed = game.executable != .xbox
+                case .stopping: stateName = "stopping"; installed = game.executable != .xbox
                 }
             }
             let executable: String
@@ -118,7 +108,7 @@ extension AppModel {
                 return AppControlReply(success: false, error: "GAME_NOT_FOUND")
             }
             // Busy state comes first: a running game is installed, and saying otherwise is false.
-            guard running == nil, starting == nil, xboxNative?.isLive != true, xboxVX?.isLive != true else {
+            guard running == nil, starting == nil, xboxNative?.isLive != true else {
                 return AppControlReply(success: false, error: "Another game is already running or starting.")
             }
             guard !game.isDecoy else {

@@ -15,6 +15,36 @@ single-plane `PresentX` can sample a committed render target into an offscreen M
 (the console swap-chain equivalent), but guest draw/PSO/root-signature recording, a
 title-requested shader path, on-screen title frame delivery and a title-produced frame do not.
 
+## Frame clock update (2026-12-20)
+
+Device slots 78–81 are now named and handled as the console frame clock: `SetFrameIntervalX`
+(78), `ScheduleFrameEventX` (79), `WaitFrameEventX` (80) and `GetFrameStatisticsX` (81).
+`SetFrameIntervalX` records the title's 33,333 µs interval and period 3 and returns `S_FALSE`;
+zero stops the clock. `ScheduleFrameEventX` schedules event types 0–2, returns `0x10000000` when
+it starts the clock and `S_FALSE` afterwards, and supports the unschedule flag. `WaitFrameEventX`
+uses a bounded logical non-blocking clock that issues increasing frame tokens at the origin;
+it does not sleep for the guest's timeout. `GetFrameStatisticsX` writes the 0x40-byte record
+with origin and flip 10 MHz host-clock values; a matching single-plane `PresentX` marks the
+frame flipped. H GFX now reports the frame interval, periodicity, active state and counters.
+This is a logical diagnostic clock, not wall-clock pacing. Ancillary frame-event handle blocks
+with non-zero handles are refused, and no frame is presented by the title.
+
+A bounded real-title check on 2026-12-21 (`arcane xbox-start "/Volumes/T7 Shield/PS5/GTA6"
+--execute 320000000`) executed about 289.6 million instructions before stopping (289,619,197 in
+one run; guest-thread interleaving varies the exact count). It created the genuine
+Metal-backed device and called `D3D12SetFrameIntervalX` with 33,333 µs / period 3 (returned
+`S_FALSE`) and `D3D12ScheduleFrameEventX` twice (the origin returned `0x10000000` and started the
+clock; event type 2 returned `S_FALSE`). The H GFX line reported
+`frame clock interval_us=33333 periodicity=3 active=true starts=1 scheduled=2 unscheduled=0
+waits=0 tokens=0 statistics=0 flipped=0 error=none`. The next stop was unverified device vtable
+slot 15 returning `E_NOTIMPL`, followed by unsupported opcode `0x0e` at `0x145c5ff9d` in guest
+worker thread 21. A fatal guest-thread failure now stops the whole run and wakes guest waits:
+the main thread stopped at `WaitForSingleObject` instead of waiting forever for that worker.
+`WaitFrameEventX` and `GetFrameStatisticsX` were not reached on this path. The H GFX suffix has
+a unit test, and an integration test presents a token issued by `WaitFrameEventX` through
+`PresentX` and verifies that `GetFrameStatisticsX` reports a later flip time. References below to slots 78/79 always
+returning `E_NOTIMPL` are historical.
+
 ## Command infrastructure update (2026-12-20)
 
 The D3D12.X command objects now follow the newer 38-slot Xbox console queue layout: `Signal`
@@ -130,10 +160,10 @@ decrement external COM references and report the remaining total including list-
 (512 and 64) and destroy nothing before the budget ends. Published video allocator and
 command-list types return `E_NOTIMPL`; video queue types remain outside this path.
 
-The next unknown calls are device vtable slots **78** and **79**, both refused with `E_NOTIMPL`.
-Public sibling evidence identifies them as the console frame-pacing `SetFrameIntervalX` and
-`ScheduleFrameEventX`; that naming is external and not a measured local ABI. They are outside this
-milestone, which stops before frame pacing, swap chain, presentation or frame generation.
+The next calls observed at that time were device vtable slots **78** and **79**, then refused
+with `E_NOTIMPL`. Public sibling evidence identifies them as the console frame-pacing
+`SetFrameIntervalX` and `ScheduleFrameEventX`; that naming is external and not a measured local
+ABI. The frame clock update above now handles slots 78–81 with a logical clock.
 
 See [0.6.7 Part 7 release notes](releases/0.6.7-part-07-command-allocator-command-list.md).
 

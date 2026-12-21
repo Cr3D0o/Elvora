@@ -5,6 +5,8 @@
 //! with a token, and dispatches that token back to the native implementation. This keeps the
 //! guest ABI independent of macOS's loader and makes missing imports explicit.
 
+pub mod ps5;
+
 use arcane_cpu::{CpuError, GuestState, HostCall, Interpreter};
 use arcane_elf::SceImport;
 use arcane_loader::{LoadError, LoadedImage};
@@ -71,6 +73,38 @@ struct Export {
     host: Handler,
 }
 
+/// The result of an HLE attach. `traps` are diagnostic token slots, never providers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttachReport {
+    /// Import slots bound to a real registered host handler.
+    pub bound: usize,
+    /// Import slots bound to an explicit unresolved-import trap token.
+    pub traps: usize,
+}
+
+/// A missing import reaches this handler instead of a silent zero: the call stops with the exact
+/// guest import identity, syscall return address and the six System V argument registers.
+struct UnresolvedTrap {
+    identity: String,
+}
+
+impl HostCall for UnresolvedTrap {
+    fn call(&mut self, _token: u64, state: &mut GuestState) -> Result<(), CpuError> {
+        let r = &state.registers;
+        Err(CpuError::Host(format!(
+            "unresolved import trap: {} (guest return 0x{:x}) args=[0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}]",
+            self.identity,
+            state.rip,
+            r[GuestState::RDI],
+            r[GuestState::RSI],
+            r[GuestState::RDX],
+            r[GuestState::RCX],
+            r[GuestState::R8],
+            r[GuestState::R9]
+        )))
+    }
+}
+
 struct SharedHost(Handler);
 
 impl HostCall for SharedHost {
@@ -99,6 +133,9 @@ impl HostCall for SharedHost {
 /// A registry of native implementations available to guest imports.
 pub struct Hle {
     exports: HashMap<ImportName, Export>,
+    /// Real data exports bound directly to a stable readable guest address, not a call token.
+    /// These are counted as bound providers and never as traps.
+    data: HashMap<ImportName, u64>,
     next_token: u64,
 }
 
@@ -116,6 +153,7 @@ impl Hle {
     pub fn new() -> Self {
         Self {
             exports: HashMap::new(),
+            data: HashMap::new(),
             next_token: 1,
         }
     }
@@ -164,6 +202,21 @@ impl Hle {
         self.exports.get(name).map(|export| export.token)
     }
 
+    /// Registers a data import whose GOT slot must hold a stable readable guest address rather
+    /// than a host-call token. The guest reads the bytes at `guest_address` as the object value.
+    pub fn register_data(&mut self, name: ImportName, guest_address: u64) {
+        self.data.insert(name, guest_address);
+    }
+
+    pub fn data_address(&self, name: &ImportName) -> Option<u64> {
+        self.data.get(name).copied()
+    }
+
+    /// True when `name` has a real provider, either a callable handler or a data export.
+    pub fn has_provider(&self, name: &ImportName) -> bool {
+        self.exports.contains_key(name) || self.data.contains_key(name)
+    }
+
     pub fn len(&self) -> usize {
         self.exports.len()
     }
@@ -180,21 +233,81 @@ impl Hle {
         image: &mut LoadedImage,
         interpreter: &mut Interpreter,
     ) -> Result<usize, HleError> {
+        Ok(self.attach_internal(image, interpreter, false)?.bound)
+    }
+
+    /// Binds real handlers where present and gives every other import an explicit diagnostic
+    /// trap token. A trap is not a provider and never counts as bound; it stops only if the guest
+    /// calls that exact import, naming its identity and arguments. The strict `attach` path is
+    /// unchanged.
+    pub fn attach_with_traps(
+        &mut self,
+        image: &mut LoadedImage,
+        interpreter: &mut Interpreter,
+    ) -> Result<AttachReport, HleError> {
+        self.attach_internal(image, interpreter, true)
+    }
+
+    fn attach_internal(
+        &mut self,
+        image: &mut LoadedImage,
+        interpreter: &mut Interpreter,
+        allow_traps: bool,
+    ) -> Result<AttachReport, HleError> {
         let tokens: HashMap<ImportName, u64> = self
             .exports
             .iter()
             .map(|(name, export)| (name.clone(), export.token))
             .collect();
-        if let Some(missing) = image
-            .imports
-            .iter()
-            .map(|entry| ImportName::from_sce(&entry.import))
-            .find(|name| !tokens.contains_key(name))
-        {
-            return Err(HleError(format!("no host implementation for {missing}")));
+        if !allow_traps {
+            if let Some(missing) = image
+                .imports
+                .iter()
+                .map(|entry| ImportName::from_sce(&entry.import))
+                .find(|name| !tokens.contains_key(name) && !self.data.contains_key(name))
+            {
+                return Err(HleError(format!("no host implementation for {missing}")));
+            }
         }
-        let bound =
-            image.bind_imports(|import| tokens.get(&ImportName::from_sce(import)).copied())?;
+
+        let mut traps: HashMap<ImportName, u64> = HashMap::new();
+        if allow_traps {
+            let mut missing = Vec::new();
+            for entry in &image.imports {
+                let name = ImportName::from_sce(&entry.import);
+                if !tokens.contains_key(&name)
+                    && !self.data.contains_key(&name)
+                    && !traps.contains_key(&name)
+                {
+                    missing.push(name);
+                }
+            }
+            for name in missing {
+                let token = Self::TOKEN_BASE + self.next_token;
+                self.next_token += 1;
+                traps.insert(name, token);
+            }
+        }
+
+        let mut real_bound = 0_usize;
+        let mut trap_slots = 0_usize;
+        let bound = image.bind_imports(|import| {
+            let name = ImportName::from_sce(import);
+            if let Some(token) = tokens.get(&name) {
+                real_bound += 1;
+                Some(*token)
+            } else if let Some(address) = self.data.get(&name) {
+                real_bound += 1;
+                Some(*address)
+            } else if let Some(token) = traps.get(&name) {
+                trap_slots += 1;
+                Some(*token)
+            } else {
+                None
+            }
+        })?;
+        debug_assert_eq!(bound, real_bound + trap_slots);
+
         let routes: Vec<(u64, Handler)> = self
             .exports
             .values()
@@ -203,7 +316,16 @@ impl Hle {
         for (token, host) in routes {
             interpreter.register_host(token, Box::new(SharedHost(host)));
         }
-        Ok(bound)
+        for (name, token) in traps {
+            let trap: Handler = Arc::new(Mutex::new(Box::new(UnresolvedTrap {
+                identity: name.to_string(),
+            })));
+            interpreter.register_host(token, Box::new(SharedHost(trap)));
+        }
+        Ok(AttachReport {
+            bound: real_bound,
+            traps: trap_slots,
+        })
     }
 }
 
@@ -299,5 +421,90 @@ mod tests {
         let mut interpreter = Interpreter::new();
         let error = hle.attach(&mut image, &mut interpreter).unwrap_err();
         assert!(error.to_string().contains("no host implementation"));
+    }
+
+    #[test]
+    fn traps_bind_missing_imports_without_counting_them_as_providers() {
+        let mut image = image_with_import();
+        let name = ImportName::new("GtuZGmN-tKw".parse().expect("NID"), "A", "B");
+        let mut hle = Hle::new();
+        let real = hle.register_named(
+            "sceNpSessionSignalingCreateContext",
+            "A",
+            "B",
+            Box::new(ReturnValue(7)),
+        );
+        let mut interpreter = Interpreter::new();
+        let report = hle
+            .attach_with_traps(&mut image, &mut interpreter)
+            .expect("attach");
+        assert_eq!(report.bound, 1);
+        assert_eq!(report.traps, 0);
+        let token = image.arena.read(0x1000, 8).expect("bound slot");
+        assert_eq!(token, &real.to_le_bytes());
+
+        // A second image import with no handler becomes one trap slot, not a real provider.
+        let mut missing = image_with_import();
+        let other = SceImport {
+            symbol_index: 2,
+            nid: Nid::for_name("notProvided"),
+            library_code: "A".to_owned(),
+            module_code: "B".to_owned(),
+        };
+        missing.imports.push(LoadedImport {
+            offset: 0x1008,
+            import: other,
+        });
+        let mut hle = Hle::new();
+        let mut interpreter = Interpreter::new();
+        let report = hle
+            .attach_with_traps(&mut missing, &mut interpreter)
+            .expect("traps");
+        assert_eq!(report.bound, 0);
+        assert_eq!(report.traps, 2);
+        assert!(hle.token(&name).is_none());
+        let slot = missing.arena.read(0x1000, 8).expect("trap slot");
+        assert_ne!(slot, &0_u64.to_le_bytes());
+        assert_ne!(missing.arena.read(0x1008, 8).expect("trap slot"), slot);
+    }
+
+    #[test]
+    fn a_data_export_binds_its_guest_address_and_counts_as_a_provider() {
+        let mut image = image_with_import();
+        let name = ImportName::new("GtuZGmN-tKw".parse().expect("NID"), "A", "B");
+        let mut hle = Hle::new();
+        hle.register_data(name.clone(), 0x80);
+        assert!(hle.has_provider(&name));
+        let mut interpreter = Interpreter::new();
+        let report = hle
+            .attach_with_traps(&mut image, &mut interpreter)
+            .expect("data attach");
+        assert_eq!(report.bound, 1);
+        assert_eq!(report.traps, 0);
+        assert_eq!(
+            image.arena.read(0x1000, 8).expect("data slot"),
+            &0x80_u64.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn an_unresolved_trap_names_identity_return_and_arguments() {
+        let mut trap = UnresolvedTrap {
+            identity: "abc#B#C".to_owned(),
+        };
+        let mut state = GuestState::at(0x1234);
+        state.registers[GuestState::RDI] = 1;
+        state.registers[GuestState::RSI] = 2;
+        state.registers[GuestState::RDX] = 3;
+        state.registers[GuestState::RCX] = 4;
+        state.registers[GuestState::R8] = 5;
+        state.registers[GuestState::R9] = 6;
+        let error = trap.call(0, &mut state).unwrap_err();
+        let CpuError::Host(message) = error else {
+            panic!("trap must be a host error");
+        };
+        assert!(message.starts_with("unresolved import trap: abc#B#C"));
+        assert!(message.contains("guest return 0x1234"));
+        assert!(message.contains("args=[0x1, 0x2, 0x3, 0x4, 0x5, 0x6]"));
     }
 }
