@@ -143,8 +143,8 @@ protections are enforced by the arena rather than assumed.
 | Module | Implemented | Deliberately not implemented |
 | --- | --- | --- |
 | `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
-| `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics; `XMemAllocatePhysicalPages`/`XMemFreePhysicalPages` sections with real 64 KiB guest backing and frame numbers; default `XMemAlloc`/`XMemFree` are explicit zero-attribute partials | guest mapping/aliasing of physical pages (`XMemMapPhysicalPages`, `XMemTransferMemory`), GPU-memory and hooks, tools-memory and title-budget APIs |
-| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; genuine Metal-backed device, buffers/textures, DIRECT/COMPUTE/COPY command queues, and `MTLSharedEvent`-backed fences with queue signal/wait and guest event notification; the 38-slot newer Xbox console queue table (older console layouts are not modeled) with `SuspendX`/`ResumeX` refusing later submissions until resume, `SignalX`, host-clock timestamp/calibration queries, blank `PresentX(0, null, null)`, single-plane `PresentX` presentation of a committed render target through a real full-screen Metal sampling pass into an offscreen RGBA8 drawable with format/state validation and a first-present trace, and `ExecuteCommandListsX`; console DMA type `0x10` normalized to COPY for allocators/lists and the DMA list IID accepted on COPY lists; allocator generation checks that reject closed lists after an allocator `Reset`; command-list lifecycles and reference guards; command-list slots 11 `ClearState`, 15 `CopyBufferRegion`, 17 `CopyResource` (buffers only) and 26 `ResourceBarrier`; initial resource-state validation and per-resource `D3D12_RESOURCE_STATES` tracking; ordered barrier, buffer-copy and whole-buffer-copy operations executed through Metal in one batched blit command buffer; validation before native submission so a failed list leaves guest state unchanged; state-only barrier lists execute without an empty Metal submission; a live Metal GPU-address range registry covering each buffer until release; `D3D12ConfigureVirtualMemoryX` segment policy recorded on the D3D12 state; a translated clear/draw display list with a reusable one-to-three-target offscreen Metal ring; a soft working-set budget from Metal's recommended working-set size with a bounded exact-match LRU cache of drained, unmapped resources, and macOS system memory-pressure handling that clears that idle cache on `WARN`/`CRITICAL`; a logical non-blocking console frame clock at device slots 78–81 (`SetFrameIntervalX`, `ScheduleFrameEventX`, `WaitFrameEventX`, `GetFrameStatisticsX`) that records the title's cadence, issues monotonic frame tokens, records bounded 0x40-byte origin/flip statistics and marks a matching `PresentX` token flipped; unsupported graphics exports return a structured refusal | typed guest draw/PSO/root-signature/descriptor lowering, texture `CopyResource` lowering, on-screen window delivery from guest `PresentX`, multi-resource or two-plane `PresentX`, cropped/scaled/placed planes, sRGB presentation formats, non-default colour spaces/scale filters/extended descriptors, physical page mapping batches, VRAM/host spill, wall-clock frame pacing and ancillary frame-event handle signalling |
+| `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics; `XMemAllocatePhysicalPages`/`XMemFreePhysicalPages` sections with real 64 KiB guest backing and frame numbers; `XMemMapPhysicalPagesScatter` maps and unmaps batches from parallel 64 KiB VA/PFN arrays; default `XMemAlloc`/`XMemFree` are explicit zero-attribute partials | guest mapping/aliasing of physical pages (`XMemMapPhysicalPages`, `XMemTransferMemory`), GPU-memory and hooks, tools-memory and title-budget APIs |
+| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; genuine Metal-backed device, buffers/textures, DIRECT/COMPUTE/COPY command queues, and `MTLSharedEvent`-backed fences with queue signal/wait and guest event notification; the 38-slot newer Xbox console queue table (older console layouts are not modeled) with `SuspendX`/`ResumeX` refusing later submissions until resume, `SignalX`, host-clock timestamp/calibration queries, blank `PresentX(0, null, null)`, single-plane and two-plane `PresentX` presentation (two-plane composites a full-output base plane and a sub-rect premultiplied-alpha overlay) of committed render targets into an offscreen RGBA8 drawable with format/state validation and a first-present trace, optional `xbox-start --window` delivery of the latest `PresentX` frame to a Metal window, and `ExecuteCommandListsX`; console DMA type `0x10` normalized to COPY for allocators/lists and the DMA list IID accepted on COPY lists; allocator generation checks that reject closed lists after an allocator `Reset`; command-list lifecycles and reference guards; the newer 160-slot console command-list table with state setters (topology, viewports, scissors, pipeline state, descriptor heaps, root signature/table, index/vertex buffers, render targets, depth order, shading rate, barrier groups) and slots 11 `ClearState`, 15 `CopyBufferRegion`, 17 `CopyResource` (buffers only), 26 `ResourceBarrier`, 52 `ClearRenderTargetView` lowered to a batched Metal render pass, and value writes/waits (`Write64`/`Write32`/`Wait64`); closed-list execution applies recorded state, clears and value ops, while a recorded draw is refused with `E_NOTIMPL`; device slot 86 `D3D12CreatePipelineState` parses the console subobject stream into reference-counted graphics pipeline states (208-byte objects in packed 64 KiB pages) and decodes native GFX10 stage code, stage data and root/used-resource layouts (no GFX10 instruction is translated or executed); device slot 133 `CreatePlacedResourceX` creates real Metal buffers and textures; the DirectStorage factory, queue and status objects complete requests synchronously (file or guest-memory source, optional zlib inflate, guest-memory or physical-page-list destination); `XGCreateTextureComputer` returns a COM object; descriptor view writers validate resources and write tagged records; fence slot 12 exposes a completed-value cell; initial resource-state validation and per-resource `D3D12_RESOURCE_STATES` tracking; ordered barrier, buffer-copy and whole-buffer-copy operations executed through Metal in one batched blit command buffer; validation before native submission so a failed list leaves guest state unchanged; state-only barrier lists execute without an empty Metal submission; a live Metal GPU-address range registry covering each buffer until release; `D3D12ConfigureVirtualMemoryX` segment policy recorded on the D3D12 state; a translated clear/draw display list with a reusable one-to-three-target offscreen Metal ring; a soft working-set budget from Metal's recommended working-set size with a bounded exact-match LRU cache of drained, unmapped resources, and macOS system memory-pressure handling that clears that idle cache on `WARN`/`CRITICAL`; the console descriptor-handle increment query at device slot 15 (`D3D12GetDescriptorHandleIncrementSize`, returning 32/16/112/128-byte strides for CBV/SRV/UAV, sampler, RTV and DSV); a logical non-blocking console frame clock at device slots 78–81 (`SetFrameIntervalX`, `ScheduleFrameEventX`, `WaitFrameEventX`, `GetFrameStatisticsX`) that records the title's cadence, issues monotonic frame tokens, records bounded 0x40-byte origin/flip statistics and marks a matching `PresentX` token flipped; unsupported graphics exports return a structured refusal | typed guest draw lowering and GFX10→MSL shader translation, descriptor lowering, texture `CopyResource` lowering, cropped/scaled/placed `PresentX` planes, sRGB presentation formats, non-default colour spaces/scale filters/extended descriptors, VRAM/host spill, wall-clock frame pacing and ancillary frame-event handle signalling |
 
 `xgameruntime.dll` also implements the six API-impl resolver exports, an `XThreadingImpl` COM
 object and the task-queue lifecycle; `XNetworkingImpl` is refused with the documented
@@ -244,23 +244,31 @@ real coordinates are already compact); the `S SHADER` line includes these `rdna_
 bumped to `metal:msl3.1:gta-image-copy-msl:v3`. The optimizer covers this operation group only,
 not the general RDNA ISA, and its counts are static pass metrics, not measured speedup.
 
-### GPU residency policy (2026-12-19)
+### GPU residency policy (2026-12-21)
 
-`Gdk::set_metal_backend` derives a budget from `recommendedMaxWorkingSetSize` (or a positive
-`ELVORA_ARCANE_GPU_BUDGET_MB` override), reserves 1/32 headroom with a 64 MiB floor, and sets a
-soft limit. Released buffers and textures that are drained and unmapped enter an exact-match LRU
-cache capped at `min(soft_limit / 8, 512 MiB)`; fresh allocations trim the cache LRU-first before
-allocating, while live bytes may pass the soft limit and are counted as overflow rather than
-refused. On macOS, a libdispatch memory-pressure monitor clears all cached idle entries on
-`WARN`/`CRITICAL` without touching live resources, the soft limit or the LRU eviction counters;
-its separate `pressure_trims` and `pressure_trimmed_bytes` counters appear on the H GFX line, and
-a monitor start failure appears there as `memory_pressure error=...` via `Status.last_pressure_error`.
-This is a one-shot trim per event: later releases can cache again while pressure stays high.
-Cached bytes are separate from `live_native_bytes`. `D3D12ResourceRelease` still returns
-`E_FAIL` while any queue has pending submissions. Apple silicon has one unified memory pool, so
-this policy reduces allocation churn and idle retention but does not spill live resources to host
-RAM; there is no streamed-texture pager or live spill/restore. Full details, PengVIn comparison
-and limits are in [`elvora-gpu-residency.md`](elvora-gpu-residency.md).
+`Gdk::set_metal_backend` takes the lower of `recommendedMaxWorkingSetSize` and a positive
+`ELVORA_ARCANE_GPU_BUDGET_MB` override. It adapts Tequila's card-memory policy for low-VRAM
+cards: headroom is 1/32 of the budget with a 160 MiB floor (`target = budget - headroom`), and
+reserve is `clamp(budget / 16, 256 MiB, 1 GiB)` below the target. Five pressure tiers
+(Calm/Steady/Warm/Critical/Over at 70/80/88/100%) use 4-point downward hysteresis, with Over
+held until use returns under the target. After an issued origin frame token goes over budget,
+recovery trims idle caches until use stays under `target - reserve` for 120 tokens
+(2,400-token maximum).
+Critical, Over and recovery hold no idle cache; otherwise released buffers and textures that are
+drained and unmapped enter an exact-match LRU cache capped at `min(target / 8, 512 MiB)` and
+fresh allocations trim LRU-first while accounting for the reserve. Live bytes may pass the
+target and are counted as overflow rather than refused. On a Metal out-of-memory refusal, the
+committed-resource path clears the idle cache once and retries the allocation once
+(`ELVORA_ARCANE_COMMIT_GIVE_BACK` disables this when `0`/`off`/`false`/`no`). On macOS, a
+libdispatch memory-pressure monitor clears cached idle entries on `WARN`/`CRITICAL` without
+touching live resources or the LRU eviction counters; its separate `pressure_trims` and
+`pressure_trimmed_bytes` counters appear on the H GFX line, and a monitor start failure appears
+as `memory_pressure error=...` via `Status.last_pressure_error`. Cached bytes are separate from
+`live_native_bytes`. `D3D12ResourceRelease` still returns `E_FAIL` while any queue has pending
+submissions. Apple silicon has one unified memory pool, so this policy reduces allocation churn
+and idle retention but does not spill live resources to host RAM; there is no streamed-texture
+pager or live spill/restore. Full details, PengVIn/Tequila comparison and limits are in
+[`elvora-gpu-residency.md`](elvora-gpu-residency.md).
 
 * An RDNA program container parses up to `s_endpgm` (`0xBF81_0000`) with a bounded scan and
   explicit empty/unterminated/oversized errors.
@@ -308,11 +316,14 @@ command buffer, and refuse unsupported or oversized work explicitly. This part a
 ideas to ARCANE's own Metal renderer and translated display list. It does not port VODKA's
 Windows D3D12 runtime, shader translator, descriptor system or game hooks.
 
-Not implemented, and refused rather than approximated: general RDNA decoding, descriptor/root
-state reconstruction, a title-requested shader path, title graphics pipelines, typed guest
-D3D12 render-command lowering, root signatures, and a drawable swap chain or presenter
-connection. The Metal display-list ring uses its own command queue, is not yet driven by guest
-D3D12 queue/fence submissions, and is an offscreen path that does not produce a title frame.
+Not implemented, and refused rather than approximated: GFX10 shader translation, general RDNA
+decoding, descriptor/root state reconstruction, a title-requested shader path and typed guest
+D3D12 draw lowering. Root-signature and pipeline-state objects are now created and native GFX10
+stages are decoded, but no GFX10 instruction is executed, and the chain still has no drawable
+swap chain. The Metal display-list ring uses its own command queue, is not yet driven by guest
+D3D12 queue/fence submissions, and is an offscreen path; the title's two-plane `PresentX` frames
+are composited offscreen (checksum evidence), and `xbox-start --window` can show the latest
+`PresentX` frame in a Metal window.
 `translate_to_msl` accepts only the selected GTA VI image-copy operation group and names the
 first word outside it:
 
@@ -354,8 +365,10 @@ library instead of being skipped:
   derived from the image (base, entry, size), so the same dump in two folders is one game. It is
   never treated as a PS5 dump: the branch only runs when there is no `eboot.bin`.
 - `GameState.xbox` shows it with an Xbox mark in the grid. Play starts the custom built Rust
-  ARCANE session (`arcane xbox-start <title> --execute 1000000 --session`), streams its status,
-  accepts `stop` on standard input (EOF also ends it) and cancels the child when Elvora quits. The
+  ARCANE session (`arcane xbox-start <title> --execute 1000000 --session --window`), streams its
+  status, shows the latest `PresentX` frame in a Metal window (older unconsumed frames may be
+  dropped), accepts `stop` on standard input (EOF also ends it) and cancels the child when Elvora
+  quits. The
   stop path waits up to 15 seconds for the current slice's exact stop report before terminating the
   child. The old VORTEX/VIctory external launch route is removed from Xbox Play; legacy warm and
   prebuild actions also refuse to start the external process. `ConsoleEngine.forExecutable` maps
@@ -365,15 +378,17 @@ library instead of being skipped:
 Elvora has an explicit native launch exception for this path:
 `ArcanePlay.allowsNativeLaunchWithoutFullCompatibility` is true, and
 `ArcanePlay.nativeLaunchExceptionAllows(report)` accepts a completed native session report even
-when compatibility is partial and no frame is presented. The exception permits Play and Stop only;
-`Report.isPlayable` stays strict, and the compatibility status is never promoted. A separate
-bounded `arcane xbox-start <title> --execute <n>` check remains available in the Xbox panel as a
-short diagnostic and does not open a session. The launcher streams `session: ready`,
-`session: slice ...` and `session: ended ...` lines while the Rust engine resumes guest state via
-`execute_state` and preserves `gs_base`/`fs_base` across instruction limits.
+when compatibility is partial and the title may present no frame. The exception permits Play and
+Stop only; `Report.isPlayable` stays strict, and the compatibility status is never promoted. A
+separate bounded `arcane xbox-start <title> --execute <n>` check without `--window` remains
+available in the Xbox panel as a headless short diagnostic and does not open a session. The
+launcher streams `session: ready`, `session: slice ...` and `session: ended ...` lines while the
+Rust engine resumes guest state via `execute_state` and preserves `gs_base`/`fs_base` across
+instruction limits.
 
-Recognising and starting a dump is not full compatibility. Everything in “What still blocks a GTA
-VI boot” below stays true, and the session reports its exact stop with 0 frames. The proprietary
+Recognising and starting a dump is not full compatibility. The session reports its exact stop.
+It shows a frame only if the title reaches `PresentX`; the title now composites about 256
+two-plane frames per bounded run and stops later at a worker breakpoint at `0x14374f361`. The proprietary
 title executable is read-only and is never rewritten or replaced; only clean-room Rust code in
 this repository implements the loader, CPU, HLE, memory and launch layers.
 
@@ -547,8 +562,9 @@ bound tokens, the zero unbound slot, the relocated pointer, the TLS index and bl
 
 The interpreter now decodes a verified SSE/SSE2 subset with an XMM register file, VEX-encoded
 128-bit AVX forms (`vmovaps`/`vmovups`/`vmovdqa`/`vmovdqu`, `vxorps`/`vxorpd`/`vpxor`, `vaddps`),
-256-bit moves/logical/add forms with explicit YMM upper state, scalar-SS and packed 128/256-bit
-FMA, and `vzeroupper`/`vzeroall`. It also
+256-bit moves/logical/add forms with explicit YMM upper state, immediate `vpblendw` word select
+for 128- and 256-bit operands, scalar-SS and packed 128/256-bit FMA, and
+`vzeroupper`/`vzeroall`. It also
 implements `movdqu`, `ret imm16`, 16-bit `C7` stores, register `BT/BTS/BTR/BTC`, `CMPXCHG`, and the five x86
 string operations with `REP`/`REPE`/`REPNE` and the direction flag, `CLD`/`STD`, `CPUID` and
 `RDTSC`. Every encoding is exercised by an exact-byte test, including misaligned `movaps`, the
@@ -589,24 +605,28 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 ## What still blocks a GTA VI boot
 
 1. The next title-level gate is no longer the RPF header/TOC read: the title opens every top-level
-   archive and streams data. The unverified parts are complete TOC extraction, resource
-   materialization and the graphics device; the current 150M run ends inside large asset reads.
+   archive, streams data, creates the graphics device and pipeline states, and stops at a worker
+   breakpoint at `0x14374f361`. Complete TOC extraction, resource materialization, real draw
+   lowering and a complete game frame remain unverified.
 2. 428 imports are unresolved and 4 are partial in the current real-title run; every one is listed by
    `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy. The full inventory is
    [`gta6-import-inventory-2026-12-03.md`](gta6-import-inventory-2026-12-03.md).
-3. The DirectStorage factory, staging allocation and read-only file path are implemented, but real
-   queue/completion semantics are not.
+3. The DirectStorage factory, staging allocation, read-only file path and queue/status/completion
+   objects are implemented; requests complete synchronously, and asynchronous streaming is not.
 4. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
 5. `d3d12_xs` has a genuine device, real buffer/texture creation and five live DIRECT/COMPUTE
-   queues and fences in the current title run. Command-allocator and command-list lifecycles
-   exist, guest command lists execute resource barriers and batched Metal buffer copies, and the
-   translated clear/draw list now has an offscreen Metal display-list ring, and single-plane
-   `PresentX` samples a guest render target into an offscreen Metal drawable with a first-present
-   trace; typed guest render-command lowering, root signatures/pipelines and on-screen presenter
-   delivery are still missing, so the title itself has not produced a frame.
-6. One real GTA VI image-copy operation group is decoded and dispatched, but general RDNA
-   decoding and title resource/root binding do not exist, so no title-requested shader path is
-   available yet.
+   queues and fences in the current title run. Console command lists record state, lower
+   `ClearRenderTargetView` to Metal render passes, apply value writes and perform barriers and
+   copies; closed lists execute (`ExecuteCommandListsX`), while a recorded draw is refused with
+   `E_NOTIMPL`. Pipeline-state creation (slot 86) builds reference-counted graphics states and
+   decodes native GFX10 stages; no GFX10 instruction is translated to Metal (`metal_lowered=0`),
+   so the recorded `DrawInstanced` draw is still refused. The title composites two-plane
+   `PresentX` frames offscreen (and `--window` shows the latest frame in a Metal window), then
+   stops on a worker breakpoint at `0x14374f361`.
+6. One real GTA VI image-copy operation group is decoded and dispatched, and native GFX10 stages
+   are decoded (code words, stage data and root/used-resource layouts), but GFX10 instruction
+   translation, general RDNA decoding and title resource binding do not exist, so no
+   title-requested draw shader path is available yet.
 
 ## Next gates
 
@@ -615,13 +635,13 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
    from the static import list.
 2. Load the game-local support PEs and implement their required loader/dynamic-export interfaces;
    this is the main path to reducing the 428 unresolved imports (plus 4 partial).
-3. Add real DirectStorage queue/completion semantics behind the existing factory and staging path.
+3. Extend DirectStorage with asynchronous completion and streaming semantics behind the existing
+   synchronous queue and staging path.
 4. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
-5. Extend guest command execution from barriers, buffer copies and `PresentX` frames to
-   draw/PSO/root-signature recording; connect the offscreen Metal display-list ring
-   (`graphics::lower_metal`, `MetalFrameRenderer::new_swapchain`) and the guest `PresentX`
-   texture to `MetalPresenter::present_texture` for on-screen window delivery.
+5. Translate the decoded GFX10 vertex and pixel stages to MSL and lower the recorded draw
+   (`DrawInstanced`) with its root bindings, so guest draws execute instead of returning
+   `E_NOTIMPL`.
 6. Extend the image-copy path with the next RDNA instruction group needed by a title-requested
-   shader, using an authoritative ISA reference; then bind guest descriptors and root signatures.
+   shader, using an authoritative ISA reference; then bind guest descriptors.
 7. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
    engine loop.

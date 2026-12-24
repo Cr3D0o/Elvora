@@ -46,6 +46,20 @@ const CONDITION_EXPORTS: [&str; 4] = [
     "WakeConditionVariable",
     "WakeAllConditionVariable",
 ];
+/// Vectored exception handlers and software exception raising. `RaiseException` builds a console
+/// `EXCEPTION_RECORD` and a `CONTEXT` in guest memory and calls each registered handler in order
+/// on the raising thread; a handler returns -1 (`EXCEPTION_CONTINUE_EXECUTION`) to resume from
+/// the possibly edited context or 0 (`EXCEPTION_CONTINUE_SEARCH`) to let the next handler run.
+const EXCEPTION_EXPORTS: [&str; 3] = [
+    "AddVectoredExceptionHandler",
+    "RemoveVectoredExceptionHandler",
+    "RaiseException",
+];
+/// `EXCEPTION_MAXIMUM_PARAMETERS`: the number of `ExceptionInformation` slots in a record.
+const EXCEPTION_MAXIMUM_PARAMETERS: usize = 15;
+/// Upper bound on one vectored handler's guest instructions; a handler that never returns stops
+/// the run instead of hanging its guest thread.
+const VECTORED_HANDLER_INSTRUCTION_LIMIT: u64 = 100_000_000;
 
 /// Registers that carry the first four Microsoft x64 arguments: RCX, RDX, R8, R9.
 pub const ARGUMENT_REGISTERS: [usize; 4] = [1, 2, 8, 9];
@@ -285,7 +299,10 @@ impl HostCall for GdkImport {
         {
             let slot = token.saturating_sub(gdk::D3D12_TOKEN_BASE) / 0x10;
             if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
-                eprintln!("[D3D12] unverified device vtable slot {slot} token=0x{token:x}");
+                eprintln!(
+                    "[D3D12] unverified device vtable slot {slot} token=0x{token:x} guest_return=0x{:x}",
+                    state.rip
+                );
             }
             if let Ok(mut gdk) = self.gdk.lock() {
                 gdk.note_device_unsupported(usize::try_from(slot).unwrap_or(usize::MAX));
@@ -296,7 +313,10 @@ impl HostCall for GdkImport {
         {
             let slot = gdk::d3d12_command_list_slot(token);
             if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
-                eprintln!("[D3D12] unverified command-list vtable slot {slot} token=0x{token:x}");
+                eprintln!(
+                    "[D3D12] unverified command-list vtable slot {slot} token=0x{token:x} guest_return=0x{:x}",
+                    state.rip
+                );
             }
             if let Ok(mut gdk) = self.gdk.lock() {
                 gdk.note_command_list_unsupported(slot);
@@ -307,15 +327,21 @@ impl HostCall for GdkImport {
         {
             let slot = gdk::d3d12_queue_slot(token);
             if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
-                eprintln!("[D3D12] unverified queue vtable slot {slot} token=0x{token:x}");
+                eprintln!(
+                    "[D3D12] unverified queue vtable slot {slot} token=0x{token:x} guest_return=0x{:x}",
+                    state.rip
+                );
             }
             if let Ok(mut gdk) = self.gdk.lock() {
                 gdk.note_queue_unsupported(slot);
             }
         }
-        let count = argument_count(&self.module, &self.function);
-        let mut arguments = [0_u64; 8];
-        for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {
+        // Console D3D12 methods such as CreateCommittedResource3 take up to eleven
+        // arguments including `this`; keep enough slots for all named host signatures.
+        const MAX_HOST_ARGUMENTS: usize = 16;
+        let count = argument_count(&self.module, &self.function).min(MAX_HOST_ARGUMENTS);
+        let mut arguments = [0_u64; MAX_HOST_ARGUMENTS];
+        for (index, slot) in arguments.iter_mut().take(count).enumerate() {
             *slot = read_argument(memory, state, index)?;
         }
         if trace_enabled()
@@ -372,7 +398,13 @@ impl HostCall for GdkImport {
         if CONDITION_EXPORTS.contains(&self.function.as_str()) {
             return self.condition_call(state, memory, &arguments[..count]);
         }
+        if EXCEPTION_EXPORTS.contains(&self.function.as_str()) {
+            return self.exception_call(state, memory, &arguments[..count]);
+        }
         if let Some(result) = crt_math(&self.function, state) {
+            return result;
+        }
+        if let Some(result) = crt_number(&self.function, state, memory, &arguments[..count]) {
             return result;
         }
         if let Some(runtime) = &self.runtime {
@@ -406,6 +438,8 @@ impl HostCall for GdkImport {
                         self.module, self.function
                     ))
                 })?;
+                #[cfg(target_os = "macos")]
+                gdk::set_current_guest_bases(state.gs_base, state.fs_base);
                 gdk.call(memory, &self.module, &self.function, &arguments[..count])
                     .map_err(|error| {
                         CpuError::Host(format!("{}!{}: {error}", self.module, self.function))
@@ -657,6 +691,225 @@ impl GdkImport {
         };
         state.registers[GuestState::RAX] = value;
         Ok(())
+    }
+
+    fn exception_call(
+        &self,
+        state: &mut GuestState,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(), CpuError> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            CpuError::Host(format!(
+                "{}!{} needs the guest thread runtime",
+                self.module, self.function
+            ))
+        })?;
+        match self.function.as_str() {
+            "AddVectoredExceptionHandler" => {
+                let first = arguments.first().copied().unwrap_or(0) as u32 != 0;
+                let handler = arguments.get(1).copied().unwrap_or(0);
+                let value = if handler == 0 {
+                    crate::windows::set_last_error(87);
+                    0
+                } else {
+                    runtime.add_vectored_handler(first, handler)?
+                };
+                state.registers[GuestState::RAX] = value;
+                Ok(())
+            }
+            "RemoveVectoredExceptionHandler" => {
+                let handle = arguments.first().copied().unwrap_or(0);
+                let removed = runtime.remove_vectored_handler(handle)?;
+                state.registers[GuestState::RAX] = u64::from(removed);
+                Ok(())
+            }
+            "RaiseException" => {
+                let code = arguments.first().copied().unwrap_or(0) as u32;
+                let flags = arguments.get(1).copied().unwrap_or(0) as u32;
+                let count = arguments.get(2).copied().unwrap_or(0) as u32;
+                let parameters = arguments.get(3).copied().unwrap_or(0);
+                self.raise_exception(state, memory, runtime, code, flags, count, parameters)
+            }
+            other => Err(CpuError::Host(format!(
+                "{}!{other} is not an exception export",
+                self.module
+            ))),
+        }
+    }
+
+    /// `RaiseException(code, flags, count, lpArguments)`.
+    ///
+    /// Builds an `EXCEPTION_POINTERS` block in a temporary guest page: `EXCEPTION_POINTERS` at
+    /// +0x00, the console `EXCEPTION_RECORD` at +0x20 and a `CONTEXT` captured from the raising
+    /// thread at +0x100. Every registered vectored handler is called in order with
+    /// `RCX = EXCEPTION_POINTERS*`. The first handler that returns -1
+    /// (`EXCEPTION_CONTINUE_EXECUTION`) resumes the guest from the context, so a handler can
+    /// edit registers; a handler returning 0 (`EXCEPTION_CONTINUE_SEARCH`) passes the exception
+    /// to the next one. An exception that no handler continues stops the run with its code and
+    /// raising address instead of being silently ignored.
+    #[allow(clippy::too_many_arguments)]
+    fn raise_exception(
+        &self,
+        state: &mut GuestState,
+        memory: &mut dyn Memory,
+        runtime: &Arc<ThreadRuntime>,
+        code: u32,
+        flags: u32,
+        count: u32,
+        parameters: u64,
+    ) -> Result<(), CpuError> {
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if count > EXCEPTION_MAXIMUM_PARAMETERS {
+            return Err(CpuError::Host(format!(
+                "RaiseException: {count} parameters exceed EXCEPTION_MAXIMUM_PARAMETERS ({EXCEPTION_MAXIMUM_PARAMETERS})"
+            )));
+        }
+        if count > 0 && parameters == 0 {
+            return Err(CpuError::Host(
+                "RaiseException: a non-zero parameter count needs an argument array".to_owned(),
+            ));
+        }
+        let handlers = runtime.vectored_handler_functions()?;
+        let address = state.rip;
+        if handlers.is_empty() {
+            return Err(unhandled_guest_exception(code, flags, count, address, 0));
+        }
+        let mut parameter_bytes = [0_u8; EXCEPTION_MAXIMUM_PARAMETERS * 8];
+        if count > 0 {
+            memory
+                .read(parameters, &mut parameter_bytes[..count * 8])
+                .map_err(|_| {
+                    CpuError::Host(format!(
+                        "RaiseException: cannot read {count} parameter(s) at 0x{parameters:x}"
+                    ))
+                })?;
+        }
+        let shared = memory.shared_space().ok_or_else(|| {
+            CpuError::Host("RaiseException needs a shared guest space for its records".to_owned())
+        })?;
+        let allocate = |label: &'static str| -> Result<arcane_mem::Region, CpuError> {
+            shared
+                .with(|space| {
+                    space.allocate(
+                        arcane_mem::GUEST_PAGE,
+                        arcane_mem::GUEST_PAGE,
+                        Protection::ReadWrite,
+                        RegionKind::Stub,
+                        label,
+                    )
+                })
+                .map_err(|error| {
+                    CpuError::Host(format!(
+                        "RaiseException: cannot lock the guest space: {error}"
+                    ))
+                })?
+                .map_err(|error| {
+                    CpuError::Host(format!("RaiseException: cannot allocate {label}: {error}"))
+                })
+        };
+        let data = allocate("vectored exception records")?;
+        let sentinel = match allocate("vectored exception return") {
+            Ok(region) => region,
+            Err(error) => {
+                let _ = shared.with(|space| space.unmap(data.start));
+                return Err(error);
+            }
+        };
+        let prepared = shared.with(|space| -> Result<(), String> {
+            space
+                .write(sentinel.start, &[0xf4])
+                .map_err(|error| error.to_string())?;
+            space
+                .protect(sentinel.start, sentinel.len, Protection::ReadExecute)
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = prepared {
+            let _ = shared.with(|space| {
+                let _ = space.unmap(data.start);
+                space.unmap(sentinel.start)
+            });
+            return Err(CpuError::Host(format!(
+                "RaiseException: cannot prepare the return page: {error}"
+            )));
+        }
+        let outcome = (|| -> Result<(), CpuError> {
+            let record = data.start + 0x20;
+            let context = data.start + 0x100;
+            let mut pointers = [0_u8; 16];
+            pointers[..8].copy_from_slice(&record.to_le_bytes());
+            pointers[8..16].copy_from_slice(&context.to_le_bytes());
+            memory.write(data.start, &pointers).map_err(|_| {
+                CpuError::Host(format!(
+                    "RaiseException: cannot write EXCEPTION_POINTERS at 0x{:x}",
+                    data.start
+                ))
+            })?;
+            let mut raw = [0_u8; 0x98];
+            raw[0..4].copy_from_slice(&code.to_le_bytes());
+            raw[4..8].copy_from_slice(&flags.to_le_bytes());
+            raw[0x10..0x18].copy_from_slice(&address.to_le_bytes());
+            raw[0x18..0x1c].copy_from_slice(&(count as u32).to_le_bytes());
+            raw[0x20..0x20 + count * 8].copy_from_slice(&parameter_bytes[..count * 8]);
+            memory.write(record, &raw).map_err(|_| {
+                CpuError::Host(format!(
+                    "RaiseException: cannot write EXCEPTION_RECORD at 0x{record:x}"
+                ))
+            })?;
+            capture_context(state, memory, context)?;
+            let return_slot = nested_return_slot(state.rsp(), "RaiseException")?;
+            let mut interpreter = Interpreter::new()
+                .with_instruction_limit(VECTORED_HANDLER_INSTRUCTION_LIMIT)
+                .with_gs_base(state.gs_base)
+                .with_fs_base(state.fs_base);
+            register_routes(
+                &mut interpreter,
+                &self.routes,
+                &self.gdk,
+                self.runtime.as_ref(),
+            );
+            for handler in &handlers {
+                memory
+                    .write(return_slot, &sentinel.start.to_le_bytes())
+                    .map_err(|_| {
+                        CpuError::Host(format!(
+                            "RaiseException: cannot write the handler return address at 0x{return_slot:x}"
+                        ))
+                    })?;
+                let mut child = GuestState::at(*handler);
+                child.registers[GuestState::RCX] = data.start;
+                child.registers[GuestState::RSP] = return_slot;
+                let run = interpreter.execute_state(memory, child).map_err(|error| {
+                    error.with_context(|| {
+                        format!("RaiseException: vectored handler 0x{handler:x} stopped")
+                    })
+                })?;
+                match run.state.rax() as u32 as i32 {
+                    -1 => {
+                        restore_context(state, memory, context)?;
+                        return Ok(());
+                    }
+                    0 => {}
+                    other => {
+                        return Err(CpuError::Host(format!(
+                            "RaiseException: vectored handler 0x{handler:x} returned {other}; expected EXCEPTION_CONTINUE_EXECUTION (-1) or EXCEPTION_CONTINUE_SEARCH (0)"
+                        )));
+                    }
+                }
+            }
+            Err(unhandled_guest_exception(
+                code,
+                flags,
+                count,
+                address,
+                handlers.len(),
+            ))
+        })();
+        let _ = shared.with(|space| {
+            let _ = space.unmap(data.start);
+            space.unmap(sentinel.start)
+        });
+        outcome
     }
 
     /// UCRT `qsort(base, count, width, comparator)`.
@@ -954,13 +1207,19 @@ impl QsortGuest<'_> {
 }
 
 fn initializer_return_slot(stack: u64) -> Result<u64, CpuError> {
+    nested_return_slot(stack, "CRT initializer")
+}
+
+/// A return-address slot below `stack` that enters a nested guest function at RSP % 16 == 8, as
+/// a real `call` would.
+fn nested_return_slot(stack: u64, what: &str) -> Result<u64, CpuError> {
     let slot = if stack.is_multiple_of(16) {
         stack.checked_sub(8)
     } else {
         stack.checked_sub(16)
     };
     slot.filter(|slot| slot % 16 == 8)
-        .ok_or_else(|| CpuError::Host("CRT initializer: the guest stack underflows".to_owned()))
+        .ok_or_else(|| CpuError::Host(format!("{what}: the guest stack underflows")))
 }
 
 fn register_routes(
@@ -1060,8 +1319,24 @@ impl XboxDispatch {
     ) -> DispatchReport {
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_image_base(loaded.image_base);
+            gdk.set_image_ranges(
+                loaded.image_base,
+                loaded.image_size,
+                loaded
+                    .support
+                    .images
+                    .iter()
+                    .map(|image| (image.guest_base, image.image_size)),
+            );
             gdk.bind_guest_space(Arc::clone(&loaded.space));
             gdk.set_support_exports(Arc::clone(&loaded.exports));
+            #[cfg(target_os = "macos")]
+            if let Some(symbol) = loaded
+                .exports
+                .lookup_in_image(loaded.image_base, "__XMemAllocationHooks__")
+            {
+                gdk.set_xmem_allocation_hooks(symbol);
+            }
         }
         // The title's own imports first, then every loaded support image's: a shipped DLL that
         // calls the GDK needs the same host handlers the title does.
@@ -1185,6 +1460,22 @@ impl XboxDispatch {
                 probe: false,
             });
         }
+        for (index, method) in gdk::DSTORAGE_QUEUE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "XCRDAPI.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::dstorage_queue_token(index),
+                probe: false,
+            });
+        }
+        for (index, method) in gdk::DSTORAGE_STATUS_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "XCRDAPI.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::dstorage_status_token(index),
+                probe: false,
+            });
+        }
         // The D3D12.X device's guest vtable stores host tokens exactly like the GameInput and
         // DirectStorage objects. Every slot is registered so an unsupported call reaches an
         // explicit E_NOTIMPL handler instead of executing guest bytes or a fabricated pointer.
@@ -1242,8 +1533,73 @@ impl XboxDispatch {
                 probe: false,
             });
         }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::DESCRIPTOR_HEAP_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_descriptor_heap_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::ROOT_SIGNATURE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_root_signature_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::QUERY_HEAP_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_query_heap_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::BLOB_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_blob_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::PIPELINE_STATE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_pipeline_state_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::COMMAND_SIGNATURE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_command_signature_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::XG_TEXTURE_COMPUTER_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "xg_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::xg_texture_computer_token(index),
+                probe: false,
+            });
+        }
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_dynamic_exports(dynamic_exports);
+            #[cfg(target_os = "macos")]
+            gdk.set_xmem_hook_stub_tokens(routes.iter().map(|route| route.token).collect());
         }
         let routes = Arc::new(routes);
         let runtime = Arc::new(ThreadRuntime::new(Arc::clone(&routes)).with_tls_registry(tls));
@@ -1361,7 +1717,8 @@ const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 0x102;
 const INFINITE: u64 = 0xffff_ffff;
 const DEFAULT_THREAD_STACK: u64 = 0x10_0000;
-const THREAD_INSTRUCTION_LIMIT: u64 = 10_000_000;
+// Guest worker threads must stay alive for the whole run, not just an initializer burst.
+const THREAD_INSTRUCTION_LIMIT: u64 = u64::MAX;
 const MIN_STACK_PAGES: u64 = 16;
 const MAX_STACK_PAGES: u64 = 1024;
 
@@ -1390,6 +1747,8 @@ struct GuestThread {
     priority: i32,
     affinity_group: u16,
     affinity_mask: u64,
+    ideal_group: u16,
+    ideal_processor: u8,
 }
 
 struct GuestEvent {
@@ -1425,6 +1784,13 @@ struct GuestCondition {
 struct ConditionState {
     next_waiter: u64,
     waiters: HashSet<u64>,
+}
+
+/// One registered vectored exception handler. The list order is the call order: a `First`
+/// registration is inserted at the front and later ones are appended.
+struct VectoredHandler {
+    handle: u64,
+    function: u64,
 }
 
 /// Host-backed guest threads and the handles the guest waits on.
@@ -1481,6 +1847,9 @@ struct ThreadRuntime {
     mutex_condition: Condvar,
     semaphore_condition: Condvar,
     conditions: Mutex<HashMap<u64, Arc<GuestCondition>>>,
+    /// Registered vectored exception handlers in call order.
+    vectored_handlers: Mutex<Vec<VectoredHandler>>,
+    next_vectored_handle: AtomicU64,
     tls: Option<Arc<TlsRegistry>>,
     /// First fatal guest-thread error. A host worker that stops on an unsupported instruction
     /// must stop the whole run instead of leaving another thread waiting forever on a
@@ -1504,6 +1873,8 @@ impl ThreadRuntime {
                 priority: 0,
                 affinity_group: 0,
                 affinity_mask: 1,
+                ideal_group: 0,
+                ideal_processor: 0,
             }]),
             next_handle: AtomicU64::new(2),
             next_event_handle: AtomicU64::new(0x1000),
@@ -1515,6 +1886,8 @@ impl ThreadRuntime {
             mutex_condition: Condvar::new(),
             semaphore_condition: Condvar::new(),
             conditions: Mutex::new(HashMap::new()),
+            vectored_handlers: Mutex::new(Vec::new()),
+            next_vectored_handle: AtomicU64::new(1),
             tls: None,
             fatal: Mutex::new(None),
         }
@@ -1523,6 +1896,42 @@ impl ThreadRuntime {
     fn with_tls_registry(mut self, tls: Option<Arc<TlsRegistry>>) -> Self {
         self.tls = tls;
         self
+    }
+
+    /// Registers a vectored exception handler and returns its non-zero handle.
+    fn add_vectored_handler(&self, first: bool, function: u64) -> Result<u64, CpuError> {
+        let handle = self.next_vectored_handle.fetch_add(1, Ordering::Relaxed);
+        let mut handlers = self
+            .vectored_handlers
+            .lock()
+            .map_err(|_| CpuError::Host("the vectored exception table is poisoned".to_owned()))?;
+        let entry = VectoredHandler { handle, function };
+        if first {
+            handlers.insert(0, entry);
+        } else {
+            handlers.push(entry);
+        }
+        Ok(handle)
+    }
+
+    /// Removes the handler registered under `handle`; true when one was removed.
+    fn remove_vectored_handler(&self, handle: u64) -> Result<bool, CpuError> {
+        let mut handlers = self
+            .vectored_handlers
+            .lock()
+            .map_err(|_| CpuError::Host("the vectored exception table is poisoned".to_owned()))?;
+        let before = handlers.len();
+        handlers.retain(|handler| handler.handle != handle);
+        Ok(handlers.len() != before)
+    }
+
+    /// The registered handler functions in call order.
+    fn vectored_handler_functions(&self) -> Result<Vec<u64>, CpuError> {
+        let handlers = self
+            .vectored_handlers
+            .lock()
+            .map_err(|_| CpuError::Host("the vectored exception table is poisoned".to_owned()))?;
+        Ok(handlers.iter().map(|handler| handler.function).collect())
     }
 
     /// Records the first fatal worker failure. Later failures keep the original cause. Every
@@ -1598,6 +2007,8 @@ impl ThreadRuntime {
             "GetThreadPriorityBoost" => self.get_priority_boost(arguments, memory),
             "GetThreadGroupAffinity" => self.get_thread_group_affinity(arguments, memory),
             "SetThreadGroupAffinity" => self.set_thread_group_affinity(arguments, memory),
+            "SetThreadIdealProcessorEx" => self.set_thread_ideal_processor_ex(arguments, memory),
+            "SetThreadAffinityMask" => self.set_thread_affinity_mask(arguments),
             "CreateEventW" | "CreateEventA" => self.create_event(arguments),
             "CreateMutexW" | "CreateMutexA" => self.create_mutex(arguments),
             "ReleaseMutex" => self.release_mutex(arguments),
@@ -1904,6 +2315,8 @@ impl ThreadRuntime {
                 priority: 0,
                 affinity_group: 0,
                 affinity_mask: 1,
+                ideal_group: 0,
+                ideal_processor: 0,
             });
         if trace_enabled() {
             eprintln!("[THREAD] guest thread {} created handle=0x{:x}", id, handle);
@@ -1941,6 +2354,8 @@ impl ThreadRuntime {
             priority: source.priority,
             affinity_group: source.affinity_group,
             affinity_mask: source.affinity_mask,
+            ideal_group: source.ideal_group,
+            ideal_processor: source.ideal_processor,
         };
         let handle = alias.handle;
         threads.push(alias);
@@ -2099,6 +2514,106 @@ impl ThreadRuntime {
             write_group_affinity(memory, previous_pointer, old.0, old.1)?;
         }
         Ok(1)
+    }
+
+    /// `SetThreadIdealProcessorEx(hThread, lpIdealProcessor, lpPreviousIdealProcessor)`: the host
+    /// scheduler applies no ideal-processor hint, so the call records the requested
+    /// `PROCESSOR_NUMBER` on the guest thread and reports the previous one. Group 0 and the
+    /// processor numbers `GetLogicalProcessorInformation` reports are accepted; anything else
+    /// fails with `ERROR_INVALID_PARAMETER` and leaves the stored value unchanged.
+    fn set_thread_ideal_processor_ex(
+        &self,
+        arguments: &[u64],
+        memory: &mut dyn Memory,
+    ) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let ideal_pointer = arguments.get(1).copied().unwrap_or(0);
+        let previous_pointer = arguments.get(2).copied().unwrap_or(0);
+        if ideal_pointer == 0 {
+            crate::windows::set_last_error(87);
+            return Ok(0);
+        }
+        let mut ideal = [0_u8; 4];
+        memory.read(ideal_pointer, &mut ideal).map_err(|_| {
+            CpuError::Host(format!(
+                "cannot read PROCESSOR_NUMBER at 0x{ideal_pointer:x}"
+            ))
+        })?;
+        let group = u16::from_le_bytes([ideal[0], ideal[1]]);
+        let number = ideal[2];
+        if group != 0 || usize::from(number) >= crate::windows::logical_processor_count() {
+            crate::windows::set_last_error(87);
+            return Ok(0);
+        }
+        let previous = {
+            let mut threads = self
+                .threads
+                .lock()
+                .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+            match canonical_thread(&threads, handle) {
+                Some(index) => {
+                    let thread = &mut threads[index];
+                    let previous = (thread.ideal_group, thread.ideal_processor);
+                    thread.ideal_group = group;
+                    thread.ideal_processor = number;
+                    Some(previous)
+                }
+                // The pseudo handle is the calling thread; the request is valid and has no
+                // stored slot to report from, so the previous value is reported as the default.
+                None if handle == u64::MAX - 1 => Some((0, 0)),
+                None => None,
+            }
+        };
+        let Some(previous) = previous else {
+            crate::windows::set_last_error(6);
+            return Ok(0);
+        };
+        if previous_pointer != 0 {
+            let mut bytes = [0_u8; 4];
+            bytes[..2].copy_from_slice(&previous.0.to_le_bytes());
+            bytes[2] = previous.1;
+            memory.write(previous_pointer, &bytes).map_err(|_| {
+                CpuError::Host(format!(
+                    "cannot write PROCESSOR_NUMBER at 0x{previous_pointer:x}"
+                ))
+            })?;
+        }
+        Ok(1)
+    }
+
+    /// `SetThreadAffinityMask(hThread, dwThreadAffinityMask)`: records the single-group mask the
+    /// guest thread may run on and returns the previous mask, or zero for a zero mask, a bit
+    /// outside the reported processors, or an unknown handle.
+    fn set_thread_affinity_mask(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let mask = arguments.get(1).copied().unwrap_or(0);
+        let processors = crate::windows::logical_processor_count();
+        let valid = if processors == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << processors) - 1
+        };
+        if mask == 0 || mask & !valid != 0 {
+            crate::windows::set_last_error(87);
+            return Ok(0);
+        }
+        let mut threads = self
+            .threads
+            .lock()
+            .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+        match canonical_thread(&threads, handle) {
+            Some(index) => {
+                let thread = &mut threads[index];
+                let previous = thread.affinity_mask;
+                thread.affinity_mask = mask;
+                Ok(previous)
+            }
+            None if handle == u64::MAX - 1 => Ok(1),
+            None => {
+                crate::windows::set_last_error(6);
+                Ok(0)
+            }
+        }
     }
 
     fn wait(&self, arguments: &[u64]) -> Result<u64, CpuError> {
@@ -2789,6 +3304,8 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
                 | "GetThreadPriorityBoost"
                 | "GetThreadGroupAffinity"
                 | "SetThreadGroupAffinity"
+                | "SetThreadIdealProcessorEx"
+                | "SetThreadAffinityMask"
                 | "CreateEventW"
                 | "CreateEventA"
                 | "CreateMutexW"
@@ -2818,6 +3335,7 @@ fn thread_call_status(function: &str, value: u64) -> GdkStatus {
             value == u64::from(u32::MAX)
         }
         "SetThreadPriority" | "SetProcessPriorityBoost" | "SetThreadPriorityBoost" => value == 0,
+        "SetThreadIdealProcessorEx" | "SetThreadAffinityMask" => value == 0,
         "GetThreadPriority" => value == 0x7fff_ffff,
         "GetProcessPriorityBoost" | "GetThreadPriorityBoost" => value == 0,
         "GetThreadId" => value == 0,
@@ -2890,6 +3408,40 @@ fn crt_math(function: &str, state: &mut GuestState) -> Option<Result<(), CpuErro
     Some(Ok(()))
 }
 
+/// CRT string-to-floating-point conversions (`strtod`, `strtof`, `atof`). Like the CRT math
+/// exports the result returns in XMM0; the integer conversions return in RAX and run in
+/// `windows`. The end pointer (when non-null) receives the first byte after the number.
+fn crt_number(
+    function: &str,
+    state: &mut GuestState,
+    memory: &mut dyn Memory,
+    arguments: &[u64],
+) -> Option<Result<(), CpuError>> {
+    let single = match function {
+        "strtod" | "atof" => false,
+        "strtof" => true,
+        _ => return None,
+    };
+    let string = arguments.first().copied().unwrap_or(0);
+    let endptr = if matches!(function, "strtod" | "strtof") {
+        arguments.get(1).copied().unwrap_or(0)
+    } else {
+        0
+    };
+    Some(match crate::windows::strtod_parse(memory, string, endptr) {
+        Ok((value, _status)) => {
+            state.xmm[0] = if single {
+                u128::from((value as f32).to_bits())
+            } else {
+                u128::from(value.to_bits())
+            };
+            state.registers[GuestState::RAX] = 0;
+            Ok(())
+        }
+        Err(error) => Err(CpuError::Host(format!("{function}: {error}"))),
+    })
+}
+
 /// How many arguments an export takes, so only real arguments are read from the stack.
 pub fn argument_count(module: &str, function: &str) -> usize {
     match function {
@@ -2897,6 +3449,9 @@ pub fn argument_count(module: &str, function: &str) -> usize {
             return 1;
         }
         "SleepConditionVariableCS" => return 3,
+        "AddVectoredExceptionHandler" => return 2,
+        "RemoveVectoredExceptionHandler" => return 1,
+        "RaiseException" => return 4,
         _ => {}
     }
     if gdk::normalize_module(module) == "gameinput" {
@@ -2932,6 +3487,8 @@ pub fn argument_count(module: &str, function: &str) -> usize {
             "SetThreadPriorityBoost" | "GetThreadPriorityBoost" => 2,
             "GetThreadGroupAffinity" => 2,
             "SetThreadGroupAffinity" => 3,
+            "SetThreadIdealProcessorEx" => 3,
+            "SetThreadAffinityMask" => 2,
             "CreateEventW" | "CreateEventA" => 4,
             "CreateMutexW" | "CreateMutexA" => 3,
             "ReleaseMutex" => 1,
@@ -2961,11 +3518,18 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         (_, "calloc") | (_, "_calloc_base") | (_, "realloc") | (_, "_realloc_base") => 2,
         ("xmem", "XMemVirtualAlloc") => 5,
         ("xmem", "XMemVirtualFree") => 3,
-        ("xmem", "XMemAllocatePhysicalPages") | ("xmem", "XMemMapPhysicalPages") => 3,
+        ("xmem", "XMemAllocatePhysicalPages")
+        | ("xmem", "XMemMapPhysicalPages")
+        | ("xmem", "XMemMapPhysicalPagesScatter") => 3,
         ("xmem", "XMemFreePhysicalPages") => 2,
         ("xmem", "XMemAlloc") | ("xmem", "XMemAllocDefault") => 2,
         ("xmem", "XMemFree") | ("xmem", "XMemFreeDefault") => 2,
         ("xmem", "XMemGetStats") => 1,
+        ("xg_xs", "XGSuggestSwizzleMode") => 3,
+        ("xg_xs", "XGCreateTextureComputer") => 2,
+        ("xg_xs", function) if crate::d3d12::is_texture_computer_method(function) => {
+            crate::d3d12::texture_computer_argument_count(function).unwrap_or(0)
+        }
         ("xgameruntime", "XGameGetXboxTitleId") => 1,
         ("xgameruntime", "InitializeApiImpl") => 2,
         ("xgameruntime", "InitializeApiImplEx") => 3,
@@ -3044,9 +3608,10 @@ fn read_argument(memory: &dyn Memory, state: &GuestState, index: usize) -> Resul
 
 /// Fills an AMD64 `CONTEXT` with the live guest register state for `RtlCaptureContext`.
 ///
-/// The layout is the documented x64 CONTEXT: control fields at 0x30, integer registers as
-/// 16-byte slots from 0x78, and RIP at 0x178. Capturing the real state (rather than a canned
-/// record) keeps stack-relative feature probes and exception machinery consistent.
+/// The layout is the documented x64 CONTEXT: control fields at 0x30, the sixteen integer
+/// registers as DWORD64 slots from 0x78, and RIP at 0xf8. Capturing the real state (rather
+/// than a canned record) keeps stack-relative feature probes and exception machinery
+/// consistent.
 fn capture_context(
     state: &GuestState,
     memory: &mut dyn Memory,
@@ -3067,29 +3632,87 @@ fn capture_context(
     raw[0x44..0x48].copy_from_slice(&(state.rflags as u32).to_le_bytes());
     let register_offsets = [
         0x78_usize, // RAX
-        0x88,       // RCX
-        0x98,       // RDX
-        0xa8,       // RBX
-        0xb8,       // RSP
-        0xc8,       // RBP
-        0xd8,       // RSI
-        0xe8,       // RDI
-        0xf8,       // R8
-        0x108,      // R9
-        0x118,      // R10
-        0x128,      // R11
-        0x138,      // R12
-        0x148,      // R13
-        0x158,      // R14
-        0x168,      // R15
+        0x80,       // RCX
+        0x88,       // RDX
+        0x90,       // RBX
+        0x98,       // RSP
+        0xa0,       // RBP
+        0xa8,       // RSI
+        0xb0,       // RDI
+        0xb8,       // R8
+        0xc0,       // R9
+        0xc8,       // R10
+        0xd0,       // R11
+        0xd8,       // R12
+        0xe0,       // R13
+        0xe8,       // R14
+        0xf0,       // R15
     ];
     for (index, offset) in register_offsets.into_iter().enumerate() {
         raw[offset..offset + 8].copy_from_slice(&state.registers[index].to_le_bytes());
     }
-    raw[0x178..0x180].copy_from_slice(&state.rip.to_le_bytes());
+    raw[0xf8..0x100].copy_from_slice(&state.rip.to_le_bytes());
     memory
         .write(pointer, &raw)
         .map_err(|_| CpuError::Host(format!("cannot write CONTEXT at 0x{pointer:x}")))
+}
+
+/// Loads the integer registers, condition flags and instruction pointer from an AMD64 `CONTEXT`
+/// back into the live guest state, so a vectored handler that edited the context controls where
+/// execution continues after `EXCEPTION_CONTINUE_EXECUTION`.
+fn restore_context(
+    state: &mut GuestState,
+    memory: &dyn Memory,
+    pointer: u64,
+) -> Result<(), CpuError> {
+    const CONTEXT_SIZE: usize = 0x4d0;
+    let mut raw = [0_u8; CONTEXT_SIZE];
+    memory
+        .read(pointer, &mut raw)
+        .map_err(|_| CpuError::Host(format!("cannot read CONTEXT at 0x{pointer:x}")))?;
+    let register_offsets = [
+        0x78_usize, // RAX
+        0x80,       // RCX
+        0x88,       // RDX
+        0x90,       // RBX
+        0x98,       // RSP
+        0xa0,       // RBP
+        0xa8,       // RSI
+        0xb0,       // RDI
+        0xb8,       // R8
+        0xc0,       // R9
+        0xc8,       // R10
+        0xd0,       // R11
+        0xd8,       // R12
+        0xe0,       // R13
+        0xe8,       // R14
+        0xf0,       // R15
+    ];
+    for (index, offset) in register_offsets.into_iter().enumerate() {
+        state.registers[index] = u64::from_le_bytes(
+            raw[offset..offset + 8]
+                .try_into()
+                .expect("context register"),
+        );
+    }
+    // CF, PF, AF, ZF, SF, DF and OF are the status flags a handler can change.
+    let rflags = u32::from_le_bytes(raw[0x44..0x48].try_into().expect("context flags"));
+    state.rflags = (state.rflags & !0xcd5) | (u64::from(rflags) & 0xcd5);
+    state.rip = u64::from_le_bytes(raw[0xf8..0x100].try_into().expect("context rip"));
+    Ok(())
+}
+
+/// The stop for a software-raised guest exception that no vectored handler continued.
+fn unhandled_guest_exception(
+    code: u32,
+    flags: u32,
+    count: usize,
+    address: u64,
+    handlers: usize,
+) -> CpuError {
+    CpuError::Host(format!(
+        "unhandled guest exception 0x{code:08x} (flags 0x{flags:x}, {count} parameter(s)) raised at 0x{address:x}; {handlers} vectored handler(s) registered, none continued execution"
+    ))
 }
 
 #[cfg(test)]
@@ -4088,6 +4711,60 @@ mod tests {
     }
 
     #[test]
+    fn api_set_condition_variable_imports_bind_with_their_microsoft_argument_counts() {
+        // Bink2Scarlett.dll and msvcp140.dll import these statically; each must bind to a host
+        // stub that reaches `condition_call` instead of staying an unresolved probe.
+        let module = "api-ms-win-core-synch-l1-2-0.dll";
+        for (function, arguments) in [
+            ("InitializeConditionVariable", 1),
+            ("WakeConditionVariable", 1),
+            ("WakeAllConditionVariable", 1),
+            ("SleepConditionVariableCS", 3),
+        ] {
+            crate::gdk::resolve_export(module, function)
+                .unwrap_or_else(|reason| panic!("{module}!{function}: {reason}"));
+            assert_eq!(
+                argument_count(module, function),
+                arguments,
+                "{module}!{function}"
+            );
+            assert_eq!(crate::windows::argument_count(function), Some(arguments));
+        }
+    }
+
+    #[test]
+    fn api_set_exception_imports_bind_with_their_microsoft_argument_counts() {
+        // Bink2Scarlett.dll registers a vectored exception handler and raises the MSVC
+        // thread-name exception from its thread start routine; all three calls must bind.
+        for (module, function, arguments) in [
+            (
+                "api-ms-win-core-errorhandling-l1-1-1.dll",
+                "AddVectoredExceptionHandler",
+                2,
+            ),
+            (
+                "api-ms-win-core-errorhandling-l1-1-1.dll",
+                "RemoveVectoredExceptionHandler",
+                1,
+            ),
+            (
+                "api-ms-win-core-errorhandling-l1-1-0.dll",
+                "RaiseException",
+                4,
+            ),
+        ] {
+            crate::gdk::resolve_export(module, function)
+                .unwrap_or_else(|reason| panic!("{module}!{function}: {reason}"));
+            assert_eq!(
+                argument_count(module, function),
+                arguments,
+                "{module}!{function}"
+            );
+            assert_eq!(crate::windows::argument_count(function), Some(arguments));
+        }
+    }
+
+    #[test]
     fn a_crt_initializer_enters_at_rsp_mod_16_equal_8() {
         for stack in [0x1000_u64, 0xff8] {
             let slot = initializer_return_slot(stack).expect("valid stack");
@@ -4307,6 +4984,11 @@ mod tests {
         assert_eq!(loaded.heap.protection, Protection::ReadWrite);
         assert_eq!(loaded.heap.kind, RegionKind::Heap);
         assert_eq!(loaded.heap.len, crate::loader::DEFAULT_GDK_HEAP);
+        assert!(
+            loaded.heap.len >= 185 * 1024 * 1024,
+            "the GDK heap can serve the title's 185 MiB request"
+        );
+        assert!(loaded.heap.lazy, "the GDK heap is committed on demand");
         assert_eq!(
             loaded.heap.start % crate::gdk::ALLOCATION_GRANULARITY,
             0,
@@ -4668,6 +5350,385 @@ mod tests {
         assert_eq!(&affinity.0[0x20..0x22], &3_u16.to_le_bytes());
         assert_eq!(&affinity.0[0x28..0x30], &0b101_u64.to_le_bytes());
         assert_eq!(runtime.open_thread(&[0, 0, 999]).expect("missing"), 0);
+    }
+
+    #[test]
+    fn set_thread_ideal_processor_ex_records_and_reports_the_previous_processor() {
+        use std::sync::Arc;
+        let runtime = ThreadRuntime::new(Arc::new(Vec::<Route>::new()));
+        let mut memory = Bytes(vec![0; 0x40]);
+        let count = crate::windows::logical_processor_count();
+        // The last processor GetLogicalProcessorInformation reports: group 0, number count-1.
+        memory.0[0x10..0x12].copy_from_slice(&0_u16.to_le_bytes());
+        memory.0[0x12] = (count - 1) as u8;
+        assert_eq!(
+            runtime
+                .set_thread_ideal_processor_ex(&[1, 0x10, 0x20], &mut memory)
+                .expect("set ideal processor"),
+            1
+        );
+        assert_eq!(&memory.0[0x20..0x24], &[0, 0, 0, 0]);
+        // Setting processor 0 reports the previous processor count-1.
+        memory.0[0x10..0x14].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            runtime
+                .set_thread_ideal_processor_ex(&[1, 0x10, 0x20], &mut memory)
+                .expect("second set"),
+            1
+        );
+        let mut previous = [0_u8; 4];
+        previous[2] = (count - 1) as u8;
+        assert_eq!(&memory.0[0x20..0x24], &previous);
+        // A processor number past the reported count and a group other than 0 are rejected.
+        memory.0[0x12] = count as u8;
+        assert_eq!(
+            runtime
+                .set_thread_ideal_processor_ex(&[1, 0x10, 0x20], &mut memory)
+                .expect("out of range"),
+            0
+        );
+        memory.0[0x12] = 0;
+        memory.0[0x10] = 1;
+        assert_eq!(
+            runtime
+                .set_thread_ideal_processor_ex(&[1, 0x10, 0x20], &mut memory)
+                .expect("wrong group"),
+            0
+        );
+        memory.0[0x10] = 0;
+        assert_eq!(
+            runtime
+                .set_thread_ideal_processor_ex(&[0x999, 0x10, 0x20], &mut memory)
+                .expect("unknown handle"),
+            0
+        );
+        // The rejected calls left processor 0 stored: switching to the last processor reports it.
+        memory.0[0x12] = (count - 1) as u8;
+        assert_eq!(
+            runtime
+                .set_thread_ideal_processor_ex(&[1, 0x10, 0x20], &mut memory)
+                .expect("third set"),
+            1
+        );
+        assert_eq!(&memory.0[0x20..0x24], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_returns_the_previous_mask_and_rejects_invalid_bits() {
+        use std::sync::Arc;
+        let runtime = ThreadRuntime::new(Arc::new(Vec::<Route>::new()));
+        let count = crate::windows::logical_processor_count();
+        let all = if count == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << count) - 1
+        };
+        assert_eq!(
+            runtime
+                .set_thread_affinity_mask(&[1, all])
+                .expect("set all processors"),
+            1
+        );
+        assert_eq!(
+            runtime
+                .set_thread_affinity_mask(&[1, 1])
+                .expect("set processor 0"),
+            all
+        );
+        assert_eq!(
+            runtime
+                .set_thread_affinity_mask(&[1, 0])
+                .expect("zero mask"),
+            0
+        );
+        if count < 64 {
+            assert_eq!(
+                runtime
+                    .set_thread_affinity_mask(&[1, 1_u64 << count])
+                    .expect("bit past the reported processors"),
+                0
+            );
+        }
+        assert_eq!(
+            runtime
+                .set_thread_affinity_mask(&[0x999, 1])
+                .expect("unknown handle"),
+            0
+        );
+        // The rejected calls left the mask at processor 0.
+        assert_eq!(
+            runtime
+                .set_thread_affinity_mask(&[1, all])
+                .expect("restore all processors"),
+            1
+        );
+    }
+
+    fn call_exception_export(
+        handler: &mut GdkImport,
+        function: &str,
+        registers: [u64; 4],
+        stack: u64,
+        loaded: &mut LoadedXbox,
+    ) -> Result<u64, CpuError> {
+        handler.function = function.to_owned();
+        let mut state = GuestState::at(0x1000);
+        state.registers[GuestState::RSP] = stack;
+        state.registers[GuestState::RCX] = registers[0];
+        state.registers[GuestState::RDX] = registers[1];
+        state.registers[GuestState::R8] = registers[2];
+        state.registers[GuestState::R9] = registers[3];
+        handler.call_with_memory(0, &mut state, loaded)?;
+        Ok(state.rax())
+    }
+
+    #[test]
+    fn crt_number_hook_returns_the_double_in_xmm0_and_writes_endptr() {
+        let mut memory = Bytes(vec![0_u8; 0x100]);
+        memory.0[0x10..0x15].copy_from_slice(b"3.5#\0");
+        let mut handler = GdkImport {
+            module: "api-ms-win-crt-convert-l1-1-0.dll".to_owned(),
+            function: "strtod".to_owned(),
+            gdk: Arc::new(Mutex::new(gdk())),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        let mut state = GuestState::at(0x1000);
+        state.registers[GuestState::RCX] = 0x10;
+        state.registers[GuestState::RDX] = 0x40;
+        handler
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("strtod");
+        assert_eq!(state.xmm[0] as u64, 3.5_f64.to_bits());
+        assert_eq!(
+            u64::from_le_bytes(memory.0[0x40..0x48].try_into().expect("endptr")),
+            0x13
+        );
+        // strtof rounds into the low 32 bits of XMM0 and takes an end pointer too.
+        memory.0[0x10..0x17].copy_from_slice(b"312.5#\0");
+        memory.0[0x40..0x48].fill(0);
+        handler.function = "strtof".to_owned();
+        handler
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("strtof");
+        assert_eq!(state.xmm[0] as u32, 312.5_f32.to_bits());
+        assert_eq!(
+            u64::from_le_bytes(memory.0[0x40..0x48].try_into().expect("endptr")),
+            0x15
+        );
+        // atof takes one argument and leaves the old end-pointer slot alone.
+        memory.0[0x40..0x48].fill(0xaa);
+        handler.function = "atof".to_owned();
+        handler
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("atof");
+        assert_eq!(state.xmm[0] as u64, 312.5_f64.to_bits());
+        assert_eq!(memory.0[0x40..0x48], [0xaa; 8]);
+    }
+
+    #[test]
+    fn vectored_handlers_dispatch_raised_exceptions_and_the_context_controls_resume() {
+        let _guard = crate::loader::tests::SPACE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (path, mut bytes) = crate::loader::tests::write_fixture();
+        // .text + 0x10: Bink2Scarlett's filter: mov rdx,[rcx]; xor eax,eax;
+        // cmp dword [rdx], 0x406d1388; setne al; dec eax; ret.
+        bytes[0x210..0x221].copy_from_slice(&[
+            0x48, 0x8b, 0x11, 0x33, 0xc0, 0x81, 0x3a, 0x88, 0x13, 0x6d, 0x40, 0x0f, 0x95, 0xc0,
+            0xff, 0xc8, 0xc3,
+        ]);
+        // .text + 0x30: a handler that always continues searching: xor eax,eax; ret.
+        bytes[0x230..0x233].copy_from_slice(&[0x33, 0xc0, 0xc3]);
+        // .text + 0x50: mov rdx,[rcx+8]; mov rax, 0x1122334455667788; mov [rdx+0x78],rax;
+        // mov eax,-1; ret -- edits Context.Rax and returns EXCEPTION_CONTINUE_EXECUTION.
+        bytes[0x250..0x26b].copy_from_slice(&[
+            0x48, 0x8b, 0x51, 0x08, 0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            0x48, 0x89, 0x82, 0x78, 0x00, 0x00, 0x00, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3,
+        ]);
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let mut loaded = crate::loader::load_path(&path, crate::loader::LoadOptions::default())
+            .expect("load fixture");
+        let base = loaded.image_base;
+        let filter = base + 0x1010;
+        let search = base + 0x1030;
+        let patch = base + 0x1050;
+        let stack = loaded.allocate_stack(16).expect("stack");
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let mut handler = GdkImport {
+            module: "api-ms-win-core-errorhandling-l1-1-1.dll".to_owned(),
+            function: "AddVectoredExceptionHandler".to_owned(),
+            gdk: Arc::new(Mutex::new(gdk())),
+            runtime: Some(Arc::clone(&runtime)),
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        assert_eq!(
+            call_exception_export(
+                &mut handler,
+                "AddVectoredExceptionHandler",
+                [1, 0, 0, 0],
+                stack,
+                &mut loaded
+            )
+            .expect("null handler"),
+            0
+        );
+        let filter_handle = call_exception_export(
+            &mut handler,
+            "AddVectoredExceptionHandler",
+            [1, filter, 0, 0],
+            stack,
+            &mut loaded,
+        )
+        .expect("register filter");
+        assert_ne!(filter_handle, 0);
+        let search_handle = call_exception_export(
+            &mut handler,
+            "AddVectoredExceptionHandler",
+            [0, search, 0, 0],
+            stack,
+            &mut loaded,
+        )
+        .expect("register search");
+        assert_ne!(search_handle, 0);
+        assert_ne!(filter_handle, search_handle);
+
+        // The search handler runs first and returns CONTINUE_SEARCH; the filter continues the
+        // MSVC thread-name exception 0x406D1388 and the temporary record pages are released.
+        let before = loaded
+            .space
+            .with(|space| space.regions().len())
+            .expect("space");
+        assert_eq!(
+            call_exception_export(
+                &mut handler,
+                "RaiseException",
+                [0x406d_1388, 0, 0, 0],
+                stack,
+                &mut loaded
+            )
+            .expect("thread-name exception"),
+            0
+        );
+        assert_eq!(
+            loaded
+                .space
+                .with(|space| space.regions().len())
+                .expect("space"),
+            before,
+            "the exception record page is released"
+        );
+
+        // No handler continues an unknown code: the run stops with the code and the raising RIP.
+        let error = call_exception_export(
+            &mut handler,
+            "RaiseException",
+            [0x1234, 0, 0, 0],
+            stack,
+            &mut loaded,
+        )
+        .expect_err("unhandled exception");
+        let text = error.to_string();
+        assert!(
+            text.contains("unhandled guest exception 0x00001234"),
+            "{text}"
+        );
+        assert!(text.contains("raised at 0x1000"), "{text}");
+        assert!(text.contains("2 vectored handler(s) registered"), "{text}");
+        assert_eq!(
+            loaded
+                .space
+                .with(|space| space.regions().len())
+                .expect("space"),
+            before
+        );
+
+        // A First handler runs before the earlier ones. It edits Context.Rax; the other
+        // integer registers round-trip through the documented CONTEXT offsets and the edited
+        // register is visible to the raising guest after it resumes.
+        let patch_handle = call_exception_export(
+            &mut handler,
+            "AddVectoredExceptionHandler",
+            [1, patch, 0, 0],
+            stack,
+            &mut loaded,
+        )
+        .expect("register patch");
+        assert_ne!(patch_handle, 0);
+        let mut state = GuestState::at(0x1000);
+        state.registers[GuestState::RSP] = stack;
+        state.registers[GuestState::RCX] = 0x9999;
+        state.registers[GuestState::RAX] = 0xdead;
+        handler.function = "RaiseException".to_owned();
+        handler
+            .call_with_memory(0, &mut state, &mut loaded)
+            .expect("patched continuation");
+        assert_eq!(state.rax(), 0x1122_3344_5566_7788);
+        assert_eq!(state.registers[GuestState::RCX], 0x9999);
+        assert_eq!(state.registers[GuestState::RDX], 0);
+        assert_eq!(state.rip, 0x1000);
+        assert_eq!(state.rsp(), stack);
+
+        // A handle is removed once; an unknown handle and a removed handle both fail.
+        assert_eq!(
+            call_exception_export(
+                &mut handler,
+                "RemoveVectoredExceptionHandler",
+                [patch_handle, 0, 0, 0],
+                stack,
+                &mut loaded
+            )
+            .expect("remove patch"),
+            1
+        );
+        assert_eq!(
+            call_exception_export(
+                &mut handler,
+                "RemoveVectoredExceptionHandler",
+                [patch_handle, 0, 0, 0],
+                stack,
+                &mut loaded
+            )
+            .expect("remove patch again"),
+            0
+        );
+        assert_eq!(
+            call_exception_export(
+                &mut handler,
+                "RemoveVectoredExceptionHandler",
+                [filter_handle, 0, 0, 0],
+                stack,
+                &mut loaded
+            )
+            .expect("remove filter"),
+            1
+        );
+        assert_eq!(
+            call_exception_export(
+                &mut handler,
+                "RemoveVectoredExceptionHandler",
+                [search_handle, 0, 0, 0],
+                stack,
+                &mut loaded
+            )
+            .expect("remove search"),
+            1
+        );
+        let error = call_exception_export(
+            &mut handler,
+            "RaiseException",
+            [0x406d_1388, 0, 0, 0],
+            stack,
+            &mut loaded,
+        )
+        .expect_err("no handler is left");
+        assert!(
+            error
+                .to_string()
+                .contains("0 vectored handler(s) registered"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }
 
     #[test]

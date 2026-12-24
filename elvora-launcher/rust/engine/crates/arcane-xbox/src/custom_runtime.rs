@@ -11,8 +11,8 @@
 //!
 //! The manager is also the single owner of GDK physical-page sections and their 4 KiB frame
 //! numbers used by `XMemAllocatePhysicalPages`/`XMemFreePhysicalPages`. [`crate::gdk`] maps the
-//! guest-space backing for those sections and keeps guest `XMemMapPhysicalPages` unsupported
-//! rather than faking aliases with snapshots.
+//! guest-space backing for those sections and aliases the same shared pages into
+//! `XMemMapPhysicalPages` reservations; scatter maps and 2 MiB clusters remain unsupported.
 
 #[cfg(target_os = "macos")]
 use arcane_platform::gpu::{MetalBackend, MetalBuffer, MetalResourceStorage};
@@ -807,6 +807,21 @@ impl GpuPageManager {
             .iter()
             .map(GdkPhysicalSection::live_pages)
             .sum()
+    }
+
+    /// Whether `frame` is a live 64 KiB page in one of the GDK physical-page sections.
+    pub fn gdk_physical_frame_is_live(&self, frame: u64) -> bool {
+        self.gdk_physical_pages
+            .iter()
+            .any(|section| section.contains(frame))
+    }
+
+    /// First frame numbers of the GDK physical-page sections that still own live pages.
+    pub fn gdk_physical_first_frames(&self) -> Vec<u64> {
+        self.gdk_physical_pages
+            .iter()
+            .map(|section| section.first_frame)
+            .collect()
     }
 
     /// First frame a new GDK section may use without overlapping buddy pages. Buddy pages use

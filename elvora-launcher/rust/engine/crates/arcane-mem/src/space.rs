@@ -447,6 +447,113 @@ impl GuestSpace {
         Ok(region)
     }
 
+    /// Maps a page-aligned guest range from a shared file, so another guest range mapped from
+    /// the same file shares its physical pages. The range must lie in a writable mapped region.
+    pub fn map_shared_file(
+        &mut self,
+        start: u64,
+        len: u64,
+        file: &std::fs::File,
+        file_offset: u64,
+    ) -> Result<(), SpaceError> {
+        if len == 0 {
+            return Err(SpaceError::TooLarge);
+        }
+        self.check(start, len, Protection::ReadWrite)?;
+        let host = self.host_page;
+        if !start.is_multiple_of(host)
+            || !len.is_multiple_of(host)
+            || !file_offset.is_multiple_of(host)
+        {
+            return Err(SpaceError::TooLarge);
+        }
+        let end = start.checked_add(len).ok_or(SpaceError::TooLarge)?;
+        let offset = offset_of(self.base, start)?;
+        let len = usize::try_from(len).map_err(|_| SpaceError::TooLarge)?;
+        self.arena.map_shared_file(offset, len, file, file_offset)?;
+        if !self.lazy_pending.is_empty() {
+            let first = ((start - self.base) >> self.host_shift) as usize;
+            let last = ((end - 1 - self.base) >> self.host_shift) as usize;
+            clear_bits(&mut self.lazy_pending, first, last);
+        }
+        self.bump_epoch();
+        Ok(())
+    }
+
+    /// Commits zeroed host pages for a writable guest range inside a lazy reservation. This is
+    /// used when a native GPU resource aliases the range before the CPU touches it.
+    pub fn commit_lazy_range(&mut self, address: u64, len: u64) -> Result<(), SpaceError> {
+        if len == 0 {
+            return Err(SpaceError::TooLarge);
+        }
+        self.check(address, len, Protection::ReadWrite)?;
+        self.materialize_lazy(address, len)
+    }
+
+    /// Returns the host address of a fully mapped, writable, host-page-aligned guest range. A
+    /// lazy page that was never materialized or was detached from its shared file is refused, so
+    /// a caller cannot hand Metal a pointer to an uncommitted zero page. Callers must keep the
+    /// mapping alive while a native GPU object uses the pointer.
+    pub fn host_pointer(&self, address: u64, len: u64) -> Result<*mut u8, SpaceError> {
+        if len == 0 {
+            return Err(SpaceError::TooLarge);
+        }
+        self.check(address, len, Protection::ReadWrite)?;
+        let host = self.host_page;
+        if !(address - self.base).is_multiple_of(host) || !len.is_multiple_of(host) {
+            return Err(SpaceError::TooLarge);
+        }
+        let offset = offset_of(self.base, address)?;
+        let len = usize::try_from(len).map_err(|_| SpaceError::TooLarge)?;
+        if !self.lazy_pending.is_empty() {
+            let first = offset >> self.host_shift;
+            let last = (offset + len - 1) >> self.host_shift;
+            if any_bit(&self.lazy_pending, first, last) {
+                return Err(SpaceError::NotReadable);
+            }
+        }
+        self.arena.host_pointer(offset, len).map_err(Into::into)
+    }
+
+    /// Detaches a page-aligned range from its shared file and leaves it uncommitted inside its
+    /// lazy region. A later access faults in fresh zero pages.
+    pub fn decommit_physical_range(&mut self, start: u64, len: u64) -> Result<(), SpaceError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(len).ok_or(SpaceError::TooLarge)?;
+        let Some(region) = self.region_at(start).cloned() else {
+            return Err(SpaceError::NoRegion);
+        };
+        if !region.lazy || start < region.start || end > region.end() {
+            return Err(SpaceError::NoRegion);
+        }
+        self.check(start, len, Protection::Read)?;
+        let host = self.host_page;
+        if !start.is_multiple_of(host) || !len.is_multiple_of(host) {
+            return Err(SpaceError::TooLarge);
+        }
+        let offset = offset_of(self.base, start)?;
+        let len = usize::try_from(len).map_err(|_| SpaceError::TooLarge)?;
+        self.arena.decommit(offset, len)?;
+        if self.lazy_pending.is_empty() {
+            let pages =
+                usize::try_from(self.len >> self.host_shift).map_err(|_| SpaceError::TooLarge)?;
+            let words = pages.div_ceil(64);
+            let mut bits = Vec::new();
+            bits.try_reserve_exact(words)
+                .map_err(|_| SpaceError::OutOfMemory)?;
+            bits.resize(words, 0_u64);
+            self.lazy_pending = bits;
+        }
+        let first = ((start - self.base) >> self.host_shift) as usize;
+        let last = ((end - 1 - self.base) >> self.host_shift) as usize;
+        set_bits(&mut self.lazy_pending, first, last);
+        self.recompute_lazy_bounds();
+        self.bump_epoch();
+        Ok(())
+    }
+
     /// Unmaps the region that starts at `start` and returns its pages to the allocator.
     pub fn unmap(&mut self, start: u64) -> Result<Region, SpaceError> {
         let index = self
@@ -1019,6 +1126,13 @@ impl SharedSpace {
         self.with(|space| space.epoch_handle()).ok()
     }
 
+    /// Host address for a fully mapped writable guest range, if every page is backed.
+    pub fn host_pointer(&self, address: u64, len: u64) -> Option<*mut u8> {
+        self.with(|space| space.host_pointer(address, len).ok())
+            .ok()
+            .flatten()
+    }
+
     /// Runs `body` with the space locked. A poisoned lock is a fatal engine bug, so it is
     /// reported as an I/O error rather than silently ignored.
     pub fn with<R>(&self, body: impl FnOnce(&mut GuestSpace) -> R) -> io::Result<R> {
@@ -1038,6 +1152,37 @@ mod tests {
 
     fn space() -> GuestSpace {
         GuestSpace::reserve(BASE, 0x4_0000).expect("reserve")
+    }
+
+    #[test]
+    fn commit_lazy_range_materializes_zeroed_host_pages() {
+        let mut space = space();
+        let host = space.host_page_size() as u64;
+        let region = space
+            .allocate_lazy(
+                host * 2,
+                host,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "lazy commit test",
+            )
+            .expect("allocate lazy");
+        assert!(
+            space.host_pointer(region.start, host).is_err(),
+            "uncommitted lazy pages must not yield a host pointer"
+        );
+        space
+            .commit_lazy_range(region.start, host)
+            .expect("commit lazy range");
+        let pointer = space
+            .host_pointer(region.start, host)
+            .expect("materialized pointer");
+        let bytes = unsafe { std::slice::from_raw_parts(pointer, host as usize) };
+        assert!(bytes.iter().all(|byte| *byte == 0));
+        assert!(
+            space.host_pointer(region.start + host, host).is_err(),
+            "only the requested lazy pages are materialized"
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ that GTA VI runs.
 > not to playability. See `docs/gta6-runtime-status.md` for the current staged evidence.
 >
 > **Update (2026-12-01):** the loaded runtime path now uses one `GuestSpace` for image, TLS,
-> thread stacks and an 8 MiB GDK heap. `XMemVirtualAlloc` returns guest-dereferenceable addresses,
+> thread stacks and a lazily reserved GDK heap. `XMemVirtualAlloc` returns guest-dereferenceable addresses,
 > the GDK heap has a coalescing free list with zeroing and reuse, and `GuestSpace` exposes
 > fragmentation/diagnostic counters. The full decision is in
 > [`elvora-memory-review.md`](elvora-memory-review.md). The `mapper` above remains the legacy

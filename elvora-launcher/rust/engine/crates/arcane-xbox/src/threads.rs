@@ -68,7 +68,7 @@ impl ThreadSpec {
             entry,
             stack_pages: DEFAULT_STACK_PAGES,
             priority: 0,
-            instruction_limit: 10_000_000,
+            instruction_limit: u64::MAX,
         }
     }
 }
@@ -185,6 +185,7 @@ impl Memory for ThreadMemory {
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
         let length = bytes.len();
+        crate::loader::watch_write(address, bytes);
         self.0
             .with(|space| {
                 space.write(address, bytes).map_err(|_| CpuError::Memory {

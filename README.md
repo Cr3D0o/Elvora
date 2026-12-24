@@ -41,7 +41,7 @@ no VIctory code. (`VX` remains the internal code prefix and persisted key for th
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | 🏎 | **[Elvora: Open Road](#elvora-open-road)**, built in | An original native Rust title: a procedural neon city, arcade car physics, 12 beacons, HUD and minimap, all drawn by its own renderer, bitmap font and PNG writer. No third-party game assets or engines. It is first in the library and launches natively with Play, as Elvora's own built-in showcase instead of the external GTA VI / Americas path. |
 | ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. ARCANE has its own tested Metal window presenter and frame path for its own frames, but the current PlayStation play path still uses the relinker/MoltenVK bundle. |
-| 🎮 | **ARCANE · Xbox**, native Rust session launcher | The custom built Rust Xbox launcher. Play starts `arcane xbox-start <title> --execute 1000000 --session`, resumes guest state in 1,000,000-instruction slices and stops on request. A bounded `arcane xbox-start` check reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` and 0 frames. Elvora's launch exception permits this native session while compatibility is partial and no frame is presented; it does not claim playability. VORTEX/VIctory is retired from Xbox Play. |
+| 🎮 | **ARCANE · Xbox**, native Rust session launcher | The custom built Rust Xbox launcher. Play starts `arcane xbox-start <title> --execute 1000000 --session --window`, resumes guest state in 1,000,000-instruction slices, stops on request and shows the latest `PresentX` frame in a Metal window (older unconsumed frames may be dropped). A bounded `arcane xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. Elvora's launch exception permits this native session while compatibility is partial and the title may present no frame; it does not claim playability. VORTEX/VIctory is retired from Xbox Play. |
 | ✨ | **ASTRIX Vision**, Rust frame generation | A native Rust Metal engine (`elvora-astrix`) owns the optical-flow and interpolation shaders, bounded texture pool, frame scheduling, GPU timing and scene/duplicate analysis. The Swift `AstrixVision` target keeps only the ScreenCaptureKit capture source and the Metal preview/controller UI. It is opt-in and off by default because it needs Screen Recording permission. |
 
 Everything in the launcher, Elvora: Open Road, ARCANE and the Xbox session path is native: no
@@ -49,7 +49,10 @@ Electron, no bundled Windows runtime and no external Xbox process. ARCANE has a 
 Metal-backed D3D12.X device, real buffer/texture resources,
 real DIRECT/COMPUTE/COPY command queues and genuine `MTLSharedEvent`-backed fences; the app-level
 queue probe submits completed Metal command buffers and a verified blit fill, and the fence probe
-waits on a real guest event after Metal completion. A real Metal window presenter (`arcane gpu-present`) presents synthetic test frames, and `arcane run <elf> --present` presents the runtime's software bring-up frames; command lists, guest-rendered game frames and gameplay remain unimplemented, so no game frame is claimed.
+waits on a real guest event after Metal completion. A real Metal window presenter (`arcane gpu-present`) presents synthetic test frames, `arcane run <elf> --present` presents the runtime's
+software bring-up frames, and `arcane xbox-start --window` shows the latest `PresentX` frame in a
+Metal window. General guest command-list lowering, title-produced game frames and gameplay remain
+unimplemented, so no complete game frame is claimed.
 
 ## Current status
 
@@ -57,8 +60,8 @@ waits on a real guest event after Metal completion. A real Metal window presente
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | Built-in title | **Playable.** **Elvora: Open Road** ships inside `Elvora.app` as a native Rust app bundle and works with no game files, Wine or VIctory. |
-| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; command lists, general RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
-| ARCANE Xbox session | **Native Rust launcher, early.** Play starts `arcane xbox-start <title> --execute 1000000 --session`; the launcher owns start, streaming status, stop and quit. Elvora's native launch exception allows Play while compatibility is partial and no frame is presented, so the session reports its exact stop instead of failing to launch. A separate bounded `xbox-start` check reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. VORTEX/VIctory is retired from Play; legacy VORTEX data stays for performance evidence only. |
+| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; general command-list draw lowering, GFX10 shader translation, general RDNA decoding, parts of AVX-256 arithmetic and the full GDK surface are not implemented. |
+| ARCANE Xbox session | **Native Rust launcher, early.** Play starts `arcane xbox-start <title> --execute 1000000 --session --window`; the launcher owns start, streaming status, stop and quit, and the engine shows the latest `PresentX` frame in a Metal window. Elvora's native launch exception allows Play while compatibility is partial and the title may present no frame, so the session reports its exact stop instead of failing to launch. A separate bounded `xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. VORTEX/VIctory is retired from Play; legacy VORTEX data stays for performance evidence only. |
 | ASTRIX Vision | **Rust engine, opt-in.** `elvora-astrix` compiles the Metal kernels and runs the bounded frame-generation pipeline in Rust; its Swift host only captures a real game window and presents the returned textures. Off by default; no synthetic frames when capture is absent. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
@@ -70,7 +73,7 @@ PlayStation unlock/play path. Performance work is tracked in
 [docs/performance-lab.md](docs/performance-lab.md); this build has no measured GTA VI A/B run.
 Elvora: Open Road is now the built-in showcase instead of the external GTA VI / Americas
 path. User-supplied Xbox dumps are detected read-only and launched with the native Rust ARCANE
-session; no frame or full compatibility is claimed yet.
+session; no complete game frame or full compatibility is claimed yet.
 
 ## Install
 
@@ -105,17 +108,20 @@ cargo run --release -p elvora-openroad -- --headless 120 --seed 7 --dump /tmp/op
 ## Xbox Play (ARCANE session)
 
 Xbox Play uses the custom built Rust ARCANE launcher. It needs no Wine, VIctory checkout or
-environment variable. `Play in ARCANE` starts `arcane xbox-start <title> --execute 1000000 --session`;
-the launcher streams status, sends `stop` on standard input to end a session (standard-input EOF
-also ends it), and cancels the child when Elvora quits. It waits up to 15 seconds for the current
-slice's exact stop report before terminating the child. The session executes the mapped title in resumable instruction slices and
-prints the exact compatibility report. A separate bounded check (`xbox-start` without `--session`)
-stays available in the Xbox panel as a short diagnostic.
+environment variable. `Play in ARCANE` starts
+`arcane xbox-start <title> --execute 1000000 --session --window`; the launcher streams status,
+sends `stop` on standard input to end a session (standard-input EOF also ends it), and cancels the
+child when Elvora quits. It waits up to 15 seconds for the current slice's exact stop report before
+terminating the child. The session executes the mapped title in resumable instruction slices and
+prints the exact compatibility report. The Metal window opens at 1280x720 and shows the latest
+frame the title presents through `PresentX`, resizing its source textures to the frame; older
+unconsumed frames may be dropped and are counted. A separate bounded check (`xbox-start` without
+`--session`) stays headless by default and available in the Xbox panel as a short diagnostic.
 
 Elvora has one explicit native launch exception for this path
 (`ArcanePlay.allowsNativeLaunchWithoutFullCompatibility`): Play is allowed while compatibility is
-partial and no frame is presented. The exception never changes the compatibility report;
-`Report.isPlayable` stays strict, and no gameplay, frame or full boot is claimed. VORTEX/VIctory is
+partial and the title may present no frame. The exception never changes the compatibility report;
+`Report.isPlayable` stays strict, and no gameplay, complete game frame or full boot is claimed. VORTEX/VIctory is
 retired as an Xbox launcher; the legacy VORTEX crates and stored performance data are kept only
 for evidence. The title is rewritten only where clean-room Rust code exists; the proprietary GTA VI
 executable is never modified or reproduced, and unsupported code or imports stop with an exact
@@ -168,7 +174,7 @@ cargo run -q -p arcane -- xbox <dump-folder-or-image>
 cargo run -q -p arcane -- xbox-map <dump> [--execute <n>]
 cargo run -q -p arcane -- xbox-load <dump> [--execute <n>]
 cargo run -q -p arcane -- xbox-stages <dump-folder-or-image>
-cargo run -q -p arcane -- xbox-start <dump-folder-or-image> [--execute <n>] [--session]
+cargo run -q -p arcane -- xbox-start <dump-folder-or-image> [--execute <n>] [--session] [--window]
 cargo run -q -p arcane -- run <elf> [--root <game-root>] [--frames <n>]
 ```
 
@@ -182,7 +188,7 @@ Implemented and tested:
 - TLS: callbacks run in order before entry with `DLL_PROCESS_ATTACH`; the main thread and `CreateThread` workers get their own TEB and zero-filled TLS block from the template.
 - CPU: CMOVcc, SETcc, SHLD/SHRD, BSWAP, a verified SSE/SSE2 subset (`movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`), string operations with REP/REPE/REPNE and DF, `CPUID`, `RDTSC`, and the earlier interpreter subset.
 
-Not implemented yet: command-list execution, general RDNA decoding, most AVX-256 arithmetic, SSE3+, x87, and connecting guest-rendered frames to the Metal presenter. The D3D12.X device, its Metal buffer/texture backend, DIRECT/COMPUTE/COPY command queues, `MTLSharedEvent`-backed fences and the window presenter are implemented. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
+Not implemented yet: general command-list draw lowering, GFX10 shader translation, general RDNA decoding, parts of AVX-256 arithmetic and SSE3+, x87, and a title-rendered game frame in the window. The D3D12.X device, its Metal buffer/texture backend, DIRECT/COMPUTE/COPY command queues, `MTLSharedEvent`-backed fences, the window presenter, command-list state recording and render-target clears, pipeline-state creation with native GFX10 stage decoding, and two-plane `PresentX` presentation are implemented. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
 
 ## Architecture
 
@@ -229,6 +235,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
 | [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | Historical VORTEX identity, the external VIctory comparison and performance evidence; VORTEX/VIctory is retired from Xbox Play |
 | [elvora-launcher/rust/titles/openroad/README.md](elvora-launcher/rust/titles/openroad/README.md) | Elvora: Open Road: controls, headless rendering, PNG output and the original Rust title layout |
+| [docs/releases/0.14.0-rc.1.md](docs/releases/0.14.0-rc.1.md) | 0.14.0-rc.1 release notes: two-plane PresentX frames, window delivery, command-list and pipeline-state recording, native GFX10 stage decoding, GPU residency policy and PS5 pthread attributes |
 | [docs/releases/0.13.0-rc.1.md](docs/releases/0.13.0-rc.1.md) | 0.13.0-rc.1 release notes: native ARCANE Xbox Play only, logical frame clock and fatal worker wake-up, clean-room PS5 path and canary page, and Xbox memory benchmarks |
 | [docs/releases/0.12.0-rc.1.md](docs/releases/0.12.0-rc.1.md) | 0.12.0-rc.1 release notes: expanded VORTEX Rust ownership, persisted prebuild store, VODKA-inspired slow report-window diagnostics, safe cache-layout fallback, and an Open Road Clippy/MSRV cleanup |
 | [docs/releases/0.11.0-rc.1.md](docs/releases/0.11.0-rc.1.md) | 0.11.0-rc.1 release notes: Rust backend and VORTEX crate migration, pure-Rust ATRAC9 theme songs, removal of the vendored VIctory tree and bridge, and ARCANE's Metal window presenter |

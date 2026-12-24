@@ -216,6 +216,65 @@ impl GuestArena {
         Ok(())
     }
 
+    /// Replaces a page-aligned range with a read-write `MAP_SHARED` mapping of `file`.
+    ///
+    /// Two mappings of the same file page share the same physical pages, so a write through one
+    /// guest address is visible through the other. The range is inside this arena's reservation;
+    /// the file must already be large enough for `file_offset + len`.
+    pub fn map_shared_file(
+        &mut self,
+        offset: usize,
+        len: usize,
+        file: &File,
+        file_offset: u64,
+    ) -> io::Result<()> {
+        self.check_range(offset, len)?;
+        let page = host_page_size();
+        if len == 0
+            || !offset.is_multiple_of(page)
+            || !len.is_multiple_of(page)
+            || !file_offset.is_multiple_of(page as u64)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared map range must be non-empty and page-aligned",
+            ));
+        }
+        let end = file_offset.checked_add(len as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "shared map offset overflows")
+        })?;
+        if file.metadata()?.len() < end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared backing file is shorter than the mapped range",
+            ));
+        }
+        let file_offset = i64::try_from(file_offset).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared map offset is too large",
+            )
+        })?;
+        // SAFETY: the target range is inside the reservation and page-aligned; MAP_FIXED
+        // replaces only pages this arena owns, and the file stays alive for the mapping.
+        let target = unsafe { self.base.as_ptr().add(offset) };
+        let result = unsafe {
+            libc::mmap(
+                target.cast::<libc::c_void>(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                file.as_raw_fd(),
+                file_offset as libc::off_t,
+            )
+        };
+        if result == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        self.record(offset, offset + len, Protection::ReadWrite);
+        Ok(())
+    }
+
     /// Removes commitment for a page-aligned range: the pages become `PROT_NONE` again.
     ///
     /// The range is replaced with a fresh anonymous reservation, which also discards its old
@@ -277,6 +336,26 @@ impl GuestArena {
         }
         self.committed = kept;
         Ok(())
+    }
+
+    /// Returns the host address of a committed, writable, page-aligned range. Callers must keep
+    /// the mapping alive and must not unmap or decommit the range while a native GPU object uses
+    /// this pointer.
+    pub fn host_pointer(&self, offset: usize, len: usize) -> io::Result<*mut u8> {
+        self.check_range(offset, len)?;
+        let page = host_page_size();
+        if len == 0 || !offset.is_multiple_of(page) || !len.is_multiple_of(page) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "host pointer range must be non-empty and page-aligned",
+            ));
+        }
+        if !self.covers(offset, offset + len, true) {
+            return Err(uncommitted());
+        }
+        // SAFETY: the range is inside the reservation and `covers` verified that every page in
+        // it is committed writable.
+        Ok(unsafe { self.base.as_ptr().add(offset) })
     }
 
     /// Reads a committed range. Fails instead of faulting when a page was never committed.

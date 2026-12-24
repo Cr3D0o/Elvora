@@ -26,6 +26,8 @@ use crate::custom_runtime::{GpuPageManager, PageError, DEFAULT_GPU_VA_BASE, GPU_
 #[cfg(target_os = "macos")]
 use crate::d3d12::{FenceRecord, MetalBuffer, ResourceRecord};
 use arcane_cpu::Memory;
+#[cfg(target_os = "macos")]
+use arcane_cpu::{CpuError, GuestState, HostCall, Interpreter};
 use arcane_mem::{Protection, RegionKind, SharedSpace};
 #[cfg(target_os = "macos")]
 use arcane_platform::gpu::MetalBackend;
@@ -34,7 +36,7 @@ use arcane_platform::residency::resolve_budget_bytes;
 use arcane_platform::residency::ResidencyPolicy;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::ThreadId;
@@ -62,11 +64,64 @@ fn trace_enabled() -> bool {
     std::env::var_os("ARCANE_TRACE").is_some()
 }
 
+// The GS/FS bases of the guest thread currently inside a GDK host call. A title allocation hook
+// runs as guest code on that same thread and needs its TEB through GS.
+#[cfg(target_os = "macos")]
+thread_local! {
+    static GUEST_THREAD_BASES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+// Answers a host-import stub token inside the nested hook interpreter. Descriptor-heap
+// callers pass zero so an unplaced heap falls back to runtime-owned memory; committed
+// resource leases pass a synthetic nonzero base so the title's bump allocator latches its
+// pool base instead of reallocating the pool on every resource.
+#[cfg(target_os = "macos")]
+struct HookStubHost {
+    rax: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl HostCall for HookStubHost {
+    fn call(&mut self, token: u64, state: &mut GuestState) -> Result<(), CpuError> {
+        if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+            eprintln!(
+                "[D3D12] XMem hook delegated to stub token=0x{token:x} rcx=0x{:x} rdx=0x{:x} -> rax=0x{:x}",
+                state.registers[GuestState::RCX],
+                state.registers[GuestState::RDX],
+                self.rax
+            );
+        }
+        state.registers[GuestState::RAX] = self.rax;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_current_guest_bases(gs: u64, fs: u64) {
+    GUEST_THREAD_BASES.with(|bases| bases.set((gs, fs)));
+}
+
+#[cfg(target_os = "macos")]
+fn current_guest_bases() -> (u64, u64) {
+    GUEST_THREAD_BASES.with(std::cell::Cell::get)
+}
+
 /// Conventional base for a detached GDK heap (the driver's `xbox-map` path). Loaded games use
 /// the heap the loader reserved inside their own guest space.
 pub const HEAP_GUEST_BASE: u64 = 0x7f00_0000_0000;
 /// GDK allocations are naturally 64 KiB aligned.
 pub const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
+/// `XMemVirtualAlloc` allocation-type bits used by the virtual-address placeholder path.
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+const MEM_RELEASE: u32 = 0x8000;
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+/// A placeholder is always 2 MiB aligned so a later reservation can use 2 MiB pages.
+const PLACEHOLDER_ALIGNMENT: u64 = 0x20_0000;
+/// `XMemVirtualAlloc` XMemFlags bit: the reservation accepts `XMemMapPhysicalPages` mappings.
+const XMEM_MAPPABLE: u64 = 0x20;
 /// Requests at or above this size are GPU virtual-address reservations, not ordinary heap
 /// allocations. The title asks for 16/24 GiB windows before device creation.
 const GPU_RESERVATION_THRESHOLD: u64 = 1024 * 1024 * 1024;
@@ -225,9 +280,10 @@ pub(crate) fn gameinput_argument_count(function: &str) -> Option<usize> {
 }
 
 /// The modules this layer answers for, in import-table spelling.
-pub const GDK_MODULES: [&str; 5] = [
+pub const GDK_MODULES: [&str; 6] = [
     "xgameruntime.dll",
     "xmem.dll",
+    "xg_xs.dll",
     "d3d12_xs.dll",
     "xcrdapi.dll",
     "kernel32.dll",
@@ -250,7 +306,9 @@ pub(crate) const DSTORAGE_METHODS: [&str; DSTORAGE_FACTORY_SLOT_COUNT] = {
     methods[1] = "AddRef";
     methods[2] = "Release";
     methods[4] = "OpenFile";
+    methods[5] = "CreateStatusArray";
     methods[DSTORAGE_STAGING_SLOT] = "SetStagingBufferSize";
+    methods[10] = "CreateQueue";
     methods
 };
 /// Separate token range for DirectStorage factory methods.
@@ -272,6 +330,91 @@ pub(crate) const DSTORAGE_FILE_METHODS: [&str; DSTORAGE_FILE_SLOT_COUNT] =
 
 pub(crate) fn dstorage_file_token(index: usize) -> u64 {
     DSTORAGE_FILE_TOKEN_BASE + (index as u64) * 0x10
+}
+
+/// Console DirectStorage queue and status-array objects have their own token ranges. Slots
+/// after the three `IUnknown` entries are numbered until the title's call sites identify
+/// their contracts.
+pub(crate) const DSTORAGE_EXTRA_SLOT_COUNT: usize = 32;
+pub(crate) const DSTORAGE_QUEUE_METHODS: [&str; DSTORAGE_EXTRA_SLOT_COUNT] = [
+    "DStorageQueueQueryInterface",
+    "DStorageQueueAddRef",
+    "DStorageQueueRelease",
+    "DStorageQueueEnqueueRequest",
+    "DStorageQueueEnqueueStatus",
+    "DStorageQueueEnqueueSignal",
+    "DStorageQueueSubmit",
+    "DStorageQueueCancelRequestsWithTag",
+    "DStorageQueueClose",
+    "DStorageQueueGetErrorEvent",
+    "DStorageQueueRetrieveErrorRecord",
+    "DStorageQueueQuery",
+    "DStorageQueueEnqueueSetEvent",
+    "DStorageQueueSlot13",
+    "DStorageQueueSlot14",
+    "DStorageQueueSlot15",
+    "DStorageQueueSlot16",
+    "DStorageQueueSlot17",
+    "DStorageQueueSlot18",
+    "DStorageQueueSlot19",
+    "DStorageQueueSlot20",
+    "DStorageQueueSlot21",
+    "DStorageQueueSlot22",
+    "DStorageQueueSlot23",
+    "DStorageQueueSlot24",
+    "DStorageQueueSlot25",
+    "DStorageQueueSlot26",
+    "DStorageQueueSlot27",
+    "DStorageQueueSlot28",
+    "DStorageQueueSlot29",
+    "DStorageQueueSlot30",
+    "DStorageQueueSlot31",
+];
+pub(crate) const DSTORAGE_STATUS_METHODS: [&str; DSTORAGE_EXTRA_SLOT_COUNT] = [
+    "DStorageStatusQueryInterface",
+    "DStorageStatusAddRef",
+    "DStorageStatusRelease",
+    "DStorageStatusIsComplete",
+    "DStorageStatusGetHResult",
+    "DStorageStatusSlot5",
+    "DStorageStatusSlot6",
+    "DStorageStatusSlot7",
+    "DStorageStatusSlot8",
+    "DStorageStatusSlot9",
+    "DStorageStatusSlot10",
+    "DStorageStatusSlot11",
+    "DStorageStatusSlot12",
+    "DStorageStatusSlot13",
+    "DStorageStatusSlot14",
+    "DStorageStatusSlot15",
+    "DStorageStatusSlot16",
+    "DStorageStatusSlot17",
+    "DStorageStatusSlot18",
+    "DStorageStatusSlot19",
+    "DStorageStatusSlot20",
+    "DStorageStatusSlot21",
+    "DStorageStatusSlot22",
+    "DStorageStatusSlot23",
+    "DStorageStatusSlot24",
+    "DStorageStatusSlot25",
+    "DStorageStatusSlot26",
+    "DStorageStatusSlot27",
+    "DStorageStatusSlot28",
+    "DStorageStatusSlot29",
+    "DStorageStatusSlot30",
+    "DStorageStatusSlot31",
+];
+/// These two ranges sit above every earlier object family; using `DSTORAGE_FILE_TOKEN_BASE`
+/// here would overlap the D3D12 device and resource token ranges.
+pub(crate) const DSTORAGE_QUEUE_TOKEN_BASE: u64 = XG_TEXTURE_COMPUTER_TOKEN_BASE + 0x10_000;
+pub(crate) const DSTORAGE_STATUS_TOKEN_BASE: u64 = DSTORAGE_QUEUE_TOKEN_BASE + 0x10_000;
+
+pub(crate) fn dstorage_queue_token(index: usize) -> u64 {
+    DSTORAGE_QUEUE_TOKEN_BASE + (index as u64) * 0x10
+}
+
+pub(crate) fn dstorage_status_token(index: usize) -> u64 {
+    DSTORAGE_STATUS_TOKEN_BASE + (index as u64) * 0x10
 }
 
 pub(crate) fn dstorage_token(index: usize) -> u64 {
@@ -333,6 +476,78 @@ pub(crate) fn d3d12_command_list_slot(token: u64) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// Bytes at the front of every guest command-list object that belong to the console
+/// `ID3D12GraphicsCommandListX` layout the title reads and writes directly: the vtable pointer
+/// at +0x00, device bits at +0x08, the reference count at +0x0c, the list kind at +0x10, the
+/// put pointer at +0x18 and the plain, draw, API and unbiased-API write limits at
+/// +0x20..+0x40, followed by the title's inline state scratch. The title's encoder writes a
+/// packet into the list only while the put pointer is below a limit (it checks +0x28 and
+/// +0x30) and calls the matching vtable method otherwise; it also reads and writes its
+/// pipeline shadow at +0x544/+0x548. The runtime keeps the put pointer and every limit zero,
+/// so every command takes the vtable path, and starts the token table after this region so
+/// those scratch writes cannot reach it.
+pub(crate) const COMMAND_LIST_CONSOLE_LAYOUT_BYTES: u64 = 0x960;
+
+/// Bytes at the front of the guest device object that the title's inlined code reads: the
+/// object header (vtable pointer at +0x00, device bits at +0x08, reference count at +0x0c), a
+/// null constant-buffer GPU address at +0x10 (zero: none), and the out-of-line block at +0x18
+/// whose first byte, when non-zero, makes the title call device methods through the vtable
+/// instead of inlining them. The token table starts after this region.
+pub(crate) const DEVICE_CONSOLE_LAYOUT_BYTES: u64 = 0x60;
+
+/// Bytes at the front of the guest command-queue object that the title reads directly: the
+/// object header, the queue kind at +0x10, then the queue description words (kind at +0x14,
+/// priority at +0x18, flags at +0x1c, node mask at +0x20). The token table starts after this
+/// region.
+pub(crate) const QUEUE_CONSOLE_LAYOUT_BYTES: u64 = 0x40;
+
+/// Guest descriptor-heap objects use their own token range, separate from the device and every
+/// other D3D12 object family.
+pub(crate) const D3D12_DESCRIPTOR_HEAP_TOKEN_BASE: u64 = D3D12_COMMAND_LIST_TOKEN_BASE + 0x10_000;
+
+pub(crate) fn d3d12_descriptor_heap_token(index: usize) -> u64 {
+    D3D12_DESCRIPTOR_HEAP_TOKEN_BASE + (index as u64) * 0x10
+}
+
+/// Guest `ID3D12RootSignature` and `ID3DBlob` objects each use their own token range.
+pub(crate) const D3D12_ROOT_SIGNATURE_TOKEN_BASE: u64 = D3D12_DESCRIPTOR_HEAP_TOKEN_BASE + 0x10_000;
+pub(crate) const D3D12_BLOB_TOKEN_BASE: u64 = D3D12_ROOT_SIGNATURE_TOKEN_BASE + 0x10_000;
+pub(crate) const D3D12_PIPELINE_STATE_TOKEN_BASE: u64 = D3D12_BLOB_TOKEN_BASE + 0x10_000;
+pub(crate) const D3D12_COMMAND_SIGNATURE_TOKEN_BASE: u64 =
+    D3D12_PIPELINE_STATE_TOKEN_BASE + 0x10_000;
+
+pub(crate) fn d3d12_root_signature_token(index: usize) -> u64 {
+    D3D12_ROOT_SIGNATURE_TOKEN_BASE + (index as u64) * 0x10
+}
+
+pub(crate) fn d3d12_blob_token(index: usize) -> u64 {
+    D3D12_BLOB_TOKEN_BASE + (index as u64) * 0x10
+}
+
+pub(crate) fn d3d12_pipeline_state_token(index: usize) -> u64 {
+    D3D12_PIPELINE_STATE_TOKEN_BASE + (index as u64) * 0x10
+}
+
+pub(crate) fn d3d12_command_signature_token(index: usize) -> u64 {
+    D3D12_COMMAND_SIGNATURE_TOKEN_BASE + (index as u64) * 0x10
+}
+
+/// Console `XGTextureComputer` objects use their own token range.
+pub(crate) const XG_TEXTURE_COMPUTER_TOKEN_BASE: u64 =
+    D3D12_COMMAND_SIGNATURE_TOKEN_BASE + 0x10_000;
+
+pub(crate) fn xg_texture_computer_token(index: usize) -> u64 {
+    XG_TEXTURE_COMPUTER_TOKEN_BASE + (index as u64) * 0x10
+}
+
+/// Guest `ID3D12QueryHeap` objects use their own token range, above the DirectStorage queue and
+/// status ranges that already follow `XG_TEXTURE_COMPUTER_TOKEN_BASE`.
+pub(crate) const D3D12_QUERY_HEAP_TOKEN_BASE: u64 = DSTORAGE_STATUS_TOKEN_BASE + 0x10_000;
+
+pub(crate) fn d3d12_query_heap_token(index: usize) -> u64 {
+    D3D12_QUERY_HEAP_TOKEN_BASE + (index as u64) * 0x10
+}
+
 /// Resolves a command-queue vtable token back to its slot for the shared unsupported fallback.
 pub(crate) fn d3d12_queue_slot(token: u64) -> usize {
     usize::try_from(token.saturating_sub(D3D12_QUEUE_TOKEN_BASE) / 0x10).unwrap_or(usize::MAX)
@@ -346,13 +561,44 @@ pub(crate) fn d3d12_argument_count(function: &str) -> Option<usize> {
         .or_else(|| crate::d3d12::fence_argument_count(function))
         .or_else(|| crate::d3d12::allocator_argument_count(function))
         .or_else(|| crate::d3d12::command_list_argument_count(function))
+        .or_else(|| crate::d3d12::descriptor_heap_argument_count(function))
+        .or_else(|| crate::d3d12::root_signature_argument_count(function))
+        .or_else(|| crate::d3d12::query_heap_argument_count(function))
+        .or_else(|| crate::d3d12::blob_argument_count(function))
+        .or_else(|| crate::d3d12::pipeline_state_argument_count(function))
+        .or_else(|| crate::d3d12::command_signature_argument_count(function))
+        .or_else(|| (function == "D3D12SerializeVersionedRootSignature").then_some(3))
 }
 
 /// Argument counts for the DirectStorage methods this layer handles, including `this`.
 pub(crate) fn dstorage_argument_count(function: &str) -> Option<usize> {
+    if function.starts_with("DStorageQueue") || function.starts_with("DStorageStatus") {
+        return Some(match function {
+            "DStorageQueueQueryInterface" | "DStorageStatusQueryInterface" => 3,
+            "DStorageQueueAddRef"
+            | "DStorageQueueRelease"
+            | "DStorageStatusAddRef"
+            | "DStorageStatusRelease"
+            | "DStorageQueueSubmit"
+            | "DStorageQueueClose"
+            | "DStorageQueueGetErrorEvent" => 1,
+            "DStorageQueueEnqueueRequest"
+            | "DStorageQueueRetrieveErrorRecord"
+            | "DStorageQueueQuery"
+            | "DStorageQueueEnqueueSetEvent"
+            | "DStorageStatusIsComplete"
+            | "DStorageStatusGetHResult" => 2,
+            "DStorageQueueEnqueueStatus"
+            | "DStorageQueueEnqueueSignal"
+            | "DStorageQueueCancelRequestsWithTag" => 3,
+            _ => 8,
+        });
+    }
     Some(match function {
         "DStorageGetFactory" => 2,
         "OpenFile" => 4,
+        "CreateStatusArray" => 5,
+        "CreateQueue" => 4,
         "QueryInterface" => 3,
         "AddRef" | "Release" => 1,
         "Close" | "GetHandle" => 1,
@@ -464,6 +710,15 @@ pub struct HeapStats {
     pub free_fragments: u64,
 }
 
+/// One shared backing file for an `XMemAllocatePhysicalPages` section. The file is mapped into
+/// both the section's guest backing and any `XMemMapPhysicalPages` target, so both addresses
+/// share the same physical pages.
+struct PhysicalBacking {
+    first_frame: u64,
+    pages: u64,
+    file: std::fs::File,
+}
+
 /// A contiguous free range inside the GDK heap, measured from its base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FreeRun {
@@ -546,7 +801,7 @@ impl CrtArena {
 }
 
 /// The CRT heap. It is deliberately separate from `XMemVirtualAlloc`: CRT small-object
-/// allocations must not consume the GDK heap's 64 KiB granularity or its bounded 8 MiB budget.
+/// allocations must not consume the GDK heap's 64 KiB granularity or its bounded budget.
 #[derive(Default)]
 struct CrtHeap {
     arenas: Vec<CrtArena>,
@@ -665,6 +920,14 @@ pub(crate) struct DStorageFile {
     refs: u32,
 }
 
+/// Host state for one DirectStorage status array created by factory slot 5.
+pub(crate) struct DStorageStatusArray {
+    refs: u32,
+    capacity: u32,
+    completed: Vec<bool>,
+    results: Vec<u32>,
+}
+
 /// A real read-only Win32 file handle. Guest-visible handle values are opaque tokens into this
 /// table; no host file descriptor is ever exposed to the guest.
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
@@ -713,6 +976,62 @@ impl fmt::Display for GdkError {
 
 impl std::error::Error for GdkError {}
 
+/// One RGBA8 frame produced by a successful `PresentX`. The pixels are the output of the real
+/// Metal presentation pass; they are handed to the window presenter on the main thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XboxPresentedFrame {
+    pub sequence: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Latest-frame mail slot shared by `PresentX` (possibly called by a guest worker thread) and
+/// the main-thread window presenter. A new frame replaces an unconsumed older frame; only the
+/// latest frame is kept so a slow window never builds an unbounded queue.
+#[derive(Default)]
+pub struct XboxFrameSink {
+    latest: std::sync::Mutex<Option<XboxPresentedFrame>>,
+    published: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl XboxFrameSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn publish(&self, frame: XboxPresentedFrame) {
+        self.published
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.latest.lock() {
+            Ok(mut latest) => {
+                if latest.is_some() {
+                    self.dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                *latest = Some(frame);
+            }
+            Err(_) => {
+                self.dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn take_latest(&self) -> Option<XboxPresentedFrame> {
+        self.latest.lock().ok().and_then(|mut latest| latest.take())
+    }
+
+    pub fn published(&self) -> u64 {
+        self.published.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// The GDK host layer: runtime state, a bounded heap and a call log.
 pub struct Gdk {
     heap_base: u64,
@@ -739,6 +1058,9 @@ pub struct Gdk {
     tls_atexit: Vec<u64>,
     thread_locale: u32,
     image_base: u64,
+    /// Guest address range `(base, size)` of every loaded image. `RtlPcToFileHeader` uses these
+    /// to find the image that owns a code address.
+    image_ranges: Vec<(u64, u64)>,
     modules: Vec<(String, u64)>,
     dynamic_requests: Vec<(String, String)>,
     /// Dynamic exports with a registered host-call token. `GetProcAddress` returns only these
@@ -774,6 +1096,12 @@ pub struct Gdk {
     space: Option<Arc<SharedSpace>>,
     /// GPU-scale reservations made directly in the guest space, keyed by their guest base.
     virtual_allocations: Vec<(u64, u64)>,
+    /// Unreplaced pieces of `MEM_RESERVE_PLACEHOLDER` reservations, by guest base and length.
+    placeholders: Vec<(u64, u64)>,
+    /// Replaced reservations created with `XMEM_MAPPABLE`, by guest base and length.
+    mappable_windows: Vec<(u64, u64)>,
+    /// Shared backing files for live GDK physical-page sections.
+    physical_backings: Vec<PhysicalBacking>,
     /// Single owner of GPU pages, GDK physical-page sections and their 4 KiB frame numbers.
     gpu_pages: GpuPageManager,
     /// Window classes registered through the ANSI/Unicode `RegisterClassEx` pair. The guest
@@ -813,6 +1141,18 @@ pub struct Gdk {
     dstorage_staging: Option<Vec<u8>>,
     /// Guest `IDStorageFileX` objects opened from real files beneath the package root.
     dstorage_files: HashMap<u64, DStorageFile>,
+    /// Guest DirectStorage queue objects created by factory slot 10, keyed by guest address.
+    /// The entry stores the COM reference count; no GPU/IO work is submitted yet.
+    dstorage_queues: HashMap<u64, u32>,
+    /// Guest DirectStorage status-array objects created by factory slot 5.
+    dstorage_status_arrays: HashMap<u64, DStorageStatusArray>,
+    free_dstorage_queue_objects: Vec<u64>,
+    free_dstorage_status_objects: Vec<u64>,
+    dstorage_request_count: u64,
+    dstorage_request_bytes: u64,
+    dstorage_request_failures: u64,
+    dstorage_last_error: Option<String>,
+    dstorage_queue_hresult: u32,
     /// The D3D12.X device object, its retained Metal backend and the last creation result. It is
     /// absent only before `xbox_start` installs the Part 1 backend.
     #[cfg(target_os = "macos")]
@@ -822,10 +1162,22 @@ pub struct Gdk {
     /// lets `SetEventOnCompletion` register a non-blocking notification from inside a GDK call.
     #[cfg(target_os = "macos")]
     guest_event_signal: Option<Arc<dyn GuestEventSink>>,
+    /// Optional latest-frame sink installed by `xbox-start --window`. `PresentX` publishes
+    /// frames here; the main thread owns the window and drains this slot.
+    #[cfg(target_os = "macos")]
+    frame_sink: Option<Arc<XboxFrameSink>>,
     /// Number of real fence completion handlers that actually signalled a guest event. The
     /// counter is shared with callbacks so diagnostics can read it without locking GDK.
     #[cfg(target_os = "macos")]
     fence_event_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Guest address of the title's exported `__XMemAllocationHooks__` data symbol, when the
+    /// main image publishes one. Descriptor heap memory uses its alloc routine.
+    #[cfg(target_os = "macos")]
+    xmem_allocation_hooks: Option<u64>,
+    /// Stub tokens the nested hook interpreter answers with zero, so a hook delegating to the
+    /// default XMem allocator falls back to runtime memory instead of entering a fake default.
+    #[cfg(target_os = "macos")]
+    xmem_hook_stub_tokens: Vec<u64>,
     /// Real read-only Win32 handles opened by the title's asset path.
     host_files: HashMap<u64, HostFile>,
     next_host_file_handle: u64,
@@ -902,6 +1254,7 @@ impl Gdk {
             tls_atexit: Vec::new(),
             thread_locale: 0,
             image_base: 0,
+            image_ranges: Vec::new(),
             modules: Vec::new(),
             dynamic_requests: Vec::new(),
             dynamic_exports: HashMap::new(),
@@ -921,6 +1274,9 @@ impl Gdk {
             virtual_memory_config: None,
             space: None,
             virtual_allocations: Vec::new(),
+            placeholders: Vec::new(),
+            mappable_windows: Vec::new(),
+            physical_backings: Vec::new(),
             gpu_pages: GpuPageManager::new(ResidencyPolicy::disabled(), DEFAULT_GPU_VA_BASE),
             window_classes: HashMap::new(),
             next_window_atom: 0x1000,
@@ -945,12 +1301,27 @@ impl Gdk {
             dstorage_refs: 0,
             dstorage_staging: None,
             dstorage_files: HashMap::new(),
+            dstorage_queues: HashMap::new(),
+            dstorage_status_arrays: HashMap::new(),
+            free_dstorage_queue_objects: Vec::new(),
+            free_dstorage_status_objects: Vec::new(),
+            dstorage_request_count: 0,
+            dstorage_request_bytes: 0,
+            dstorage_request_failures: 0,
+            dstorage_last_error: None,
+            dstorage_queue_hresult: 0,
             #[cfg(target_os = "macos")]
             d3d12: crate::d3d12::State::new(),
             #[cfg(target_os = "macos")]
             guest_event_signal: None,
             #[cfg(target_os = "macos")]
+            frame_sink: None,
+            #[cfg(target_os = "macos")]
             fence_event_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(target_os = "macos")]
+            xmem_allocation_hooks: None,
+            #[cfg(target_os = "macos")]
+            xmem_hook_stub_tokens: Vec::new(),
             host_files: HashMap::new(),
             // File handles occupy their own high namespace. Thread runtime event/semaphore handles
             // start at 0x1000, so sharing that base would let CloseHandle close the wrong object.
@@ -997,6 +1368,25 @@ impl Gdk {
     #[cfg(target_os = "macos")]
     pub(crate) fn set_guest_event_signal(&mut self, signal: Arc<dyn GuestEventSink>) {
         self.guest_event_signal = Some(signal);
+    }
+
+    /// Installs the latest-frame sink used by the windowed Xbox presenter. `PresentX` runs on
+    /// whichever guest thread called it; the sink only stores pixels and never touches AppKit.
+    #[cfg(target_os = "macos")]
+    pub fn set_frame_sink(&mut self, sink: Arc<XboxFrameSink>) {
+        self.frame_sink = Some(sink);
+    }
+
+    /// Records the title image's `__XMemAllocationHooks__` data export address, when present.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_xmem_allocation_hooks(&mut self, symbol: u64) {
+        self.xmem_allocation_hooks = (symbol != 0).then_some(symbol);
+    }
+
+    /// Records host-import stub tokens used by the nested descriptor-heap allocation hook.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_xmem_hook_stub_tokens(&mut self, tokens: Vec<u64>) {
+        self.xmem_hook_stub_tokens = tokens;
     }
 
     /// Number of guest event notifications delivered by real fence completion handlers.
@@ -1441,6 +1831,7 @@ impl Gdk {
                 (_, "GetModuleHandleW") => self.get_module_handle(memory, arguments, true)?,
                 (_, "GetModuleHandleA") => self.get_module_handle(memory, arguments, false)?,
                 (_, "GetProcAddress") => self.get_proc_address(memory, arguments)?,
+                (_, "RtlPcToFileHeader") => self.rtl_pc_to_file_header(memory, arguments)?,
                 (_, "EnterCriticalSection") => self.enter_critical_section(memory, arguments)?,
                 (_, "LeaveCriticalSection") => self.leave_critical_section(memory, arguments)?,
                 (_, "DeleteCriticalSection") => self.delete_critical_section(memory, arguments)?,
@@ -1558,7 +1949,22 @@ impl Gdk {
                 ("xmem", "XMemAllocatePhysicalPages") => {
                     self.allocate_physical_pages(memory, arguments)?
                 }
+                ("xmem", "XMemMapPhysicalPages") => {
+                    self.map_physical_pages(memory, arguments)?
+                }
+                ("xmem", "XMemMapPhysicalPagesScatter") => {
+                    self.map_physical_pages_scatter(memory, arguments)?
+                }
                 ("xmem", "XMemFreePhysicalPages") => self.free_physical_pages(memory, arguments)?,
+                ("xg_xs", "XGSuggestSwizzleMode") => {
+                    self.suggest_swizzle_mode(memory, arguments)?
+                }
+                ("xg_xs", "XGCreateTextureComputer") => {
+                    self.create_texture_computer(memory, arguments)?
+                }
+                ("xg_xs", function) if crate::d3d12::is_texture_computer_method(function) => {
+                    self.texture_computer_call(memory, function, arguments)?
+                }
                 // UCRT and the game's allocator reach the Windows virtual-memory API directly.
                 // `VirtualAlloc` has four arguments instead of XMem's five; the shared heap
                 // implementation already provides committed, zeroed, guest-addressable pages.
@@ -1662,6 +2068,78 @@ impl Gdk {
                     result
                 }
                 #[cfg(target_os = "macos")]
+                ("d3d12_xs", function) if crate::d3d12::is_descriptor_heap_method(function) => {
+                    let result = self.d3d12_descriptor_heap_call(memory, function, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] {function} args={arguments:x?} -> value=0x{:x} status={}",
+                            result.0,
+                            result.1.label()
+                        );
+                    }
+                    result
+                }
+                #[cfg(target_os = "macos")]
+                ("d3d12_xs", function) if crate::d3d12::is_root_signature_method(function) => {
+                    let result = self.d3d12_root_signature_call(memory, function, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] {function} args={arguments:x?} -> value=0x{:x} status={}",
+                            result.0,
+                            result.1.label()
+                        );
+                    }
+                    result
+                }
+                #[cfg(target_os = "macos")]
+                ("d3d12_xs", function) if crate::d3d12::is_query_heap_method(function) => {
+                    let result = self.d3d12_query_heap_call(memory, function, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] {function} args={arguments:x?} -> value=0x{:x} status={}",
+                            result.0,
+                            result.1.label()
+                        );
+                    }
+                    result
+                }
+                #[cfg(target_os = "macos")]
+                ("d3d12_xs", function) if crate::d3d12::is_blob_method(function) => {
+                    let result = self.d3d12_blob_call(memory, function, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] {function} args={arguments:x?} -> value=0x{:x} status={}",
+                            result.0,
+                            result.1.label()
+                        );
+                    }
+                    result
+                }
+                #[cfg(target_os = "macos")]
+                ("d3d12_xs", function) if crate::d3d12::is_pipeline_state_method(function) => {
+                    let result = self.d3d12_pipeline_state_call(memory, function, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] {function} args={arguments:x?} -> value=0x{:x} status={}",
+                            result.0,
+                            result.1.label()
+                        );
+                    }
+                    result
+                }
+                #[cfg(target_os = "macos")]
+                ("d3d12_xs", function) if crate::d3d12::is_command_signature_method(function) => {
+                    let result = self.d3d12_command_signature_call(memory, function, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] {function} args={arguments:x?} -> value=0x{:x} status={}",
+                            result.0,
+                            result.1.label()
+                        );
+                    }
+                    result
+                }
+                #[cfg(target_os = "macos")]
                 ("d3d12_xs", function) if crate::d3d12::is_device_method(function) => {
                     let result = self.d3d12_device_call(memory, function, arguments)?;
                     if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
@@ -1680,13 +2158,9 @@ impl Gdk {
                      returned",
                     ),
                 ),
-                ("d3d12_xs", "D3D12SerializeVersionedRootSignature") => (
-                    0,
-                    GdkStatus::NotSupported(
-                        "D3D12 root-signature serialization is not implemented; no fake descriptor \
-                     is returned",
-                    ),
-                ),
+                ("d3d12_xs", "D3D12SerializeVersionedRootSignature") => {
+                    self.d3d12_serialize_versioned_root_signature(memory, arguments)?
+                }
                 ("d3d12_xs", "D3D12CreateRootSignatureDeserializer") => (
                     0,
                     GdkStatus::NotSupported(
@@ -2454,11 +2928,18 @@ impl Gdk {
         }
 
         let vtable_bytes = (crate::d3d12::DEVICE_SLOT_COUNT as u64) * 8;
-        let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+        let object_bytes = DEVICE_CONSOLE_LAYOUT_BYTES + vtable_bytes;
+        let (storage, status) = self.virtual_alloc(memory, &[0, object_bytes])?;
         if !status.is_success() {
             return Ok(fail(&mut self.d3d12, E_OUTOFMEMORY));
         }
-        let vtable = storage + 16;
+        // Console device header: no null constant buffer, the out-of-line flag set, then the
+        // token table, so the title calls device methods through the vtable.
+        let header = [0_u8; DEVICE_CONSOLE_LAYOUT_BYTES as usize];
+        memory
+            .write(storage, &header)
+            .map_err(|_| GdkError::GuestMemory(storage, DEVICE_CONSOLE_LAYOUT_BYTES as usize))?;
+        let vtable = storage + DEVICE_CONSOLE_LAYOUT_BYTES;
         for index in 0..crate::d3d12::DEVICE_SLOT_COUNT {
             let slot = vtable + (index as u64) * 8;
             memory
@@ -2469,13 +2950,10 @@ impl Gdk {
             .write(storage, &vtable.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(storage, 8))?;
         memory
-            .write(storage + 8, &0_u32.to_le_bytes())
-            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
-        memory
-            .write(storage + 12, &0_u32.to_le_bytes())
-            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
-        let page = (16 + vtable_bytes).saturating_add(ALLOCATION_GRANULARITY - 1)
-            & !(ALLOCATION_GRANULARITY - 1);
+            .write(storage + 0x18, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 0x18, 4))?;
+        let page =
+            object_bytes.saturating_add(ALLOCATION_GRANULARITY - 1) & !(ALLOCATION_GRANULARITY - 1);
         self.internal_allocations.push((storage, page));
         write_pointer(memory, out, storage)?;
         self.d3d12.adopt(storage);
@@ -2597,17 +3075,24 @@ impl Gdk {
             }
         };
         let vtable_bytes = (crate::d3d12::QUEUE_SLOT_COUNT as u64) * 8;
+        let object_bytes = QUEUE_CONSOLE_LAYOUT_BYTES + vtable_bytes;
         let (storage, reused) = if let Some(storage) = self.d3d12.free_queue_objects.pop() {
             (storage, true)
         } else {
-            let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+            let (storage, status) = self.virtual_alloc(memory, &[0, object_bytes])?;
             if !status.is_success() {
                 self.d3d12.note(method, E_OUTOFMEMORY as u32);
                 return Ok((E_OUTOFMEMORY, GdkStatus::Success));
             }
             (storage, false)
         };
-        let vtable = storage + 16;
+        // Console queue header: zero bits, one reference, the queue kind at +0x10 and the queue
+        // description words after it; the token table follows so the title's kind read is real.
+        let header = [0_u8; QUEUE_CONSOLE_LAYOUT_BYTES as usize];
+        memory
+            .write(storage, &header)
+            .map_err(|_| GdkError::GuestMemory(storage, QUEUE_CONSOLE_LAYOUT_BYTES as usize))?;
+        let vtable = storage + QUEUE_CONSOLE_LAYOUT_BYTES;
         for index in 0..crate::d3d12::QUEUE_SLOT_COUNT {
             let slot = vtable + (index as u64) * 8;
             memory
@@ -2617,12 +3102,18 @@ impl Gdk {
         memory
             .write(storage, &vtable.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(storage, 8))?;
-        memory
-            .write(storage + 8, &1_u32.to_le_bytes())
-            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
-        memory
-            .write(storage + 12, &0_u32.to_le_bytes())
-            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        for (offset, bytes) in [
+            (0x0c_u64, 1_u32.to_le_bytes()),
+            (0x10, desc.list_type.to_le_bytes()),
+            (0x14, desc.list_type.to_le_bytes()),
+            (0x18, desc.priority.to_le_bytes()),
+            (0x1c, desc.flags.to_le_bytes()),
+            (0x20, desc.node_mask.to_le_bytes()),
+        ] {
+            memory
+                .write(storage + offset, &bytes)
+                .map_err(|_| GdkError::GuestMemory(storage + offset, 4))?;
+        }
         if write_pointer(memory, out, storage).is_err() {
             self.d3d12.note(method, E_POINTER as u32);
             self.d3d12.last_queue_error = Some("queue output pointer is not writable".to_owned());
@@ -2712,10 +3203,11 @@ impl Gdk {
             }
         };
         let vtable_bytes = (crate::d3d12::FENCE_SLOT_COUNT as u64) * 8;
+        let value_cell_offset = 16 + vtable_bytes;
         let (storage, _reused) = if let Some(storage) = self.d3d12.free_fence_objects.pop() {
             (storage, true)
         } else {
-            let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+            let (storage, status) = self.virtual_alloc(memory, &[0, value_cell_offset + 8])?;
             if !status.is_success() {
                 self.d3d12.note("D3D12CreateFence", E_OUTOFMEMORY as u32);
                 return Ok((E_OUTOFMEMORY, GdkStatus::Success));
@@ -2738,6 +3230,12 @@ impl Gdk {
         memory
             .write(storage + 12, &0_u32.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        let value_cell = storage + value_cell_offset;
+        if write_u64s(memory, value_cell, &[initial]).is_err() {
+            self.d3d12.note("D3D12CreateFence", E_FAIL as u32);
+            self.d3d12.free_fence_objects.push(storage);
+            return Ok((E_FAIL, GdkStatus::Success));
+        }
         if write_pointer(memory, out, storage).is_err() {
             self.d3d12.note("D3D12CreateFence", E_POINTER as u32);
             self.d3d12.free_fence_objects.push(storage);
@@ -2749,12 +3247,40 @@ impl Gdk {
                 refs: 1,
                 flags,
                 native,
+                value_cell,
             },
         );
         self.d3d12.add_ref();
         self.d3d12.last_fence_error = None;
         self.d3d12.note("D3D12CreateFence", 0);
         Ok((0, GdkStatus::Success))
+    }
+
+    /// Allocates one guest command-allocator object from the reusable free pool or a 64 KiB
+    /// allocator arena, so a large title pool does not spend one guest page per small object.
+    #[cfg(target_os = "macos")]
+    fn allocate_allocator_storage(
+        &mut self,
+        memory: &mut dyn Memory,
+    ) -> Result<Option<u64>, GdkError> {
+        const ARENA_BYTES: u64 = 64 * 1024;
+        const OBJECT_BYTES: u64 = (16 + (crate::d3d12::ALLOCATOR_SLOT_COUNT as u64) * 8 + 15) & !15;
+        if let Some(storage) = self.d3d12.free_allocator_objects.pop() {
+            return Ok(Some(storage));
+        }
+        if self.d3d12.allocator_arena_next == 0
+            || self.d3d12.allocator_arena_next + OBJECT_BYTES > self.d3d12.allocator_arena_end
+        {
+            let (base, status) = self.virtual_alloc(memory, &[0, ARENA_BYTES])?;
+            if !status.is_success() {
+                return Ok(None);
+            }
+            self.d3d12.allocator_arena_next = base;
+            self.d3d12.allocator_arena_end = base + ARENA_BYTES;
+        }
+        let storage = self.d3d12.allocator_arena_next;
+        self.d3d12.allocator_arena_next += OBJECT_BYTES;
+        Ok(Some(storage))
     }
 
     /// Creates one guest-visible `ID3D12CommandAllocator`. The object is allocated in the guest
@@ -2821,16 +3347,14 @@ impl Gdk {
                 .note("D3D12CreateCommandAllocator", E_FAIL as u32);
             return Ok((E_FAIL, GdkStatus::Success));
         }
-        let vtable_bytes = (crate::d3d12::ALLOCATOR_SLOT_COUNT as u64) * 8;
         let (storage, _reused) = if let Some(storage) = self.d3d12.free_allocator_objects.pop() {
             (storage, true)
         } else {
-            let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
-            if !status.is_success() {
+            let Some(storage) = self.allocate_allocator_storage(memory)? else {
                 self.d3d12
                     .note("D3D12CreateCommandAllocator", E_OUTOFMEMORY as u32);
                 return Ok((E_OUTOFMEMORY, GdkStatus::Success));
-            }
+            };
             (storage, false)
         };
         let vtable = storage + 16;
@@ -2871,15 +3395,18 @@ impl Gdk {
     }
 
     /// Allocates one guest command-list object from the reusable free pool or a 64 KiB command-list
-    /// arena. The arena keeps a large title pool from consuming one guest page per 1 KiB object.
+    /// arena. The arena keeps a large title pool from consuming one guest page per object; each
+    /// object is the console-visible header followed by the command-list token table.
     #[cfg(target_os = "macos")]
     fn allocate_command_list_storage(
         &mut self,
         memory: &mut dyn Memory,
     ) -> Result<Option<u64>, GdkError> {
         const ARENA_BYTES: u64 = 64 * 1024;
-        const OBJECT_BYTES: u64 =
-            (16 + (crate::d3d12::COMMAND_LIST_SLOT_COUNT as u64) * 8 + 15) & !15;
+        const OBJECT_BYTES: u64 = (COMMAND_LIST_CONSOLE_LAYOUT_BYTES
+            + (crate::d3d12::COMMAND_LIST_SLOT_COUNT as u64) * 8
+            + 15)
+            & !15;
         if let Some(storage) = self.d3d12.free_command_list_objects.pop() {
             return Ok(Some(storage));
         }
@@ -3010,7 +3537,14 @@ impl Gdk {
             self.d3d12.note(method, E_OUTOFMEMORY as u32);
             return Ok((E_OUTOFMEMORY, GdkStatus::Success));
         };
-        let vtable = storage + 16;
+        // Clear the whole console-visible header first, so a reused object starts with a zero
+        // put pointer, zero write limits and zero inline scratch. The title's inline checks
+        // (put < limit) then fail and every command reaches a vtable slot.
+        let header = [0_u8; COMMAND_LIST_CONSOLE_LAYOUT_BYTES as usize];
+        memory.write(storage, &header).map_err(|_| {
+            GdkError::GuestMemory(storage, COMMAND_LIST_CONSOLE_LAYOUT_BYTES as usize)
+        })?;
+        let vtable = storage + COMMAND_LIST_CONSOLE_LAYOUT_BYTES;
         for index in 0..crate::d3d12::COMMAND_LIST_SLOT_COUNT {
             let slot = vtable + (index as u64) * 8;
             memory
@@ -3020,12 +3554,13 @@ impl Gdk {
         memory
             .write(storage, &vtable.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        // Console object header: device bits stay zero, then the reference count and list kind.
         memory
-            .write(storage + 8, &1_u32.to_le_bytes())
-            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
-        memory
-            .write(storage + 12, &0_u32.to_le_bytes())
+            .write(storage + 12, &1_u32.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        memory
+            .write(storage + 16, &desc.list_type.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 16, 4))?;
         if write_pointer(memory, out, storage).is_err() {
             self.d3d12.free_command_list_objects.push(storage);
             self.d3d12.note(method, E_POINTER as u32);
@@ -3053,6 +3588,7 @@ impl Gdk {
                 commands: Vec::new(),
                 operations: Vec::new(),
                 dropped_commands: 0,
+                state: crate::d3d12::CommandListState::default(),
             },
         );
         self.d3d12.add_ref();
@@ -3069,15 +3605,41 @@ impl Gdk {
         memory: &mut dyn Memory,
         arguments: &[u64],
     ) -> Result<(u64, GdkStatus), GdkError> {
+        self.d3d12_create_committed_resource_impl(
+            memory,
+            arguments,
+            "D3D12CreateCommittedResource",
+            0,
+            0,
+            0,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_committed_resource_impl(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        method: &'static str,
+        allowed_heap_flags: u64,
+        creation_flag_mask: u32,
+        lease_attributes: u64,
+    ) -> Result<(u64, GdkStatus), GdkError> {
         use crate::d3d12::{NativeResource, ResourceKind, ResourceRecord};
         let out = arguments.get(7).copied().unwrap_or(0);
         if out == 0 {
-            return Ok(self.d3d12_resource_failure("null resource output pointer", E_POINTER));
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "null resource output pointer",
+                E_POINTER,
+            ));
         }
         if write_pointer(memory, out, 0).is_err() {
-            return Ok(
-                self.d3d12_resource_failure("resource output pointer is not writable", E_POINTER)
-            );
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "resource output pointer is not writable",
+                E_POINTER,
+            ));
         }
         let heap_ptr = arguments.get(1).copied().unwrap_or(0);
         let heap_flags = arguments.get(2).copied().unwrap_or(0);
@@ -3086,29 +3648,38 @@ impl Gdk {
         let clear = arguments.get(5).copied().unwrap_or(0);
         let iid = arguments.get(6).copied().unwrap_or(0);
         if heap_ptr == 0 || desc_ptr == 0 {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 "committed resource has a null heap or descriptor",
                 E_INVALIDARG,
             ));
         }
         if iid == 0 {
-            return Ok(self.d3d12_resource_failure("committed resource has a null RIID", E_POINTER));
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "committed resource has a null RIID",
+                E_POINTER,
+            ));
         }
-        if heap_flags != 0 {
-            return Ok(self.d3d12_resource_failure(
+        if heap_flags & !allowed_heap_flags != 0 {
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!("heap flags 0x{heap_flags:x} are not supported"),
                 E_INVALIDARG,
             ));
         }
         let mut raw_heap = [0_u8; crate::d3d12::HEAP_PROPERTIES_BYTES];
         if memory.read(heap_ptr, &mut raw_heap).is_err() {
-            return Ok(
-                self.d3d12_resource_failure("heap properties are not readable", E_INVALIDARG)
-            );
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "heap properties are not readable",
+                E_INVALIDARG,
+            ));
         }
         let heap = crate::d3d12::HeapProperties::parse(&raw_heap);
         if !(1..=4).contains(&heap.kind) || heap.pool != 0 {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!(
                     "heap type {} or pool {} is not supported",
                     heap.kind, heap.pool
@@ -3117,7 +3688,8 @@ impl Gdk {
             ));
         }
         if heap.kind == 4 && !(1..=3).contains(&heap.cpu_pages) {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!(
                     "custom heap CPU page property {} is not supported",
                     heap.cpu_pages
@@ -3127,17 +3699,21 @@ impl Gdk {
         }
         let mut raw_desc = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
         if memory.read(desc_ptr, &mut raw_desc).is_err() {
-            return Ok(
-                self.d3d12_resource_failure("resource descriptor is not readable", E_INVALIDARG)
-            );
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "resource descriptor is not readable",
+                E_INVALIDARG,
+            ));
         }
-        let desc = crate::d3d12::ResourceDesc::parse(&raw_desc);
+        let mut desc = crate::d3d12::ResourceDesc::parse(&raw_desc);
+        desc.flags &= !creation_flag_mask;
         let initial_state_raw = arguments.get(4).copied().unwrap_or(0);
         let initial_state = u32::try_from(initial_state_raw).unwrap_or(u32::MAX);
         if initial_state_raw > u64::from(u32::MAX)
             || !crate::d3d12::resource_state_is_valid(initial_state)
         {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!("initial resource state 0x{initial_state_raw:x} is not a known state mask"),
                 E_INVALIDARG,
             ));
@@ -3146,19 +3722,22 @@ impl Gdk {
         if interface != Some(crate::d3d12::ID3D12_RESOURCE)
             && interface != Some(crate::d3d12::IID_IUNKNOWN)
         {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 "committed resource was asked for an unsupported interface",
                 E_NOINTERFACE,
             ));
         }
         if desc.alignment != 0 && desc.alignment != ALLOCATION_GRANULARITY {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!("resource alignment {} is not supported", desc.alignment),
                 E_INVALIDARG,
             ));
         }
         if desc.layout > 1 {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!(
                     "resource layout {} is not row-major or unknown",
                     desc.layout
@@ -3167,7 +3746,8 @@ impl Gdk {
             ));
         }
         if desc.flags & !crate::d3d12::RESOURCE_FLAGS_KNOWN_MASK != 0 {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!("resource flags 0x{:x} are not supported", desc.flags),
                 E_INVALIDARG,
             ));
@@ -3188,11 +3768,12 @@ impl Gdk {
                 || desc.sample_count != 1
                 || desc.sample_quality != 0
                 || desc.flags & 0x3 != 0
-                || desc.layout != 0
             {
-                return Ok(
-                    self.d3d12_resource_failure("buffer descriptor is invalid", E_INVALIDARG)
-                );
+                return Ok(self.d3d12_resource_failure_for(
+                    method,
+                    "buffer descriptor is invalid",
+                    E_INVALIDARG,
+                ));
             }
         } else if desc.format == 0
             || crate::d3d12::format_pixel_format(desc.format).is_none()
@@ -3214,21 +3795,28 @@ impl Gdk {
                     .is_some_and(|(_, _, block_height)| block_height > 1))
             || (desc.dimension == 2 && desc.height != 1)
         {
-            return Ok(self.d3d12_resource_failure("texture descriptor is invalid", E_INVALIDARG));
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "texture descriptor is invalid",
+                E_INVALIDARG,
+            ));
         }
         if let Err(reason) = desc.validate_usage() {
-            return Ok(self.d3d12_resource_failure(reason, E_INVALIDARG));
+            return Ok(self.d3d12_resource_failure_for(method, reason, E_INVALIDARG));
         }
         if desc.is_buffer() && !crate::d3d12::buffer_state_is_valid(initial_state) {
-            return Ok(self.d3d12_resource_failure(
+            return Ok(self.d3d12_resource_failure_for(
+                method,
                 format!("buffer initial state 0x{initial_state:x} is not a buffer state"),
                 E_INVALIDARG,
             ));
         }
         let Some(backend) = self.d3d12.metal.clone() else {
-            return Ok(
-                self.d3d12_resource_failure("Metal device is unavailable", DXGI_ERROR_UNSUPPORTED)
-            );
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "Metal device is unavailable",
+                DXGI_ERROR_UNSUPPORTED,
+            ));
         };
         let cpu_visible = match heap.kind {
             2 | 3 => true,
@@ -3241,92 +3829,105 @@ impl Gdk {
             crate::d3d12::MetalResourceStorage::Private
         };
         let key = crate::d3d12::ResourceCacheKey::new(desc, heap, storage);
-        let (native, kind, bytes) = if let Some((native, bytes)) =
-            self.d3d12.take_cached_resource(&key)
-        {
-            (
-                native,
-                if desc.is_buffer() {
-                    ResourceKind::Buffer
-                } else {
-                    ResourceKind::Texture
-                },
-                bytes,
-            )
-        } else {
-            if desc.is_buffer() {
-                self.d3d12.trim_resources_for(desc.width);
-                let buffer = match backend.allocate_buffer(desc.width, storage) {
-                    Ok(buffer) => buffer,
-                    Err(error) => {
-                        return Ok(self.d3d12_resource_failure(
-                            format!("Metal buffer allocation failed: {error}"),
-                            E_OUTOFMEMORY,
-                        ))
-                    }
-                };
-                let len = buffer.len();
-                (NativeResource::Buffer(buffer), ResourceKind::Buffer, len)
+        let (native, kind, bytes) =
+            if let Some((native, bytes)) = self.d3d12.take_cached_resource(&key) {
+                (
+                    native,
+                    if desc.is_buffer() {
+                        ResourceKind::Buffer
+                    } else {
+                        ResourceKind::Texture
+                    },
+                    bytes,
+                )
             } else {
-                let texture_type = match desc.dimension {
-                    2 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D1,
-                    2 => crate::d3d12::MetalTextureType::D1Array,
-                    3 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D2,
-                    3 => crate::d3d12::MetalTextureType::D2Array,
-                    4 => crate::d3d12::MetalTextureType::D3,
-                    _ => {
-                        return Ok(self
-                            .d3d12_resource_failure("resource dimension is invalid", E_INVALIDARG))
-                    }
-                };
-                let slice_count = u32::from(desc.depth_or_array.max(1));
-                let spec = crate::d3d12::MetalTextureSpec {
-                    texture_type,
-                    width: u32::try_from(desc.width).unwrap_or(0),
-                    height: desc.height,
-                    depth: if texture_type == crate::d3d12::MetalTextureType::D3 {
-                        slice_count
-                    } else {
-                        1
-                    },
-                    mip_levels: u32::from(desc.mip_levels.max(1)),
-                    array_length: if texture_type == crate::d3d12::MetalTextureType::D3 {
-                        1
-                    } else {
-                        slice_count
-                    },
-                    sample_count: desc.sample_count.max(1),
-                    pixel_format: match crate::d3d12::format_pixel_format(desc.format) {
-                        Some(format) => format,
-                        None => {
-                            return Ok(self.d3d12_resource_failure(
-                                "texture format is unsupported",
+                if desc.is_buffer() {
+                    self.d3d12.trim_resources_for(desc.width);
+                    let buffer = match self.d3d12.retry_resource_allocation(
+                        |error| matches!(error, arcane_platform::gpu::GpuError::OutOfMemory(_)),
+                        || backend.allocate_buffer(desc.width, storage),
+                    ) {
+                        Ok(buffer) => buffer,
+                        Err(error) => {
+                            return Ok(self.d3d12_resource_failure_for(
+                                method,
+                                format!("Metal buffer allocation failed: {error}"),
+                                E_OUTOFMEMORY,
+                            ))
+                        }
+                    };
+                    let len = buffer.len();
+                    (NativeResource::Buffer(buffer), ResourceKind::Buffer, len)
+                } else {
+                    let texture_type = match desc.dimension {
+                        2 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D1,
+                        2 => crate::d3d12::MetalTextureType::D1Array,
+                        3 if desc.depth_or_array.max(1) == 1 => crate::d3d12::MetalTextureType::D2,
+                        3 => crate::d3d12::MetalTextureType::D2Array,
+                        4 => crate::d3d12::MetalTextureType::D3,
+                        _ => {
+                            return Ok(self.d3d12_resource_failure_for(
+                                method,
+                                "resource dimension is invalid",
                                 E_INVALIDARG,
                             ))
                         }
-                    },
-                    storage,
-                    render_target: desc.flags & 0x3 != 0,
-                    shader_write: desc.flags & 0x4 != 0,
-                };
-                let estimated_bytes = desc.estimated_bytes();
-                self.d3d12.trim_resources_for(estimated_bytes);
-                let texture = match backend.allocate_texture(&spec) {
-                    Ok(texture) => texture,
-                    Err(error) => {
-                        return Ok(self.d3d12_resource_failure(
-                            format!("Metal texture allocation failed: {error}"),
-                            E_OUTOFMEMORY,
-                        ))
-                    }
-                };
-                (
-                    NativeResource::Texture(texture),
-                    ResourceKind::Texture,
-                    estimated_bytes,
-                )
-            }
-        };
+                    };
+                    let slice_count = u32::from(desc.depth_or_array.max(1));
+                    let spec = crate::d3d12::MetalTextureSpec {
+                        texture_type,
+                        width: u32::try_from(desc.width).unwrap_or(0),
+                        height: desc.height,
+                        depth: if texture_type == crate::d3d12::MetalTextureType::D3 {
+                            slice_count
+                        } else {
+                            1
+                        },
+                        mip_levels: u32::from(desc.mip_levels.max(1)),
+                        array_length: if texture_type == crate::d3d12::MetalTextureType::D3 {
+                            1
+                        } else {
+                            slice_count
+                        },
+                        sample_count: desc.sample_count.max(1),
+                        pixel_format: match crate::d3d12::format_pixel_format(desc.format) {
+                            Some(format) => format,
+                            None => {
+                                return Ok(self.d3d12_resource_failure_for(
+                                    method,
+                                    "texture format is unsupported",
+                                    E_INVALIDARG,
+                                ))
+                            }
+                        },
+                        storage,
+                        // Metal's A8Unorm is filter-only on Apple GPUs, so a console A8_UNORM
+                        // target keeps its guest render-target metadata without that Metal usage.
+                        render_target: desc.flags & 0x3 != 0 && desc.format != 65,
+                        shader_write: desc.flags & 0x4 != 0,
+                    };
+                    let estimated_bytes = desc.estimated_bytes();
+                    self.d3d12.trim_resources_for(estimated_bytes);
+                    let texture = match self.d3d12.retry_resource_allocation(
+                        |error| matches!(error, arcane_platform::gpu::GpuError::OutOfMemory(_)),
+                        || backend.allocate_texture(&spec),
+                    ) {
+                        Ok(texture) => texture,
+                        Err(error) => {
+                            return Ok(self.d3d12_resource_failure_for(
+                                method,
+                                format!("Metal texture allocation failed: {error}"),
+                                E_OUTOFMEMORY,
+                            ))
+                        }
+                    };
+                    (
+                        NativeResource::Texture(texture),
+                        ResourceKind::Texture,
+                        estimated_bytes,
+                    )
+                }
+            };
         if trace_enabled() {
             match &native {
                 NativeResource::Buffer(buffer) => eprintln!(
@@ -3355,9 +3956,11 @@ impl Gdk {
         } else {
             let (storage, status) = self.virtual_alloc(memory, &[0, object_bytes])?;
             if !status.is_success() {
-                return Ok(
-                    self.d3d12_resource_failure("resource object allocation failed", E_OUTOFMEMORY)
-                );
+                return Ok(self.d3d12_resource_failure_for(
+                    method,
+                    "resource object allocation failed",
+                    E_OUTOFMEMORY,
+                ));
             }
             let page = object_bytes.saturating_add(ALLOCATION_GRANULARITY - 1)
                 & !(ALLOCATION_GRANULARITY - 1);
@@ -3386,7 +3989,8 @@ impl Gdk {
                     .register_gpu_range(object_storage, buffer.gpu_address(), buffer.len())
             {
                 self.d3d12.free_resource_objects.push(object_storage);
-                return Ok(self.d3d12_resource_failure(
+                return Ok(self.d3d12_resource_failure_for(
+                    method,
                     format!("buffer GPU range is invalid: {message}"),
                     E_FAIL,
                 ));
@@ -3397,9 +4001,11 @@ impl Gdk {
                 self.d3d12.unregister_gpu_range(object_storage);
             }
             self.d3d12.free_resource_objects.push(object_storage);
-            return Ok(
-                self.d3d12_resource_failure("resource output pointer is not writable", E_POINTER)
-            );
+            return Ok(self.d3d12_resource_failure_for(
+                method,
+                "resource output pointer is not writable",
+                E_POINTER,
+            ));
         }
         let record = ResourceRecord {
             refs: 1,
@@ -3408,6 +4014,8 @@ impl Gdk {
             desc,
             heap,
             mapped: None,
+            placed_va: None,
+            buffer_offset: 0,
             native,
             bytes,
             state: initial_state,
@@ -3415,21 +4023,1901 @@ impl Gdk {
         self.d3d12.add_resource(object_storage, record);
         self.d3d12.add_ref();
         self.d3d12.last_resource_error = None;
-        self.d3d12.note("D3D12CreateCommittedResource", 0);
+        self.d3d12.note(method, 0);
+        if lease_attributes != 0 {
+            // On the console the D3D runtime allocates a committed resource's memory through
+            // XMemAlloc, reaching the title's __XMemAllocationHooks__ registry. Some titles
+            // (including GTA VI) budget render targets by that hook and assert if the lease
+            // never happened. Lease the console size; the lease does not fail creation.
+            let lease_size = desc.console_render_target_size().unwrap_or_else(|| {
+                let alignment = if desc.alignment != 0 {
+                    desc.alignment
+                } else {
+                    ALLOCATION_GRANULARITY
+                };
+                desc.estimated_bytes()
+                    .div_ceil(alignment)
+                    .saturating_mul(alignment)
+            });
+            if lease_size != 0 {
+                match self.call_title_xmem_alloc_hook(
+                    memory,
+                    lease_size,
+                    lease_attributes,
+                    0x100_0000_0000,
+                ) {
+                    Ok(placed) => {
+                        if trace_enabled() {
+                            eprintln!(
+                                "[D3D12] leased {lease_size} byte(s) through __XMemAllocationHooks__ at 0x{placed:x} attributes=0x{lease_attributes:x}"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        if trace_enabled() {
+                            eprintln!(
+                                "[D3D12] {method} XMem lease of {lease_size} byte(s) failed: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let _ = clear;
         Ok((0, GdkStatus::Success))
     }
 
+    /// Creates a console `CreatePlacedResourceX` (device slot 133) buffer at an explicit guest
+    /// GPU virtual address. The address must lie in guest memory that `XMemMapPhysicalPages`
+    /// backed with shared files; the native resource is a no-copy Metal buffer over that same
+    /// mapping, so guest and GPU accesses are coherent without a snapshot copy. Textures need
+    /// console tiling and are refused explicitly rather than treated as linear data.
     #[cfg(target_os = "macos")]
-    fn d3d12_resource_failure(
+    fn d3d12_create_placed_resource_x(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        use crate::d3d12::{
+            HeapProperties, MetalResourceStorage, NativeResource, ResourceCacheKey, ResourceDesc,
+            ResourceKind, ResourceRecord, RESOURCE_STATE_COMMON,
+        };
+        let out = arguments.get(6).copied().unwrap_or(0);
+        if out == 0 {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource has a null output pointer",
+                E_POINTER,
+            ));
+        }
+        if write_pointer(memory, out, 0).is_err() {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource output pointer is not writable",
+                E_POINTER,
+            ));
+        }
+        let virtual_address = arguments.get(1).copied().unwrap_or(0);
+        let desc_ptr = arguments.get(2).copied().unwrap_or(0);
+        let initial_layout = arguments.get(3).copied().unwrap_or(0);
+        let iid = arguments.get(5).copied().unwrap_or(0);
+        let _clear = arguments.get(4).copied().unwrap_or(0);
+        if virtual_address == 0 || desc_ptr == 0 {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource has a null GPU address or descriptor",
+                E_INVALIDARG,
+            ));
+        }
+        if iid == 0 {
+            return Ok(
+                self.d3d12_placed_resource_failure("placed resource has a null RIID", E_POINTER)
+            );
+        }
+        let mut raw_desc = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+        if memory.read(desc_ptr, &mut raw_desc).is_err() {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource descriptor is not readable",
+                E_INVALIDARG,
+            ));
+        }
+        let desc = ResourceDesc::parse(&raw_desc);
+        if !desc.is_buffer() {
+            return self.d3d12_create_placed_texture_x(
+                memory,
+                virtual_address,
+                desc,
+                initial_layout,
+                iid,
+                out,
+            );
+        }
+        let interface = read_guid(memory, iid).ok();
+        if interface != Some(crate::d3d12::ID3D12_RESOURCE)
+            && interface != Some(crate::d3d12::IID_IUNKNOWN)
+        {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource was asked for an unsupported interface",
+                E_NOINTERFACE,
+            ));
+        }
+        if desc.alignment != 0 && desc.alignment != ALLOCATION_GRANULARITY {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!(
+                    "placed resource alignment {} is not supported",
+                    desc.alignment
+                ),
+                E_INVALIDARG,
+            ));
+        }
+        if desc.layout > 1 {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!(
+                    "placed buffer layout {} is not row-major or unknown",
+                    desc.layout
+                ),
+                E_INVALIDARG,
+            ));
+        }
+        if desc.flags & !crate::d3d12::RESOURCE_FLAGS_PLACED_BUFFER_KNOWN_MASK != 0 {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!("placed buffer flags 0x{:x} are not supported", desc.flags),
+                E_INVALIDARG,
+            ));
+        }
+        if desc.width == 0
+            || desc.width
+                > self
+                    .d3d12
+                    .info
+                    .as_ref()
+                    .map_or(0, |info| info.max_buffer_length)
+            || desc.format != 0
+            || desc.height != 1
+            || desc.depth_or_array != 1
+            || desc.mip_levels != 1
+            || desc.sample_count != 1
+            || desc.sample_quality != 0
+            || desc.flags & 0x3 != 0
+        {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed buffer descriptor is invalid",
+                E_INVALIDARG,
+            ));
+        }
+        // Only buffers use the undefined barrier layout here. `InitialLayout` is a 32-bit
+        // D3D12_BARRIER_LAYOUT enum (0xffff_ffff means undefined and maps to COMMON, the state
+        // the rest of the runtime tracks between explicit barriers), so only its low 32 bits
+        // are compared. A widened `u64::MAX` has the same low word and is accepted too.
+        let initial_layout = initial_layout as u32;
+        if initial_layout != u32::MAX && initial_layout != RESOURCE_STATE_COMMON {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!("placed buffer initial layout 0x{initial_layout:x} is not supported"),
+                E_INVALIDARG,
+            ));
+        }
+        let Some(end) = virtual_address.checked_add(desc.width) else {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource GPU range overflows",
+                E_INVALIDARG,
+            ));
+        };
+        // Tight placed buffers may start at 8-byte granularity (for example 0x1800 into a
+        // GPU page). Use the descriptor's explicit 64 KiB alignment when it asks for it.
+        let required_alignment = if desc.alignment == 0 {
+            8
+        } else {
+            desc.alignment
+        };
+        if !virtual_address.is_multiple_of(required_alignment) {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!(
+                    "placed resource GPU address 0x{virtual_address:x} is not aligned to its {required_alignment}-byte placement alignment"
+                ),
+                E_INVALIDARG,
+            ));
+        }
+        let Some(space) = self.space.clone() else {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource needs the loaded image's guest space",
+                E_NOTIMPL,
+            ));
+        };
+        // A placed resource must alias real guest pages. Metal no-copy buffers need a
+        // host-page-aligned base and length, so a tightly placed buffer wraps the host page
+        // cover that contains it and records its offset inside that cover. Lazy GPU
+        // reservations start uncommitted; materialize the pages before handing them to Metal.
+        let host_pointer = space.with(|space| {
+            let host = space.host_page_size() as u64;
+            let page_start = virtual_address & !(host - 1);
+            let buffer_offset = virtual_address - page_start;
+            let alias_len = (end - page_start)
+                .checked_add(host - 1)
+                .map(|len| len & !(host - 1))
+                .ok_or(arcane_mem::SpaceError::TooLarge)?;
+            space.commit_lazy_range(page_start, alias_len)?;
+            space
+                .host_pointer(page_start, alias_len)
+                .map(|pointer| (pointer, alias_len, buffer_offset))
+        });
+        let (host_pointer, alias_len, buffer_offset) = match host_pointer {
+            Ok(Ok((pointer, alias_len, buffer_offset))) => (pointer, alias_len, buffer_offset),
+            _ => {
+                return Ok(self.d3d12_placed_resource_failure(
+                    format!(
+                        "placed resource GPU range 0x{virtual_address:x}..0x{end:x} is not backed by mapped writable guest pages"
+                    ),
+                    E_INVALIDARG,
+                ))
+            }
+        };
+        let Some(backend) = self.d3d12.metal.clone() else {
+            return Ok(self.d3d12_placed_resource_failure(
+                "Metal device is unavailable",
+                DXGI_ERROR_UNSUPPORTED,
+            ));
+        };
+        let buffer = match backend.wrap_shared_buffer(host_pointer.cast(), alias_len) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                return Ok(self.d3d12_placed_resource_failure(
+                    format!("Metal no-copy buffer creation failed: {error}"),
+                    E_OUTOFMEMORY,
+                ))
+            }
+        };
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let key = ResourceCacheKey::new(desc, heap, MetalResourceStorage::Shared);
+        let bytes = desc.width;
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] placed buffer va=0x{virtual_address:x} bytes={bytes} alias={alias_len} offset={buffer_offset} layout={} flags=0x{:x} gpu=0x{:x}",
+                desc.layout,
+                desc.flags,
+                buffer.gpu_address()
+            );
+        }
+        let object_bytes = 16 + (crate::d3d12::RESOURCE_SLOT_COUNT as u64) * 8;
+        let object_storage = if let Some(storage) = self.d3d12.free_resource_objects.pop() {
+            storage
+        } else {
+            let (storage, status) = self.virtual_alloc(memory, &[0, object_bytes])?;
+            if !status.is_success() {
+                return Ok(self.d3d12_placed_resource_failure(
+                    "placed resource object allocation failed",
+                    E_OUTOFMEMORY,
+                ));
+            }
+            let page = object_bytes.saturating_add(ALLOCATION_GRANULARITY - 1)
+                & !(ALLOCATION_GRANULARITY - 1);
+            self.internal_allocations.push((storage, page));
+            storage
+        };
+        let vtable = object_storage + 16;
+        for index in 0..crate::d3d12::RESOURCE_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_resource_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(object_storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(object_storage, 8))?;
+        memory
+            .write(object_storage + 8, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(object_storage + 8, 4))?;
+        memory
+            .write(object_storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(object_storage + 12, 4))?;
+        if let Err(message) = self
+            .d3d12
+            .register_gpu_range(object_storage, virtual_address, bytes)
+        {
+            self.d3d12.free_resource_objects.push(object_storage);
+            return Ok(self.d3d12_placed_resource_failure(
+                format!("placed buffer GPU range is invalid: {message}"),
+                E_FAIL,
+            ));
+        }
+        if write_pointer(memory, out, object_storage).is_err() {
+            self.d3d12.unregister_gpu_range(object_storage);
+            self.d3d12.free_resource_objects.push(object_storage);
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed resource output pointer is not writable",
+                E_POINTER,
+            ));
+        }
+        let record = ResourceRecord {
+            refs: 1,
+            kind: ResourceKind::Buffer,
+            key,
+            desc,
+            heap,
+            mapped: None,
+            placed_va: Some(virtual_address),
+            buffer_offset,
+            native: NativeResource::Buffer(buffer),
+            bytes,
+            state: RESOURCE_STATE_COMMON,
+        };
+        self.d3d12.add_resource(object_storage, record);
+        self.d3d12.add_ref();
+        self.d3d12.last_resource_error = None;
+        self.d3d12.note("D3D12CreatePlacedResourceX", 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Creates a console `CreatePlacedResourceX` (device slot 133) texture at an explicit guest
+    /// GPU virtual address. The native image is a real Metal texture owned by the runtime; the
+    /// guest GPU address is registered as the resource's range so GPU-VA lookups and placement
+    /// queries observe it like a buffer.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_placed_texture_x(
+        &mut self,
+        memory: &mut dyn Memory,
+        virtual_address: u64,
+        desc: crate::d3d12::ResourceDesc,
+        initial_layout: u64,
+        iid: u64,
+        out: u64,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        use crate::d3d12::{
+            barrier_layout_to_state, HeapProperties, MetalResourceStorage, MetalTextureSpec,
+            MetalTextureType, NativeResource, ResourceCacheKey, ResourceKind, ResourceRecord,
+            RESOURCE_STATE_COMMON,
+        };
+        let mut desc = desc;
+        // Console compression and texture-compatibility hints above the PC usage bits (for
+        // example 0x04000000 on a depth texture) are advisory here: the runtime has no DCC or
+        // HTILE state to preserve, so they are dropped before the PC usage bits are validated.
+        desc.flags &= !(0x100000 | 0x200000 | 0x400000 | 0x800000 | 0x4000000 | 0x80000000);
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] placed texture request va=0x{virtual_address:x} dim={} {}x{}x{} mips={} fmt={} samples={} flags=0x{:x} layout=0x{:x} initial=0x{:x} align=0x{:x}",
+                desc.dimension, desc.width, desc.height, desc.depth_or_array, desc.mip_levels,
+                desc.format, desc.sample_count, desc.flags, desc.layout, initial_layout,
+                desc.alignment
+            );
+        }
+        if desc.alignment != 0 && (!desc.alignment.is_power_of_two() || desc.alignment < 0x1000) {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!(
+                    "placed texture alignment 0x{:x} is not supported",
+                    desc.alignment
+                ),
+                E_INVALIDARG,
+            ));
+        }
+        if !(desc.layout <= 1 || (0x100..=0x105).contains(&desc.layout)) {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!("placed texture layout 0x{:x} is not supported", desc.layout),
+                E_INVALIDARG,
+            ));
+        }
+        if desc.flags & !crate::d3d12::RESOURCE_FLAGS_KNOWN_MASK != 0 {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!("placed texture flags 0x{:x} are not supported", desc.flags),
+                E_INVALIDARG,
+            ));
+        }
+        if desc.format == 0
+            || crate::d3d12::format_pixel_format(desc.format).is_none()
+            || !matches!(desc.dimension, 2..=4)
+            || desc.width == 0
+            || desc.height == 0
+            || desc.width > 16_384
+            || desc.height > 16_384
+            || desc.depth_or_array == 0
+            || desc.depth_or_array > 2_048
+            || desc.mip_levels == 0
+            || desc.mip_levels > 16
+            || desc.sample_count == 0
+            || desc.sample_count > 4
+            || desc.sample_quality != 0
+            || (desc.sample_count > 1 && (desc.mip_levels > 1 || desc.depth_or_array > 1))
+            || (desc.sample_count > 1
+                && crate::d3d12::format_blocks(desc.format)
+                    .is_some_and(|(_, _, block_height)| block_height > 1))
+            || (desc.dimension == 2 && desc.height != 1)
+        {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!(
+                    "placed texture descriptor is invalid: dimension={} {}x{} format={} flags=0x{:x}",
+                    desc.dimension, desc.width, desc.height, desc.format, desc.flags
+                ),
+                E_INVALIDARG,
+            ));
+        }
+        if let Err(reason) = desc.validate_usage() {
+            return Ok(self.d3d12_placed_resource_failure(reason, E_INVALIDARG));
+        }
+        let interface = read_guid(memory, iid).ok();
+        if interface != Some(crate::d3d12::ID3D12_RESOURCE)
+            && interface != Some(crate::d3d12::IID_IUNKNOWN)
+        {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed texture was asked for an unsupported interface",
+                E_NOINTERFACE,
+            ));
+        }
+        let layout_raw = initial_layout as u32;
+        let initial_state = if layout_raw == u32::MAX {
+            RESOURCE_STATE_COMMON
+        } else {
+            match barrier_layout_to_state(layout_raw) {
+                Some(state) => state,
+                None => {
+                    return Ok(self.d3d12_placed_resource_failure(
+                        format!("placed texture initial layout {layout_raw} is not supported"),
+                        E_INVALIDARG,
+                    ))
+                }
+            }
+        };
+        let alignment = if desc.alignment != 0 {
+            desc.alignment
+        } else {
+            ALLOCATION_GRANULARITY
+        };
+        let bytes = desc.console_render_target_size().unwrap_or_else(|| {
+            let estimated = desc.estimated_bytes();
+            let estimated = if estimated == 0 {
+                desc.fallback_allocation_bytes()
+            } else {
+                estimated
+            };
+            estimated.div_ceil(alignment).saturating_mul(alignment)
+        });
+        if virtual_address.checked_add(bytes).is_none() {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed texture GPU range overflows",
+                E_INVALIDARG,
+            ));
+        }
+        if desc.alignment != 0 && !virtual_address.is_multiple_of(desc.alignment) {
+            return Ok(self.d3d12_placed_resource_failure(
+                format!(
+                    "placed texture GPU address 0x{virtual_address:x} is not aligned to 0x{:x}",
+                    desc.alignment
+                ),
+                E_INVALIDARG,
+            ));
+        }
+        let texture_type = match desc.dimension {
+            2 if desc.depth_or_array.max(1) == 1 => MetalTextureType::D1,
+            2 => MetalTextureType::D1Array,
+            3 if desc.depth_or_array.max(1) == 1 => MetalTextureType::D2,
+            3 => MetalTextureType::D2Array,
+            4 => MetalTextureType::D3,
+            _ => {
+                return Ok(self.d3d12_placed_resource_failure(
+                    "placed texture dimension is invalid",
+                    E_INVALIDARG,
+                ))
+            }
+        };
+        let slice_count = u32::from(desc.depth_or_array.max(1));
+        let Some(pixel_format) = crate::d3d12::format_pixel_format(desc.format) else {
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed texture format is unsupported",
+                E_INVALIDARG,
+            ));
+        };
+        let spec = MetalTextureSpec {
+            texture_type,
+            width: u32::try_from(desc.width).unwrap_or(0),
+            height: desc.height,
+            depth: if texture_type == MetalTextureType::D3 {
+                slice_count
+            } else {
+                1
+            },
+            mip_levels: u32::from(desc.mip_levels.max(1)),
+            array_length: if texture_type == MetalTextureType::D3 {
+                1
+            } else {
+                slice_count
+            },
+            sample_count: desc.sample_count.max(1),
+            pixel_format,
+            storage: MetalResourceStorage::Private,
+            // Metal's A8Unorm is filter-only on Apple GPUs, so a console A8_UNORM target keeps
+            // its guest render-target metadata without that Metal usage bit.
+            render_target: desc.flags & 0x3 != 0 && desc.format != 65,
+            shader_write: desc.flags & 0x4 != 0,
+        };
+        let Some(backend) = self.d3d12.metal.clone() else {
+            return Ok(self.d3d12_placed_resource_failure(
+                "Metal device is unavailable",
+                DXGI_ERROR_UNSUPPORTED,
+            ));
+        };
+        self.d3d12.trim_resources_for(bytes);
+        let texture = match self.d3d12.retry_resource_allocation(
+            |error| matches!(error, arcane_platform::gpu::GpuError::OutOfMemory(_)),
+            || backend.allocate_texture(&spec),
+        ) {
+            Ok(texture) => texture,
+            Err(error) => {
+                return Ok(self.d3d12_placed_resource_failure(
+                    format!("Metal placed texture allocation failed: {error}"),
+                    E_OUTOFMEMORY,
+                ))
+            }
+        };
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let key = ResourceCacheKey::new(desc, heap, MetalResourceStorage::Private);
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] placed texture va=0x{virtual_address:x} dim={} {}x{}x{} mips={} fmt={} flags=0x{:x} layout=0x{:x} initial=0x{:x} bytes={bytes} format={:?} gpu=0x{:x}",
+                desc.dimension, desc.width, desc.height, desc.depth_or_array, desc.mip_levels,
+                desc.format, desc.flags, desc.layout, layout_raw, texture.pixel_format(),
+                virtual_address
+            );
+        }
+        let object_bytes = 16 + (crate::d3d12::RESOURCE_SLOT_COUNT as u64) * 8;
+        let object_storage = if let Some(storage) = self.d3d12.free_resource_objects.pop() {
+            storage
+        } else {
+            let (storage, status) = self.virtual_alloc(memory, &[0, object_bytes])?;
+            if !status.is_success() {
+                return Ok(self.d3d12_placed_resource_failure(
+                    "placed texture object allocation failed",
+                    E_OUTOFMEMORY,
+                ));
+            }
+            let page = object_bytes.saturating_add(ALLOCATION_GRANULARITY - 1)
+                & !(ALLOCATION_GRANULARITY - 1);
+            self.internal_allocations.push((storage, page));
+            storage
+        };
+        let vtable = object_storage + 16;
+        for index in 0..crate::d3d12::RESOURCE_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_resource_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(object_storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(object_storage, 8))?;
+        memory
+            .write(object_storage + 8, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(object_storage + 8, 4))?;
+        memory
+            .write(object_storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(object_storage + 12, 4))?;
+        if let Err(message) = self
+            .d3d12
+            .register_gpu_range(object_storage, virtual_address, bytes)
+        {
+            self.d3d12.free_resource_objects.push(object_storage);
+            return Ok(self.d3d12_placed_resource_failure(
+                format!("placed texture GPU range is invalid: {message}"),
+                E_FAIL,
+            ));
+        }
+        if write_pointer(memory, out, object_storage).is_err() {
+            self.d3d12.unregister_gpu_range(object_storage);
+            self.d3d12.free_resource_objects.push(object_storage);
+            return Ok(self.d3d12_placed_resource_failure(
+                "placed texture output pointer is not writable",
+                E_POINTER,
+            ));
+        }
+        let record = ResourceRecord {
+            refs: 1,
+            kind: ResourceKind::Texture,
+            key,
+            desc,
+            heap,
+            mapped: None,
+            placed_va: Some(virtual_address),
+            buffer_offset: 0,
+            native: NativeResource::Texture(texture),
+            bytes,
+            state: initial_state,
+        };
+        self.d3d12.add_resource(object_storage, record);
+        self.d3d12.add_ref();
+        self.d3d12.last_resource_error = None;
+        self.d3d12.note("D3D12CreatePlacedResourceX", 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_placed_resource_failure(
         &mut self,
         message: impl Into<String>,
         hresult: u64,
     ) -> (u64, GdkStatus) {
+        let message = message.into();
+        if trace_enabled() {
+            eprintln!("[D3D12] placed resource failed 0x{hresult:x}: {message}");
+        }
         self.d3d12.note_resource_error(message);
         self.d3d12
-            .note("D3D12CreateCommittedResource", hresult as u32);
+            .note("D3D12CreatePlacedResourceX", hresult as u32);
         (hresult, GdkStatus::Success)
+    }
+
+    /// Console descriptor-heap XMem attributes: object type 4 (low 14 bits) and allocator id
+    /// 128 (bits 16..23). The title's `__XMemAllocationHooks__` dispatcher selects bucket 0x80
+    /// and its placement callback matches object type 4 and the requested byte size.
+    #[cfg(target_os = "macos")]
+    const D3D12_DESCRIPTOR_HEAP_ALLOC_ATTRIBUTES: u64 = 4 | (0x80 << 16);
+
+    /// Calls the title's exported allocation hook (`__XMemAllocationHooks__.AllocRoutine`) with
+    /// the Microsoft x64 `(size, attributes)` call shape on a small guest callback stack. The
+    /// hook runs as real guest code; `Ok(0)` means it delegated or had no matching placement.
+    #[cfg(target_os = "macos")]
+    fn call_title_xmem_alloc_hook(
+        &mut self,
+        memory: &mut dyn Memory,
+        size: u64,
+        attributes: u64,
+        stub_value: u64,
+    ) -> Result<u64, GdkError> {
+        let Some(symbol) = self.xmem_allocation_hooks else {
+            return Ok(0);
+        };
+        let mut raw = [0_u8; 8];
+        memory
+            .read(symbol, &mut raw)
+            .map_err(|_| GdkError::GuestMemory(symbol, 8))?;
+        let routine = u64::from_le_bytes(raw);
+        if routine == 0 {
+            return Ok(0);
+        }
+        let shared = memory
+            .shared_space()
+            .or_else(|| self.space.clone())
+            .ok_or_else(|| {
+                GdkError::InvalidParameter(
+                    "the title allocation hook needs the guest shared space".to_owned(),
+                )
+            })?;
+        let prepared = shared.with(
+            |space| -> Result<(arcane_mem::Region, arcane_mem::Region, u64), String> {
+                let stack = space
+                    .allocate(
+                        0x1_0000,
+                        ALLOCATION_GRANULARITY,
+                        Protection::ReadWrite,
+                        RegionKind::Stack,
+                        "xmem allocation hook stack",
+                    )
+                    .map_err(|error| format!("cannot allocate the hook stack: {error}"))?;
+                let sentinel = match space.allocate(
+                    arcane_mem::GUEST_PAGE,
+                    arcane_mem::GUEST_PAGE,
+                    Protection::ReadWrite,
+                    RegionKind::Stub,
+                    "xmem allocation hook return",
+                ) {
+                    Ok(region) => region,
+                    Err(error) => {
+                        let _ = space.unmap(stack.start);
+                        return Err(format!("cannot allocate the hook return page: {error}"));
+                    }
+                };
+                let return_slot = stack.start + stack.len - 0x28;
+                let initialized = (|| -> Result<(), String> {
+                    space
+                        .write(sentinel.start, &[0xf4])
+                        .map_err(|error| format!("cannot write the hook sentinel: {error}"))?;
+                    space
+                        .protect(sentinel.start, sentinel.len, Protection::ReadExecute)
+                        .map_err(|error| format!("cannot protect the hook sentinel: {error}"))?;
+                    space
+                        .write(return_slot, &sentinel.start.to_le_bytes())
+                        .map_err(|error| format!("cannot write the hook return slot: {error}"))?;
+                    Ok(())
+                })();
+                if let Err(error) = initialized {
+                    let _ = space.unmap(sentinel.start);
+                    let _ = space.unmap(stack.start);
+                    return Err(error);
+                }
+                Ok((stack, sentinel, return_slot))
+            },
+        );
+        let (stack, sentinel, return_slot) = prepared
+            .map_err(|error| {
+                GdkError::InvalidParameter(format!("cannot lock the guest space: {error}"))
+            })?
+            .map_err(|error| {
+                GdkError::InvalidParameter(format!("xmem allocation hook: {error}"))
+            })?;
+        let (gs_base, fs_base) = current_guest_bases();
+        let mut interpreter = Interpreter::new()
+            .with_instruction_limit(2_000_000)
+            .with_gs_base(gs_base)
+            .with_fs_base(fs_base);
+        for token in &self.xmem_hook_stub_tokens {
+            interpreter.register_host(*token, Box::new(HookStubHost { rax: stub_value }));
+        }
+        let mut child = GuestState::at(routine);
+        child.registers[GuestState::RCX] = size;
+        child.registers[GuestState::RDX] = attributes;
+        child.registers[GuestState::RSP] = return_slot;
+        let outcome = interpreter.execute_state(memory, child);
+        let _ = shared.with(|space| {
+            let _ = space.unmap(sentinel.start);
+            space.unmap(stack.start)
+        });
+        match outcome {
+            Ok(run) => Ok(run.state.rax()),
+            Err(error) => {
+                if trace_enabled() {
+                    eprintln!(
+                        "[D3D12] __XMemAllocationHooks__ alloc routine at 0x{routine:x} failed: {error}"
+                    );
+                }
+                Err(GdkError::InvalidParameter(format!(
+                    "the title allocation hook stopped: {error}"
+                )))
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_descriptor_heap_failure(
+        &mut self,
+        message: impl Into<String>,
+        hresult: u64,
+    ) -> (u64, GdkStatus) {
+        let message = message.into();
+        if trace_enabled() {
+            eprintln!("[D3D12] descriptor heap failed 0x{hresult:x}: {message}");
+        }
+        self.d3d12.last_descriptor_heap_error = Some(message);
+        self.d3d12.note("D3D12CreateDescriptorHeap", hresult as u32);
+        (hresult, GdkStatus::Success)
+    }
+
+    /// Creates a console `ID3D12DescriptorHeap` (device slot 14). CBV/SRV/UAV and sampler
+    /// heaps ask the title's `__XMemAllocationHooks__` allocator for descriptor memory, matching
+    /// the console path; a null hook result falls back to a zeroed guest heap block. The start
+    /// handles name real writable guest memory, and the console ABI returns them in RAX.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_descriptor_heap(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        use crate::d3d12::{
+            descriptor_increment, DescriptorHeapRecord, DESCRIPTOR_HEAP_SLOT_COUNT,
+            ID3D12_DESCRIPTOR_HEAP,
+        };
+        let method = "D3D12CreateDescriptorHeap";
+        let desc_pointer = arguments.get(1).copied().unwrap_or(0);
+        let iid = arguments.get(2).copied().unwrap_or(0);
+        let out = arguments.get(3).copied().unwrap_or(0);
+        if out == 0 {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                "descriptor heap has a null output pointer",
+                E_POINTER,
+            ));
+        }
+        if write_pointer(memory, out, 0).is_err() {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                "descriptor heap output pointer is not writable",
+                E_POINTER,
+            ));
+        }
+        if desc_pointer == 0 {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                "descriptor heap has a null description",
+                E_INVALIDARG,
+            ));
+        }
+        if iid == 0 {
+            return Ok(
+                self.d3d12_descriptor_heap_failure("descriptor heap has a null RIID", E_POINTER)
+            );
+        }
+        let mut raw_desc = [0_u8; 16];
+        if memory.read(desc_pointer, &mut raw_desc).is_err() {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                "descriptor heap description is not readable",
+                E_INVALIDARG,
+            ));
+        }
+        let heap_type = u32::from_le_bytes(raw_desc[0..4].try_into().expect("heap type"));
+        let num_descriptors = u32::from_le_bytes(raw_desc[4..8].try_into().expect("heap count"));
+        let flags = u32::from_le_bytes(raw_desc[8..12].try_into().expect("heap flags"));
+        let node_mask = u32::from_le_bytes(raw_desc[12..16].try_into().expect("heap node"));
+        let Some(increment) = descriptor_increment(heap_type) else {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                format!("descriptor heap type {heap_type} is not supported"),
+                E_INVALIDARG,
+            ));
+        };
+        if num_descriptors == 0 || flags & !1 != 0 || node_mask > 1 {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                format!(
+                    "descriptor heap description count={num_descriptors} flags=0x{flags:x} node={node_mask} is invalid"
+                ),
+                E_INVALIDARG,
+            ));
+        }
+        let Ok(interface) = read_guid(memory, iid) else {
+            return Ok(self
+                .d3d12_descriptor_heap_failure("descriptor heap RIID is not readable", E_POINTER));
+        };
+        if interface != ID3D12_DESCRIPTOR_HEAP && interface != crate::d3d12::IID_IUNKNOWN {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                "descriptor heap was asked for an unsupported interface",
+                E_NOINTERFACE,
+            ));
+        }
+        let Some(size) = u64::from(num_descriptors).checked_mul(u64::from(increment)) else {
+            return Ok(self.d3d12_descriptor_heap_failure(
+                "descriptor heap byte length overflows",
+                E_INVALIDARG,
+            ));
+        };
+        let mut owned_memory = None;
+        let mut cpu_handle = 0;
+        if heap_type <= 1 {
+            let placed = self.call_title_xmem_alloc_hook(
+                memory,
+                size,
+                Self::D3D12_DESCRIPTOR_HEAP_ALLOC_ATTRIBUTES,
+                0,
+            )?;
+            if placed != 0 {
+                let Some(end) = placed.checked_add(size) else {
+                    return Ok(self.d3d12_descriptor_heap_failure(
+                        "title descriptor memory range overflows",
+                        E_FAIL,
+                    ));
+                };
+                let mapped = self.space.clone().is_some_and(|space| {
+                    matches!(
+                        space.with(|space| space.host_pointer(placed, size)),
+                        Ok(Ok(_))
+                    )
+                });
+                if !mapped {
+                    return Ok(self.d3d12_descriptor_heap_failure(
+                        format!(
+                            "title descriptor memory 0x{placed:x}..0x{end:x} is not backed by mapped writable guest pages"
+                        ),
+                        E_FAIL,
+                    ));
+                }
+                cpu_handle = placed;
+            }
+        }
+        if cpu_handle == 0 {
+            let (pointer, status) = self.virtual_alloc(memory, &[0, size])?;
+            if !status.is_success() {
+                return Ok(self.d3d12_descriptor_heap_failure(
+                    "descriptor heap memory allocation failed",
+                    E_OUTOFMEMORY,
+                ));
+            }
+            owned_memory = Some(pointer);
+            cpu_handle = pointer;
+        }
+        let gpu_handle = if flags & 1 != 0 { cpu_handle } else { 0 };
+        let object_bytes = 16 + (DESCRIPTOR_HEAP_SLOT_COUNT as u64) * 8;
+        let (storage, fresh) = if let Some(storage) = self.d3d12.free_descriptor_heap_objects.pop()
+        {
+            (storage, false)
+        } else {
+            let (storage, status) = self.virtual_alloc(memory, &[0, object_bytes])?;
+            if !status.is_success() {
+                if let Some(pointer) = owned_memory {
+                    let _ = self.virtual_free(&[pointer, 0, u64::from(MEM_RELEASE)]);
+                }
+                return Ok(self.d3d12_descriptor_heap_failure(
+                    "descriptor heap object allocation failed",
+                    E_OUTOFMEMORY,
+                ));
+            }
+            (storage, true)
+        };
+        if fresh {
+            let page = object_bytes.saturating_add(ALLOCATION_GRANULARITY - 1)
+                & !(ALLOCATION_GRANULARITY - 1);
+            self.internal_allocations.push((storage, page));
+        }
+        let vtable = storage + 16;
+        for index in 0..DESCRIPTOR_HEAP_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_descriptor_heap_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        if write_pointer(memory, out, storage).is_err() {
+            self.d3d12.free_descriptor_heap_objects.push(storage);
+            if let Some(pointer) = owned_memory {
+                let _ = self.virtual_free(&[pointer, 0, u64::from(MEM_RELEASE)]);
+            }
+            return Ok(self.d3d12_descriptor_heap_failure(
+                "descriptor heap output pointer is not writable",
+                E_POINTER,
+            ));
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] descriptor heap type={heap_type} count={num_descriptors} flags=0x{flags:x} node={node_mask} bytes={size} cpu=0x{cpu_handle:x} gpu=0x{gpu_handle:x} owned={}",
+                owned_memory.is_some()
+            );
+        }
+        self.d3d12.descriptor_heaps.insert(
+            storage,
+            DescriptorHeapRecord {
+                refs: 1,
+                heap_type,
+                num_descriptors,
+                flags,
+                node_mask,
+                cpu_handle,
+                gpu_handle,
+                owned_memory,
+            },
+        );
+        self.d3d12.descriptor_heap_creates = self.d3d12.descriptor_heap_creates.saturating_add(1);
+        self.d3d12.add_ref();
+        self.d3d12.last_descriptor_heap_error = None;
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Dispatches one method on a live guest `ID3D12DescriptorHeap`. Slots 9 and 10 return the
+    /// 8-byte start handles directly in RAX, which is the observed console calling convention.
+    #[cfg(target_os = "macos")]
+    fn d3d12_descriptor_heap_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        if !self.d3d12.descriptor_heaps.contains_key(&this) {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        match function {
+            "D3D12DescriptorHeapQueryInterface" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_DESCRIPTOR_HEAP)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                if write_pointer(memory, out, this).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let record = self
+                    .d3d12
+                    .descriptor_heaps
+                    .get_mut(&this)
+                    .expect("checked descriptor heap");
+                record.refs = record.refs.saturating_add(1);
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapAddRef" => {
+                let record = self
+                    .d3d12
+                    .descriptor_heaps
+                    .get_mut(&this)
+                    .expect("checked descriptor heap");
+                record.refs = record.refs.saturating_add(1);
+                let refs = record.refs;
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapRelease" => {
+                let refs = {
+                    let record = self
+                        .d3d12
+                        .descriptor_heaps
+                        .get_mut(&this)
+                        .expect("checked descriptor heap");
+                    record.refs = record.refs.saturating_sub(1);
+                    record.refs
+                };
+                if refs == 0 {
+                    if let Some(record) = self.d3d12.descriptor_heaps.remove(&this) {
+                        self.d3d12.free_descriptor_heap_objects.push(this);
+                        self.d3d12.descriptor_heap_releases =
+                            self.d3d12.descriptor_heap_releases.saturating_add(1);
+                        if let Some(pointer) = record.owned_memory {
+                            let _ = self.virtual_free(&[pointer, 0, u64::from(MEM_RELEASE)]);
+                        }
+                        self.d3d12.release();
+                    }
+                }
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapSetName" => {
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapGetDevice" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_DEVICE11)
+                    && interface != Some(crate::d3d12::ID3D12_DEVICE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                let device = self.d3d12.object.unwrap_or(0);
+                if write_pointer(memory, out, device).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.add_ref();
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapGetDesc" => {
+                let out = arguments.get(1).copied().unwrap_or(0);
+                if out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let record = self
+                    .d3d12
+                    .descriptor_heaps
+                    .get(&this)
+                    .expect("checked descriptor heap");
+                let mut bytes = [0_u8; 16];
+                bytes[0..4].copy_from_slice(&record.heap_type.to_le_bytes());
+                bytes[4..8].copy_from_slice(&record.num_descriptors.to_le_bytes());
+                bytes[8..12].copy_from_slice(&record.flags.to_le_bytes());
+                bytes[12..16].copy_from_slice(&record.node_mask.to_le_bytes());
+                if memory.write(out, &bytes).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapGetCPUDescriptorHandleForHeapStart" => {
+                let handle = self
+                    .d3d12
+                    .descriptor_heaps
+                    .get(&this)
+                    .expect("checked descriptor heap")
+                    .cpu_handle;
+                self.d3d12.note(function, 0);
+                Ok((handle, GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapGetGPUDescriptorHandleForHeapStart" => {
+                let handle = self
+                    .d3d12
+                    .descriptor_heaps
+                    .get(&this)
+                    .expect("checked descriptor heap")
+                    .gpu_handle;
+                self.d3d12.note(function, 0);
+                Ok((handle, GdkStatus::Success))
+            }
+            "D3D12DescriptorHeapGetPrivateData"
+            | "D3D12DescriptorHeapSetPrivateData"
+            | "D3D12DescriptorHeapSetPrivateDataInterface" => {
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+            _ => {
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+        }
+    }
+
+    /// Whether `start..start+bytes` lies inside a descriptor heap of `heap_type` at a descriptor
+    /// boundary. View creation uses CPU handles only; descriptor copies may name GPU handles.
+    #[cfg(target_os = "macos")]
+    fn d3d12_descriptor_range_in(
+        &self,
+        heap_type: u32,
+        start: u64,
+        bytes: u64,
+        allow_gpu: bool,
+    ) -> bool {
+        let Some(increment) = crate::d3d12::descriptor_increment(heap_type) else {
+            return false;
+        };
+        let increment = u64::from(increment);
+        if bytes == 0 || !bytes.is_multiple_of(increment) {
+            return false;
+        }
+        let Some(end) = start.checked_add(bytes) else {
+            return false;
+        };
+        self.d3d12.descriptor_heaps.values().any(|heap| {
+            if heap.heap_type != heap_type {
+                return false;
+            }
+            let within = |base: u64| {
+                let Some(heap_end) =
+                    base.checked_add(u64::from(heap.num_descriptors).saturating_mul(increment))
+                else {
+                    return false;
+                };
+                start >= base && end <= heap_end && (start - base).is_multiple_of(increment)
+            };
+            within(heap.cpu_handle)
+                || (allow_gpu && heap.gpu_handle != 0 && within(heap.gpu_handle))
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_view_failure(
+        &mut self,
+        method: &'static str,
+        message: &str,
+        hresult: u64,
+    ) -> (u64, GdkStatus) {
+        if trace_enabled() {
+            eprintln!("[D3D12] {method} failed: {message}");
+        }
+        self.d3d12.note(method, hresult as u32);
+        (hresult, GdkStatus::Success)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_view_resource_valid(&self, resource: u64) -> bool {
+        resource == 0 || self.d3d12.resources.contains_key(&resource)
+    }
+
+    /// Console `ID3D12Device::CreateConstantBufferView` (device slot 17). The descriptor is
+    /// `{gpu_va_lo, gpu_va_hi, size, _}` and the destination is a 32-byte CBV/SRV/UAV slot.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_constant_buffer_view(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const VIEW_RECORD_BYTES: u64 = 32;
+        const TAG: u32 = u32::from_le_bytes(*b"CBV1");
+        let method = "D3D12CreateConstantBufferView";
+        let desc = arguments.get(1).copied().unwrap_or(0);
+        let dest = arguments.get(2).copied().unwrap_or(0);
+        if desc == 0 || dest == 0 {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "null descriptor or destination",
+                E_INVALIDARG,
+            ));
+        }
+        let mut raw_desc = [0_u8; 16];
+        if memory.read(desc, &mut raw_desc).is_err() {
+            return Ok(self.d3d12_view_failure(method, "descriptor is not readable", E_INVALIDARG));
+        }
+        if !self.d3d12_descriptor_range_in(0, dest, VIEW_RECORD_BYTES, false) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not a CBV/SRV/UAV slot",
+                E_INVALIDARG,
+            ));
+        }
+        let buffer_va = u64::from_le_bytes(raw_desc[0..8].try_into().expect("buffer va"));
+        let size = u32::from_le_bytes(raw_desc[8..12].try_into().expect("buffer size"));
+        let mut record = [0_u8; VIEW_RECORD_BYTES as usize];
+        record[0..4].copy_from_slice(&TAG.to_le_bytes());
+        record[8..24].copy_from_slice(&raw_desc);
+        if memory.write(dest, &record).is_err() {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not writable",
+                E_INVALIDARG,
+            ));
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] constant buffer view dest=0x{dest:x} va=0x{buffer_va:x} size={size}"
+            );
+        }
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Writes the runtime's tagged 32-byte SRV/UAV record: tag, format, resource handle, then
+    /// the first four descriptor words after format. The full input descriptor is only
+    /// represented by these fields until real view lowering is implemented.
+    #[cfg(target_os = "macos")]
+    fn d3d12_write_resource_view_record(
+        &mut self,
+        memory: &mut dyn Memory,
+        method: &'static str,
+        tag: u32,
+        resource: u64,
+        raw_desc: &[u8; 32],
+        dest: u64,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let mut record = [0_u8; 32];
+        record[0..4].copy_from_slice(&tag.to_le_bytes());
+        record[4..8].copy_from_slice(&raw_desc[0..4]);
+        record[8..16].copy_from_slice(&resource.to_le_bytes());
+        record[16..20].copy_from_slice(&raw_desc[4..8]);
+        record[20..24].copy_from_slice(&raw_desc[8..12]);
+        record[24..28].copy_from_slice(&raw_desc[12..16]);
+        record[28..32].copy_from_slice(&raw_desc[16..20]);
+        if memory.write(dest, &record).is_err() {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not writable",
+                E_INVALIDARG,
+            ));
+        }
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Console `ID3D12Device::CreateShaderResourceView` (device slot 18). A null resource
+    /// writes the hardware all-zero null record; a non-null resource writes a tagged view
+    /// record after checking the destination slot and resource handle.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_shader_resource_view(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const VIEW_RECORD_BYTES: u64 = 32;
+        const TAG: u32 = u32::from_le_bytes(*b"SRV1");
+        let method = "D3D12CreateShaderResourceView";
+        let resource = arguments.get(1).copied().unwrap_or(0);
+        let desc = arguments.get(2).copied().unwrap_or(0);
+        let dest = arguments.get(3).copied().unwrap_or(0);
+        if desc == 0 || dest == 0 {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "null descriptor or destination",
+                E_INVALIDARG,
+            ));
+        }
+        if !self.d3d12_view_resource_valid(resource) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "resource handle is not live",
+                E_INVALIDARG,
+            ));
+        }
+        let mut raw_desc = [0_u8; 32];
+        if memory.read(desc, &mut raw_desc).is_err() {
+            return Ok(self.d3d12_view_failure(method, "descriptor is not readable", E_INVALIDARG));
+        }
+        if !self.d3d12_descriptor_range_in(0, dest, VIEW_RECORD_BYTES, false) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not a CBV/SRV/UAV slot",
+                E_INVALIDARG,
+            ));
+        }
+        let format = u32::from_le_bytes(raw_desc[0..4].try_into().expect("format"));
+        let dimension = u32::from_le_bytes(raw_desc[4..8].try_into().expect("dimension"));
+        let swizzle = u32::from_le_bytes(raw_desc[8..12].try_into().expect("swizzle"));
+        if resource == 0 {
+            // A null resource produces the all-zero view record on the console.
+            if memory
+                .write(dest, &[0_u8; VIEW_RECORD_BYTES as usize])
+                .is_err()
+            {
+                return Ok(self.d3d12_view_failure(
+                    method,
+                    "destination is not writable",
+                    E_INVALIDARG,
+                ));
+            }
+            if trace_enabled() {
+                eprintln!(
+                    "[D3D12] null shader resource view dest=0x{dest:x} format={format} dimension={dimension} swizzle=0x{swizzle:x}"
+                );
+            }
+        } else {
+            let result = self
+                .d3d12_write_resource_view_record(memory, method, TAG, resource, &raw_desc, dest)?;
+            if result.1 != GdkStatus::Success || result.0 != 0 {
+                return Ok(result);
+            }
+            if trace_enabled() {
+                eprintln!(
+                    "[D3D12] shader resource view dest=0x{dest:x} resource=0x{resource:x} format={format} dimension={dimension} swizzle=0x{swizzle:x}"
+                );
+            }
+        }
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Console `ID3D12Device::CreateUnorderedAccessView` (device slot 19), signature
+    /// `(this, resource, counter_resource, desc, dest)`.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_unordered_access_view(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const VIEW_RECORD_BYTES: u64 = 32;
+        const TAG: u32 = u32::from_le_bytes(*b"UAV1");
+        let method = "D3D12CreateUnorderedAccessView";
+        let resource = arguments.get(1).copied().unwrap_or(0);
+        let counter = arguments.get(2).copied().unwrap_or(0);
+        let desc = arguments.get(3).copied().unwrap_or(0);
+        let dest = arguments.get(4).copied().unwrap_or(0);
+        if desc == 0 || dest == 0 {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "null descriptor or destination",
+                E_INVALIDARG,
+            ));
+        }
+        if !self.d3d12_view_resource_valid(resource) || !self.d3d12_view_resource_valid(counter) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "resource or counter handle is not live",
+                E_INVALIDARG,
+            ));
+        }
+        let mut raw_desc = [0_u8; 32];
+        if memory.read(desc, &mut raw_desc).is_err() {
+            return Ok(self.d3d12_view_failure(method, "descriptor is not readable", E_INVALIDARG));
+        }
+        if !self.d3d12_descriptor_range_in(0, dest, VIEW_RECORD_BYTES, false) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not a CBV/SRV/UAV slot",
+                E_INVALIDARG,
+            ));
+        }
+        let format = u32::from_le_bytes(raw_desc[0..4].try_into().expect("format"));
+        let dimension = u32::from_le_bytes(raw_desc[4..8].try_into().expect("dimension"));
+        if resource == 0 {
+            if memory
+                .write(dest, &[0_u8; VIEW_RECORD_BYTES as usize])
+                .is_err()
+            {
+                return Ok(self.d3d12_view_failure(
+                    method,
+                    "destination is not writable",
+                    E_INVALIDARG,
+                ));
+            }
+            if trace_enabled() {
+                eprintln!("[D3D12] null unordered access view dest=0x{dest:x} format={format} dimension={dimension}");
+            }
+        } else {
+            let result = self
+                .d3d12_write_resource_view_record(memory, method, TAG, resource, &raw_desc, dest)?;
+            if result.1 != GdkStatus::Success || result.0 != 0 {
+                return Ok(result);
+            }
+            if trace_enabled() {
+                eprintln!(
+                    "[D3D12] unordered access view dest=0x{dest:x} resource=0x{resource:x} counter=0x{counter:x} format={format} dimension={dimension}"
+                );
+            }
+        }
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Console RTV (slot 20) and DSV (slot 21) creation. The record is `{tag, described,
+    /// resource, desc[6]}` padded with zeros to the heap's descriptor stride (112/128 bytes).
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_attachment_view(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        depth: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let (method, tag, heap_type, stride) = if depth {
+            (
+                "D3D12CreateDepthStencilView",
+                u32::from_le_bytes(*b"DSV1"),
+                3_u32,
+                128_usize,
+            )
+        } else {
+            (
+                "D3D12CreateRenderTargetView",
+                u32::from_le_bytes(*b"RTV1"),
+                2_u32,
+                112_usize,
+            )
+        };
+        let resource = arguments.get(1).copied().unwrap_or(0);
+        let desc = arguments.get(2).copied().unwrap_or(0);
+        let dest = arguments.get(3).copied().unwrap_or(0);
+        if dest == 0 {
+            return Ok(self.d3d12_view_failure(method, "null destination", E_INVALIDARG));
+        }
+        if !self.d3d12_view_resource_valid(resource) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "resource handle is not live",
+                E_INVALIDARG,
+            ));
+        }
+        if !self.d3d12_descriptor_range_in(heap_type, dest, stride as u64, false) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not in the attachment heap",
+                E_INVALIDARG,
+            ));
+        }
+        let mut record = [0_u8; 128];
+        record[0..4].copy_from_slice(&tag.to_le_bytes());
+        let described = if desc != 0 {
+            let mut raw_desc = [0_u8; 24];
+            if memory.read(desc, &mut raw_desc).is_err() {
+                return Ok(self.d3d12_view_failure(
+                    method,
+                    "descriptor is not readable",
+                    E_INVALIDARG,
+                ));
+            }
+            record[16..40].copy_from_slice(&raw_desc);
+            1_u32
+        } else {
+            0_u32
+        };
+        record[4..8].copy_from_slice(&described.to_le_bytes());
+        record[8..16].copy_from_slice(&resource.to_le_bytes());
+        if memory.write(dest, &record[..stride]).is_err() {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not writable",
+                E_INVALIDARG,
+            ));
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] {} view dest=0x{dest:x} resource=0x{resource:x} described={described}",
+                if depth {
+                    "depth stencil"
+                } else {
+                    "render target"
+                }
+            );
+        }
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Console `ID3D12Device::CopyDescriptorsSimple` (device slot 24): copies descriptor records
+    /// between CPU or GPU handles in the same descriptor heap type.
+    #[cfg(target_os = "macos")]
+    fn d3d12_copy_descriptors_simple(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let method = "D3D12CopyDescriptorsSimple";
+        let count = arguments.get(1).copied().unwrap_or(0);
+        let dest = arguments.get(2).copied().unwrap_or(0);
+        let source = arguments.get(3).copied().unwrap_or(0);
+        let heap_type = arguments.get(4).copied().unwrap_or(u64::MAX);
+        let Ok(count) = u32::try_from(count) else {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "descriptor count does not fit u32",
+                E_INVALIDARG,
+            ));
+        };
+        let Ok(heap_type) = u32::try_from(heap_type) else {
+            return Ok(self.d3d12_view_failure(method, "heap type does not fit u32", E_INVALIDARG));
+        };
+        let Some(increment) = crate::d3d12::descriptor_increment(heap_type) else {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "unknown descriptor heap type",
+                E_INVALIDARG,
+            ));
+        };
+        if count == 0 {
+            self.d3d12.note(method, 0);
+            return Ok((0, GdkStatus::Success));
+        }
+        let Some(bytes) = u64::from(count).checked_mul(u64::from(increment)) else {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "descriptor byte length overflows",
+                E_INVALIDARG,
+            ));
+        };
+        if !self.d3d12_descriptor_range_in(heap_type, dest, bytes, true)
+            || !self.d3d12_descriptor_range_in(heap_type, source, bytes, true)
+        {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "source or destination is not in a matching descriptor heap",
+                E_INVALIDARG,
+            ));
+        }
+        let len = increment as usize;
+        let mut scratch = [0_u8; 128];
+        for index in 0..count {
+            let offset = u64::from(index) * u64::from(increment);
+            let Some(src) = source.checked_add(offset) else {
+                return Ok(self.d3d12_view_failure(method, "source range overflows", E_INVALIDARG));
+            };
+            let Some(dst) = dest.checked_add(offset) else {
+                return Ok(self.d3d12_view_failure(
+                    method,
+                    "destination range overflows",
+                    E_INVALIDARG,
+                ));
+            };
+            if memory.read(src, &mut scratch[..len]).is_err()
+                || memory.write(dst, &scratch[..len]).is_err()
+            {
+                return Ok(self.d3d12_view_failure(
+                    method,
+                    "descriptor copy touched unmapped memory",
+                    E_INVALIDARG,
+                ));
+            }
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] copied {count} descriptor(s) type={heap_type} src=0x{source:x} dest=0x{dest:x}"
+            );
+        }
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Console `ID3D12Device::CreateSamplerX` (device slot 61). The input is the 27-dword
+    /// extended sampler description; the destination is a 16-byte sampler descriptor slot.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_sampler_x(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const TAG: u32 = u32::from_le_bytes(*b"SMP1");
+        let method = "D3D12CreateSamplerX";
+        let desc = arguments.get(1).copied().unwrap_or(0);
+        let dest = arguments.get(2).copied().unwrap_or(0);
+        if desc == 0 || dest == 0 {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "null descriptor or destination",
+                E_INVALIDARG,
+            ));
+        }
+        let mut raw_desc = [0_u8; 108];
+        if memory.read(desc, &mut raw_desc).is_err() {
+            return Ok(self.d3d12_view_failure(method, "descriptor is not readable", E_INVALIDARG));
+        }
+        if !self.d3d12_descriptor_range_in(1, dest, 16, false) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not a sampler slot",
+                E_INVALIDARG,
+            ));
+        }
+        let flags = u32::from_le_bytes(raw_desc[0..4].try_into().expect("flags"));
+        let mag = u32::from_le_bytes(raw_desc[4..8].try_into().expect("mag"));
+        let min = u32::from_le_bytes(raw_desc[8..12].try_into().expect("min"));
+        let mip = u32::from_le_bytes(raw_desc[12..16].try_into().expect("mip"));
+        let mode = u32::from_le_bytes(raw_desc[20..24].try_into().expect("mode"));
+        let mut record = [0_u8; 16];
+        record[0..4].copy_from_slice(&TAG.to_le_bytes());
+        record[4..8].copy_from_slice(&flags.to_le_bytes());
+        record[8..12].copy_from_slice(&mag.to_le_bytes());
+        record[12..16].copy_from_slice(&min.to_le_bytes());
+        if memory.write(dest, &record).is_err() {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not writable",
+                E_INVALIDARG,
+            ));
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] sampler X dest=0x{dest:x} flags=0x{flags:x} mag={mag} min={min} mip={mip} mode={mode}"
+            );
+        }
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Console placed shader views (slots 70 SRV and 71 UAV): `(this, resource_desc,
+    /// view_desc, dest)`. `view_desc` holds ten view words, the placed GPU address at words
+    /// 10..12, and trailing words. The record stores the GPU address and leading view words.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_placed_view(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        uav: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let (method, tag) = if uav {
+            (
+                "D3D12CreatePlacedUnorderedAccessView",
+                u32::from_le_bytes(*b"UPV1"),
+            )
+        } else {
+            (
+                "D3D12CreatePlacedShaderResourceView",
+                u32::from_le_bytes(*b"SPV1"),
+            )
+        };
+        let resource_desc = arguments.get(1).copied().unwrap_or(0);
+        let desc = arguments.get(2).copied().unwrap_or(0);
+        let dest = arguments.get(3).copied().unwrap_or(0);
+        if resource_desc == 0 || desc == 0 || dest == 0 {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "null resource description, view description or destination",
+                E_INVALIDARG,
+            ));
+        }
+        let mut raw_resource = [0_u8; 56];
+        let mut raw_desc = [0_u8; 64];
+        if memory.read(resource_desc, &mut raw_resource).is_err()
+            || memory.read(desc, &mut raw_desc).is_err()
+        {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "resource or view description is not readable",
+                E_INVALIDARG,
+            ));
+        }
+        if !self.d3d12_descriptor_range_in(0, dest, 32, false) {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not a CBV/SRV/UAV slot",
+                E_INVALIDARG,
+            ));
+        }
+        let format = u32::from_le_bytes(raw_desc[0..4].try_into().expect("format"));
+        let dimension = u32::from_le_bytes(raw_desc[4..8].try_into().expect("dimension"));
+        let swizzle = u32::from_le_bytes(raw_desc[8..12].try_into().expect("swizzle"));
+        let gpu_va = u64::from_le_bytes(raw_desc[40..48].try_into().expect("placed address"));
+        let mut record = [0_u8; 32];
+        record[0..4].copy_from_slice(&tag.to_le_bytes());
+        record[4..8].copy_from_slice(&format.to_le_bytes());
+        record[8..16].copy_from_slice(&gpu_va.to_le_bytes());
+        record[16..20].copy_from_slice(&dimension.to_le_bytes());
+        record[20..24].copy_from_slice(&swizzle.to_le_bytes());
+        record[24..28].copy_from_slice(&raw_desc[12..16]);
+        record[28..32].copy_from_slice(&raw_desc[16..20]);
+        if memory.write(dest, &record).is_err() {
+            return Ok(self.d3d12_view_failure(
+                method,
+                "destination is not writable",
+                E_INVALIDARG,
+            ));
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[D3D12] placed {} view dest=0x{dest:x} va=0x{gpu_va:x} format={format} dimension={dimension} swizzle=0x{swizzle:x}",
+                if uav { "unordered access" } else { "shader resource" }
+            );
+        }
+        self.d3d12.note(method, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_resource_failure_for(
+        &mut self,
+        method: &'static str,
+        message: impl Into<String>,
+        hresult: u64,
+    ) -> (u64, GdkStatus) {
+        let message = message.into();
+        if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+            eprintln!("[D3D12] {method} failed: {message} (hr=0x{hresult:x})");
+        }
+        self.d3d12.note_resource_error(message);
+        self.d3d12.note(method, hresult as u32);
+        (hresult, GdkStatus::Success)
+    }
+
+    /// Queries the allocation footprint for one resource descriptor. Slot 25 returns one
+    /// aggregate; slot 108 (`GetResourceAllocationInfo2`) also fills the per-resource
+    /// `{offset, alignment, size}` record. Both use the console hidden-return order: the
+    /// result pointer is the first register argument and the device is the second.
+    #[cfg(target_os = "macos")]
+    fn d3d12_get_resource_allocation_info(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        self.d3d12_resource_allocation_info(memory, arguments, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_get_resource_allocation_info2(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        self.d3d12_resource_allocation_info(memory, arguments, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_resource_allocation_info(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        with_each: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        use crate::d3d12::{ResourceDesc, RESOURCE_DESC_BYTES};
+        let method = if with_each {
+            "D3D12GetResourceAllocationInfo2"
+        } else {
+            "D3D12GetResourceAllocationInfo"
+        };
+        let out = arguments.first().copied().unwrap_or(0);
+        let visible_mask = arguments.get(2).copied().unwrap_or(0) as u32;
+        let count = arguments.get(3).copied().unwrap_or(0) as u32;
+        let descs = arguments.get(4).copied().unwrap_or(0);
+        let each = arguments.get(5).copied().unwrap_or(0);
+        let reject = |gdk: &mut Self, message: String| {
+            if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                eprintln!("[D3D12] {method} invalid: {message}");
+            }
+            gdk.d3d12.note(method, E_INVALIDARG as u32);
+            (E_INVALIDARG, GdkStatus::Success)
+        };
+        if out == 0 || descs == 0 || count != 1 || visible_mask & !1 != 0 {
+            return Ok(reject(
+                self,
+                format!("out=0x{out:x} descs=0x{descs:x} count={count} mask=0x{visible_mask:x}"),
+            ));
+        }
+        // The title passes the 56-byte D3D12_RESOURCE_DESC prefix; the 72-byte desc1 layout
+        // starts with the same fields, so the prefix is valid for either form.
+        let mut raw = [0_u8; RESOURCE_DESC_BYTES];
+        if memory.read(descs, &mut raw).is_err() {
+            return Ok(reject(
+                self,
+                format!("descriptor 0x{descs:x} is unreadable"),
+            ));
+        }
+        let desc = ResourceDesc::parse(&raw);
+        let describe = |desc: ResourceDesc| {
+            format!(
+                "dimension={} width={} height={} slices={} mips={} format={} samples={} alignment=0x{:x} flags=0x{:x}",
+                desc.dimension, desc.width, desc.height, desc.depth_or_array, desc.mip_levels,
+                desc.format, desc.sample_count, desc.alignment, desc.flags
+            )
+        };
+        if !(1..=4).contains(&desc.dimension) {
+            return Ok(reject(
+                self,
+                format!("dimension out of range ({})", describe(desc)),
+            ));
+        }
+        let alignment = if desc.alignment != 0 {
+            if !desc.alignment.is_power_of_two() || desc.alignment < 0x1000 {
+                return Ok(reject(self, format!("bad alignment ({})", describe(desc))));
+            }
+            desc.alignment
+        } else {
+            ALLOCATION_GRANULARITY
+        };
+        let size = if let Some(tile_bytes) = desc.console_render_target_size() {
+            tile_bytes
+        } else {
+            let mut bytes = desc.estimated_bytes();
+            if bytes == 0 {
+                bytes = desc.fallback_allocation_bytes();
+            }
+            if bytes == 0 {
+                return Ok(reject(self, format!("zero footprint ({})", describe(desc))));
+            }
+            bytes.div_ceil(alignment).saturating_mul(alignment)
+        };
+        let mut info = [0_u8; 16];
+        info[0..8].copy_from_slice(&size.to_le_bytes());
+        info[8..16].copy_from_slice(&alignment.to_le_bytes());
+        if memory.write(out, &info).is_err() {
+            self.d3d12.note(method, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if with_each && each != 0 {
+            // D3D12_RESOURCE_ALLOCATION_INFO1: offset, alignment, size in bytes.
+            let mut record = [0_u8; 24];
+            record[8..16].copy_from_slice(&alignment.to_le_bytes());
+            record[16..24].copy_from_slice(&size.to_le_bytes());
+            if memory.write(each, &record).is_err() {
+                self.d3d12.note(method, E_POINTER as u32);
+                return Ok((E_POINTER, GdkStatus::Success));
+            }
+        }
+        self.d3d12.note(method, 0);
+        Ok((out, GdkStatus::Success))
+    }
+
+    /// Console slot 127 creates a committed resource with an enhanced-barrier initial layout,
+    /// protected-session/castable-format extensions, and the standard 56-byte descriptor prefix.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_committed_resource3(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12CreateCommittedResource3";
+        let layout = arguments.get(4).copied().unwrap_or(0) as u32;
+        let clear = arguments.get(5).copied().unwrap_or(0);
+        let protected = arguments.get(6).copied().unwrap_or(0);
+        let num_formats = arguments.get(7).copied().unwrap_or(0) as u32;
+        let formats = arguments.get(8).copied().unwrap_or(0);
+        let iid = arguments.get(9).copied().unwrap_or(0);
+        let out = arguments.get(10).copied().unwrap_or(0);
+        if protected != 0 || num_formats != 0 || formats != 0 {
+            return Ok(self.d3d12_resource_failure_for(
+                METHOD,
+                "protected sessions and castable formats are not supported",
+                E_NOTIMPL,
+            ));
+        }
+        let Some(state) = crate::d3d12::barrier_layout_to_state(layout) else {
+            return Ok(self.d3d12_resource_failure_for(
+                METHOD,
+                format!("initial barrier layout {layout} is not supported"),
+                E_INVALIDARG,
+            ));
+        };
+        let canonical = [
+            arguments.first().copied().unwrap_or(0),
+            arguments.get(1).copied().unwrap_or(0),
+            arguments.get(2).copied().unwrap_or(0),
+            arguments.get(3).copied().unwrap_or(0),
+            u64::from(state),
+            clear,
+            iid,
+            out,
+        ];
+        // The title's image builder sets Xbox creation-only/console flag bits (0x100000,
+        // 0x200000, 0x400000, 0x800000, 0x4000000 and 0x80000000) on slot-127 descriptors; they
+        // are stripped from the host resource flags. The D3D allocator id (0x80) with page-size
+        // field 2 (64 KiB) is the attribute word the title's XMem matcher accepts.
+        self.d3d12_create_committed_resource_impl(
+            memory,
+            &canonical,
+            METHOD,
+            0x8,
+            0x84f0_0000,
+            (0x80 << 16) | (2 << 14),
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -3967,11 +6455,29 @@ impl Gdk {
         memory: &mut dyn Memory,
         frame_token: u64,
     ) -> Result<String, String> {
+        self.d3d12_present_probe_inner(memory, frame_token, false)
+    }
+
+    /// Two-plane variant of the present probe: a premultiplied half-alpha red overlay is
+    /// blended over the four-colour base frame through the `PresentX` handler.
+    #[cfg(all(test, target_os = "macos"))]
+    fn d3d12_two_plane_present_probe(&mut self, memory: &mut dyn Memory) -> Result<String, String> {
+        self.d3d12_present_probe_inner(memory, 0x6A75_0002, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn d3d12_present_probe_inner(
+        &mut self,
+        memory: &mut dyn Memory,
+        frame_token: u64,
+        overlay: bool,
+    ) -> Result<String, String> {
         const WIDTH: u32 = 16;
         const HEIGHT: u32 = 16;
         let mut probe_device = 0_u64;
         let mut probe_queue = 0_u64;
         let mut probe_resource = 0_u64;
+        let mut probe_overlay = 0_u64;
         let result = (|| -> Result<String, String> {
             let params = self.probe_alloc(memory, crate::d3d12::CREATE_PARAMETERS_BYTES)?;
             let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
@@ -4123,6 +6629,48 @@ impl Gdk {
                     .map_err(|error| format!("probe frame upload failed: {error}"))?;
             }
 
+            if overlay {
+                let overlay_iid = self.probe_alloc(memory, 16)?;
+                memory
+                    .write(overlay_iid, &crate::d3d12::ID3D12_RESOURCE)
+                    .map_err(|error| error.to_string())?;
+                let overlay_out = self.probe_alloc(memory, 8)?;
+                let overlay_created = self
+                    .call(
+                        memory,
+                        "d3d12_xs.dll",
+                        "D3D12CreateCommittedResource",
+                        &[probe_device, heap, 0, desc, 0, 0, overlay_iid, overlay_out],
+                    )
+                    .map_err(|error| error.to_string())?;
+                if overlay_created.value != 0 {
+                    return Err(format!(
+                        "overlay render-target creation returned 0x{:x}",
+                        overlay_created.value
+                    ));
+                }
+                memory
+                    .read(overlay_out, &mut handle)
+                    .map_err(|error| error.to_string())?;
+                probe_overlay = u64::from_le_bytes(handle);
+                if probe_overlay == 0 {
+                    return Err("overlay creation published a null resource".to_owned());
+                }
+                let overlay_pixels = [128_u8, 0, 0, 128].repeat((WIDTH * HEIGHT) as usize);
+                {
+                    let record = self
+                        .d3d12
+                        .resource_mut(probe_overlay)
+                        .ok_or_else(|| "probe overlay disappeared".to_owned())?;
+                    let crate::d3d12::NativeResource::Texture(texture) = &mut record.native else {
+                        return Err("probe overlay has no Metal texture".to_owned());
+                    };
+                    texture
+                        .upload_rgba8(&overlay_pixels)
+                        .map_err(|error| format!("probe overlay upload failed: {error}"))?;
+                }
+            }
+
             let resource_array = self.probe_alloc(memory, 8)?;
             memory
                 .write(resource_array, &probe_resource.to_le_bytes())
@@ -4157,8 +6705,15 @@ impl Gdk {
                     &[0_u8; crate::d3d12::XBOX_PRESENT_PARAMETERS_BYTES],
                 )
                 .map_err(|error| error.to_string())?;
-            let plane_ptr =
-                self.probe_alloc(memory, crate::d3d12::XBOX_PRESENT_PLANE_BYTES as u64)?;
+            let plane_stride = crate::d3d12::XBOX_PRESENT_PLANE_BYTES as u64;
+            let plane_ptr = self.probe_alloc(
+                memory,
+                if overlay {
+                    plane_stride * 2
+                } else {
+                    plane_stride
+                },
+            )?;
             let mut raw_plane = [0_u8; crate::d3d12::XBOX_PRESENT_PLANE_BYTES];
             raw_plane[0..8].copy_from_slice(&frame_token.to_le_bytes());
             raw_plane[8..12].copy_from_slice(&1_u32.to_le_bytes());
@@ -4168,12 +6723,29 @@ impl Gdk {
             memory
                 .write(plane_ptr, &raw_plane)
                 .map_err(|error| error.to_string())?;
+            let mut plane_count = 1_u64;
+            if overlay {
+                let overlay_array = self.probe_alloc(memory, 8)?;
+                memory
+                    .write(overlay_array, &probe_overlay.to_le_bytes())
+                    .map_err(|error| error.to_string())?;
+                let mut raw_overlay_plane = [0_u8; crate::d3d12::XBOX_PRESENT_PLANE_BYTES];
+                raw_overlay_plane[0..8].copy_from_slice(&frame_token.to_le_bytes());
+                raw_overlay_plane[8..12].copy_from_slice(&1_u32.to_le_bytes());
+                raw_overlay_plane[16..24].copy_from_slice(&overlay_array.to_le_bytes());
+                raw_overlay_plane[24..32].copy_from_slice(&rect_ptr.to_le_bytes());
+                raw_overlay_plane[32..40].copy_from_slice(&placement_ptr.to_le_bytes());
+                memory
+                    .write(plane_ptr + plane_stride, &raw_overlay_plane)
+                    .map_err(|error| error.to_string())?;
+                plane_count = 2;
+            }
             let presented = self
                 .call(
                     memory,
                     "d3d12_xs.dll",
                     "D3D12CommandQueuePresentX",
-                    &[probe_queue, 1, plane_ptr, present_params_ptr],
+                    &[probe_queue, plane_count, plane_ptr, present_params_ptr],
                 )
                 .map_err(|error| error.to_string())?;
             if presented.value != 0 {
@@ -4195,10 +6767,18 @@ impl Gdk {
                     trace.first_pixel
                 ));
             }
-            if status.presents != 1 || status.present_planes != 1 || status.present_attempts != 1 {
+            let expected_planes = if overlay { 2 } else { 1 };
+            if status.presents != 1
+                || status.present_planes != expected_planes
+                || status.present_attempts != 1
+                || trace.plane_count != expected_planes as u32
+            {
                 return Err(format!(
-                    "unexpected present counters: attempts={} presents={} planes={}",
-                    status.present_attempts, status.presents, status.present_planes
+                    "unexpected present counters: attempts={} presents={} planes={} traced_planes={}",
+                    status.present_attempts,
+                    status.presents,
+                    status.present_planes,
+                    trace.plane_count
                 ));
             }
             if trace.frame_token != frame_token || trace.resource != probe_resource {
@@ -4208,6 +6788,16 @@ impl Gdk {
                 return Err("present trace geometry or format is wrong".to_owned());
             }
             let summary = trace.summary();
+            if probe_overlay != 0 {
+                self.call(
+                    memory,
+                    "d3d12_xs.dll",
+                    "D3D12ResourceRelease",
+                    &[probe_overlay],
+                )
+                .map_err(|error| error.to_string())?;
+                probe_overlay = 0;
+            }
             self.call(
                 memory,
                 "d3d12_xs.dll",
@@ -4233,6 +6823,14 @@ impl Gdk {
             Ok(format!("real Metal present pass {summary} live=0"))
         })();
         if result.is_err() {
+            if probe_overlay != 0 {
+                let _ = self.call(
+                    memory,
+                    "d3d12_xs.dll",
+                    "D3D12ResourceRelease",
+                    &[probe_overlay],
+                );
+            }
             if probe_resource != 0 {
                 let _ = self.call(
                     memory,
@@ -4732,7 +7330,17 @@ impl Gdk {
         function: &str,
         arguments: &[u64],
     ) -> Result<(u64, GdkStatus), GdkError> {
-        let this = if function == "D3D12GetCustomHeapProperties" {
+        let hidden_return = matches!(
+            function,
+            "D3D12GetCustomHeapProperties"
+                | "D3D12GetResourceAllocationInfo"
+                | "D3D12GetResourceAllocationInfo2"
+        ) || (function == "D3D12DeviceUnsupported"
+            && matches!(
+                self.d3d12.pending_device_unsupported_slot,
+                Some(25) | Some(26) | Some(108)
+            ));
+        let this = if hidden_return {
             arguments.get(1).copied().unwrap_or(0)
         } else {
             arguments.first().copied().unwrap_or(0)
@@ -4806,6 +7414,61 @@ impl Gdk {
                     Ok((0, GdkStatus::Success))
                 }
             }
+            "D3D12CreateDescriptorHeap" => self.d3d12_create_descriptor_heap(memory, arguments),
+            "D3D12CreateRootSignature" => self.d3d12_create_root_signature(memory, arguments),
+            "D3D12CreateQueryHeap" => self.d3d12_create_query_heap(memory, arguments),
+            "D3D12CreateCommandSignature" => self.d3d12_create_command_signature(memory, arguments),
+            "D3D12RegisterPagePoolX" => self.d3d12_register_page_pool_x(memory, arguments),
+            "D3D12UnregisterPagePoolX" => {
+                let handle = arguments.get(1).copied().unwrap_or(0);
+                if handle != 0 {
+                    self.d3d12
+                        .page_pools
+                        .retain(|(address, _)| *address != handle);
+                }
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CreateComputePipelineStateX" => {
+                self.d3d12_create_compute_pipeline_state_x(memory, arguments)
+            }
+            "D3D12CreatePipelineState" => self.d3d12_create_pipeline_state(memory, arguments),
+            "D3D12CreateConstantBufferView" => {
+                self.d3d12_create_constant_buffer_view(memory, arguments)
+            }
+            "D3D12CreateShaderResourceView" => {
+                self.d3d12_create_shader_resource_view(memory, arguments)
+            }
+            "D3D12CreateUnorderedAccessView" => {
+                self.d3d12_create_unordered_access_view(memory, arguments)
+            }
+            "D3D12CreateRenderTargetView" => {
+                self.d3d12_create_attachment_view(memory, arguments, false)
+            }
+            "D3D12CreateDepthStencilView" => {
+                self.d3d12_create_attachment_view(memory, arguments, true)
+            }
+            "D3D12CopyDescriptorsSimple" => self.d3d12_copy_descriptors_simple(memory, arguments),
+            "D3D12CreateSamplerX" => self.d3d12_create_sampler_x(memory, arguments),
+            "D3D12CreatePlacedShaderResourceView" => {
+                self.d3d12_create_placed_view(memory, arguments, false)
+            }
+            "D3D12CreatePlacedUnorderedAccessView" => {
+                self.d3d12_create_placed_view(memory, arguments, true)
+            }
+            "D3D12GetDescriptorHandleIncrementSize" => {
+                let heap_type = arguments.get(1).copied().unwrap_or(u64::MAX) as u32;
+                match crate::d3d12::descriptor_increment(heap_type) {
+                    Some(size) => {
+                        self.d3d12.note(function, 0);
+                        Ok((u64::from(size), GdkStatus::Success))
+                    }
+                    None => {
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        Ok((0, GdkStatus::Success))
+                    }
+                }
+            }
             "D3D12GetCustomHeapProperties" => {
                 let out = arguments.first().copied().unwrap_or(0);
                 let node = arguments.get(2).copied().unwrap_or(0) as u32;
@@ -4835,9 +7498,19 @@ impl Gdk {
                 // The console returns this aggregate through the hidden first argument.
                 Ok((out, GdkStatus::Success))
             }
+            "D3D12GetResourceAllocationInfo" => {
+                self.d3d12_get_resource_allocation_info(memory, arguments)
+            }
+            "D3D12GetResourceAllocationInfo2" => {
+                self.d3d12_get_resource_allocation_info2(memory, arguments)
+            }
+            "D3D12CreateCommittedResource3" => {
+                self.d3d12_create_committed_resource3(memory, arguments)
+            }
             "D3D12CreateCommittedResource" => {
                 self.d3d12_create_committed_resource(memory, arguments)
             }
+            "D3D12CreatePlacedResourceX" => self.d3d12_create_placed_resource_x(memory, arguments),
             "D3D12CheckFeatureSupport" => {
                 let feature = arguments.get(1).copied().unwrap_or(u64::MAX) as u32;
                 let data = arguments.get(2).copied().unwrap_or(0);
@@ -5104,6 +7777,1878 @@ impl Gdk {
         }
     }
 
+    /// Allocates one guest-visible `ID3DBlob` in a reusable 4 KiB page. Its object header and
+    /// five-entry vtable occupy the first 64 bytes; the blob bytes follow in the same page.
+    #[cfg(target_os = "macos")]
+    fn allocate_blob(
+        &mut self,
+        memory: &mut dyn Memory,
+        data: &[u8],
+    ) -> Result<Option<u64>, GdkError> {
+        const BLOB_PAGE: u64 = 4096;
+        const BLOB_DATA_OFFSET: u64 = 64;
+        if data.len() as u64 + BLOB_DATA_OFFSET > BLOB_PAGE {
+            return Ok(None);
+        }
+        let storage = if let Some(storage) = self.d3d12.free_blob_objects.pop() {
+            storage
+        } else {
+            let (storage, status) = self.virtual_alloc(memory, &[0, BLOB_PAGE])?;
+            if !status.is_success() {
+                return Ok(None);
+            }
+            storage
+        };
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::BLOB_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_blob_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        let buffer = storage + BLOB_DATA_OFFSET;
+        memory
+            .write(buffer, data)
+            .map_err(|_| GdkError::GuestMemory(buffer, data.len()))?;
+        self.d3d12.blob_creates = self.d3d12.blob_creates.saturating_add(1);
+        self.d3d12.blobs.insert(
+            storage,
+            crate::d3d12::BlobRecord {
+                refs: 1,
+                buffer,
+                size: data.len() as u64,
+            },
+        );
+        Ok(Some(storage))
+    }
+
+    /// Serializes the observed root-signature descriptor into the title's PRIV envelope. The
+    /// empty local-signature descriptor is the path the title's builder uses; the stream keeps
+    /// the descriptor flags and a stable key so the helper's cache can hold the blob.
+    #[cfg(target_os = "macos")]
+    fn d3d12_serialize_versioned_root_signature(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12SerializeVersionedRootSignature";
+        let desc = arguments.first().copied().unwrap_or(0);
+        let pp_blob = arguments.get(1).copied().unwrap_or(0);
+        let pp_error = arguments.get(2).copied().unwrap_or(0);
+        if pp_error != 0 && write_pointer(memory, pp_error, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if pp_blob == 0 || write_pointer(memory, pp_blob, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if desc == 0 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut version_bytes = [0_u8; 4];
+        if memory.read(desc, &mut version_bytes).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let version = u32::from_le_bytes(version_bytes);
+        if version != 1 && version != 2 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut flag_bytes = [0_u8; 4];
+        if memory.read(desc + 0x28, &mut flag_bytes).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let flags = u32::from_le_bytes(flag_bytes);
+        // DXBC container: 32-byte header, one offset-table entry, PRIV chunk (8-byte header
+        // plus marker 0xdc 0xe2 and the 6-byte compact stream [count, flags, key, samplers]).
+        let mut blob = [0_u8; 0x34];
+        blob[0..4].copy_from_slice(b"DXBC");
+        blob[0x14] = 1;
+        blob[0x18..0x1c].copy_from_slice(&0x34_u32.to_le_bytes());
+        blob[0x1c..0x20].copy_from_slice(&1_u32.to_le_bytes());
+        blob[0x20..0x24].copy_from_slice(&0x24_u32.to_le_bytes());
+        blob[0x24..0x28].copy_from_slice(b"PRIV");
+        blob[0x28..0x2c].copy_from_slice(&8_u32.to_le_bytes());
+        blob[0x2c] = 0xdc;
+        blob[0x2d] = 0xe2;
+        blob[0x2e] = 0;
+        blob[0x2f] = (flags & 0xff) as u8;
+        blob[0x30] = ((flags >> 8) & 0xff) as u8;
+        blob[0x31] = 0x52;
+        blob[0x32] = 0x53;
+        blob[0x33] = 0;
+        let Some(storage) = self.allocate_blob(memory, &blob)? else {
+            self.d3d12.note(METHOD, E_OUTOFMEMORY as u32);
+            return Ok((E_OUTOFMEMORY, GdkStatus::Success));
+        };
+        if write_pointer(memory, pp_blob, storage).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        self.d3d12.note(METHOD, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Dispatches one method on a live guest `ID3DBlob`.
+    #[cfg(target_os = "macos")]
+    fn d3d12_blob_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        let Some((buffer, size)) = self
+            .d3d12
+            .blobs
+            .get(&this)
+            .map(|record| (record.buffer, record.size))
+        else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        match function {
+            "D3D12BlobQueryInterface" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::IID_IUNKNOWN) {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                if write_pointer(memory, out, this).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let record = self.d3d12.blobs.get_mut(&this).expect("checked blob");
+                record.refs = record.refs.saturating_add(1);
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12BlobAddRef" => {
+                let record = self.d3d12.blobs.get_mut(&this).expect("checked blob");
+                record.refs = record.refs.saturating_add(1);
+                let refs = record.refs;
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12BlobRelease" => {
+                let record = self.d3d12.blobs.get_mut(&this).expect("checked blob");
+                record.refs = record.refs.saturating_sub(1);
+                let refs = record.refs;
+                if refs == 0 {
+                    self.d3d12.blobs.remove(&this);
+                    self.d3d12.free_blob_objects.push(this);
+                    self.d3d12.blob_releases = self.d3d12.blob_releases.saturating_add(1);
+                }
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12BlobGetBufferPointer" => {
+                self.d3d12.note(function, 0);
+                Ok((buffer, GdkStatus::Success))
+            }
+            "D3D12BlobGetBufferSize" => {
+                self.d3d12.note(function, 0);
+                Ok((size, GdkStatus::Success))
+            }
+            _ => {
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+        }
+    }
+
+    /// Creates one guest `ID3D12RootSignature` from the title's serialized PRIV blob. The COM
+    /// object is reference counted; its layout is recorded only when PSO/draw translation needs
+    /// it, so creation never claims shader or pipeline support it does not have.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_root_signature(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12CreateRootSignature";
+        let blob = arguments.get(2).copied().unwrap_or(0);
+        let blob_length = arguments.get(3).copied().unwrap_or(0);
+        let iid = arguments.get(4).copied().unwrap_or(0);
+        let out = arguments.get(5).copied().unwrap_or(0);
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if iid == 0 {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let Ok(interface) = read_guid(memory, iid) else {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        };
+        if interface != crate::d3d12::ID3D12_ROOT_SIGNATURE
+            && interface != crate::d3d12::IID_IUNKNOWN
+        {
+            self.d3d12.note(METHOD, E_NOINTERFACE as u32);
+            return Ok((E_NOINTERFACE, GdkStatus::Success));
+        }
+        if blob == 0 || blob_length == 0 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut header = [0_u8; 4];
+        if memory.read(blob, &mut header).is_err() || &header != b"DXBC" {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let vtable_bytes = (crate::d3d12::ROOT_SIGNATURE_SLOT_COUNT as u64) * 8;
+        let (storage, _reused) = if let Some(storage) = self.d3d12.free_root_signature_objects.pop()
+        {
+            (storage, true)
+        } else {
+            let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+            if !status.is_success() {
+                self.d3d12.note(METHOD, E_OUTOFMEMORY as u32);
+                return Ok((E_OUTOFMEMORY, GdkStatus::Success));
+            }
+            (storage, false)
+        };
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::ROOT_SIGNATURE_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_root_signature_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        if write_pointer(memory, out, storage).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            self.d3d12.free_root_signature_objects.push(storage);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        self.d3d12.root_signature_creates = self.d3d12.root_signature_creates.saturating_add(1);
+        self.d3d12
+            .root_signatures
+            .insert(storage, crate::d3d12::RootSignatureRecord { refs: 1 });
+        self.d3d12.add_ref();
+        self.d3d12.note(METHOD, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Drops one guest reference to a root signature object and frees its guest page when the
+    /// count reaches zero. Pipeline states hold a reference for as long as they are alive.
+    #[cfg(target_os = "macos")]
+    fn release_root_signature_reference(&mut self, this: u64) -> u32 {
+        let Some(record) = self.d3d12.root_signatures.get_mut(&this) else {
+            return 0;
+        };
+        record.refs = record.refs.saturating_sub(1);
+        let refs = record.refs;
+        if refs == 0 {
+            self.d3d12.root_signatures.remove(&this);
+            self.d3d12.free_root_signature_objects.push(this);
+            self.d3d12.root_signature_releases =
+                self.d3d12.root_signature_releases.saturating_add(1);
+            self.d3d12.release();
+        }
+        refs
+    }
+
+    /// Dispatches one method on a live guest `ID3D12RootSignature`.
+    #[cfg(target_os = "macos")]
+    fn d3d12_root_signature_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        if !self.d3d12.root_signatures.contains_key(&this) {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        match function {
+            "D3D12RootSignatureQueryInterface" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_ROOT_SIGNATURE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                if write_pointer(memory, out, this).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let record = self
+                    .d3d12
+                    .root_signatures
+                    .get_mut(&this)
+                    .expect("checked root signature");
+                record.refs = record.refs.saturating_add(1);
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12RootSignatureAddRef" => {
+                let record = self
+                    .d3d12
+                    .root_signatures
+                    .get_mut(&this)
+                    .expect("checked root signature");
+                record.refs = record.refs.saturating_add(1);
+                let refs = record.refs;
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12RootSignatureRelease" => {
+                let refs = self.release_root_signature_reference(this);
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12RootSignatureGetDevice" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_DEVICE11)
+                    && interface != Some(crate::d3d12::ID3D12_DEVICE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                let device = self.d3d12.object.unwrap_or(0);
+                if write_pointer(memory, out, device).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.add_ref();
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12RootSignatureSetName" => {
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            _ => {
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+        }
+    }
+
+    /// Whether `iid` names the query heap or one of the pageable interfaces PengVIn accepts
+    /// for the same console object.
+    #[cfg(target_os = "macos")]
+    fn is_query_heap_iid(interface: &[u8; 16]) -> bool {
+        *interface == crate::d3d12::ID3D12_QUERY_HEAP
+            || *interface == crate::d3d12::ID3D12_PAGEABLE
+            || *interface == crate::d3d12::ID3D12_CONSOLE_PAGEABLE_1
+            || *interface == crate::d3d12::ID3D12_CONSOLE_PAGEABLE_2
+            || *interface == crate::d3d12::IID_IUNKNOWN
+    }
+
+    /// Device slot 39: console `CreateQueryHeap(this, {kind, count, nodes}, iid, out)`.
+    ///
+    /// The title's job objects create one query heap plus one readback buffer. The object here
+    /// keeps a real COM lifetime and records the descriptor; query execution is not lowered.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_query_heap(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12CreateQueryHeap";
+        let desc = arguments.get(1).copied().unwrap_or(0);
+        let iid = arguments.get(2).copied().unwrap_or(0);
+        let out = arguments.get(3).copied().unwrap_or(0);
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if desc == 0 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if iid == 0 {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let Ok(interface) = read_guid(memory, iid) else {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        };
+        if !Self::is_query_heap_iid(&interface) {
+            self.d3d12.note(METHOD, E_NOINTERFACE as u32);
+            return Ok((E_NOINTERFACE, GdkStatus::Success));
+        }
+        let mut raw = [0_u8; 12];
+        if memory.read(desc, &mut raw).is_err() {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let kind = u32::from_le_bytes(raw[0..4].try_into().expect("kind"));
+        let count = u32::from_le_bytes(raw[4..8].try_into().expect("count"));
+        let nodes = u32::from_le_bytes(raw[8..12].try_into().expect("nodes"));
+        let vtable_bytes = (crate::d3d12::QUERY_HEAP_SLOT_COUNT as u64) * 8;
+        let (storage, _reused) = if let Some(storage) = self.d3d12.free_query_heap_objects.pop() {
+            (storage, true)
+        } else {
+            let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+            if !status.is_success() {
+                self.d3d12.note(METHOD, E_OUTOFMEMORY as u32);
+                return Ok((E_OUTOFMEMORY, GdkStatus::Success));
+            }
+            (storage, false)
+        };
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::QUERY_HEAP_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_query_heap_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        if memory.write(storage, &vtable.to_le_bytes()).is_err()
+            || memory.write(storage + 8, &1_u32.to_le_bytes()).is_err()
+            || memory.write(storage + 12, &0_u32.to_le_bytes()).is_err()
+        {
+            self.d3d12.free_query_heap_objects.push(storage);
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if write_pointer(memory, out, storage).is_err() {
+            self.d3d12.free_query_heap_objects.push(storage);
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+            eprintln!(
+                "[D3D12] D3D12CreateQueryHeap kind={kind} count={count} nodes={nodes} iid={interface:x?} -> object=0x{storage:x}"
+            );
+        }
+        self.d3d12.query_heap_creates = self.d3d12.query_heap_creates.saturating_add(1);
+        self.d3d12
+            .query_heaps
+            .insert(storage, crate::d3d12::QueryHeapRecord { refs: 1 });
+        self.d3d12.add_ref();
+        self.d3d12.note(METHOD, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Drops one guest reference to a query heap object and frees its guest page when the
+    /// count reaches zero.
+    #[cfg(target_os = "macos")]
+    fn release_query_heap_reference(&mut self, this: u64) -> u32 {
+        let Some(record) = self.d3d12.query_heaps.get_mut(&this) else {
+            return 0;
+        };
+        record.refs = record.refs.saturating_sub(1);
+        let refs = record.refs;
+        if refs == 0 {
+            self.d3d12.query_heaps.remove(&this);
+            self.d3d12.free_query_heap_objects.push(this);
+            self.d3d12.query_heap_releases = self.d3d12.query_heap_releases.saturating_add(1);
+            self.d3d12.release();
+        }
+        refs
+    }
+
+    /// Dispatches one method on a live guest `ID3D12QueryHeap`.
+    #[cfg(target_os = "macos")]
+    fn d3d12_query_heap_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        if !self.d3d12.query_heaps.contains_key(&this) {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        match function {
+            "D3D12QueryHeapQueryInterface" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface
+                    .as_ref()
+                    .is_none_or(|interface| !Self::is_query_heap_iid(interface))
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                if write_pointer(memory, out, this).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let record = self
+                    .d3d12
+                    .query_heaps
+                    .get_mut(&this)
+                    .expect("checked query heap");
+                record.refs = record.refs.saturating_add(1);
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12QueryHeapAddRef" => {
+                let record = self
+                    .d3d12
+                    .query_heaps
+                    .get_mut(&this)
+                    .expect("checked query heap");
+                record.refs = record.refs.saturating_add(1);
+                let refs = record.refs;
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12QueryHeapRelease" => {
+                let refs = self.release_query_heap_reference(this);
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12QueryHeapGetDevice" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_DEVICE11)
+                    && interface != Some(crate::d3d12::ID3D12_DEVICE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                let device = self.d3d12.object.unwrap_or(0);
+                if write_pointer(memory, out, device).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.add_ref();
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12QueryHeapSetName" => {
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            _ => {
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+        }
+    }
+
+    /// Returns the guest address for one `ID3D12PipelineState`-shaped object: a 16-byte header
+    /// and its vtable, 208 bytes in all. Freed objects are reused first; new objects are packed
+    /// into 64 KiB guest-heap pages so thousands of pipeline states cost about 208 bytes each
+    /// instead of one 64 KiB allocation granularity each. Returns None when the guest heap
+    /// cannot grow.
+    #[cfg(target_os = "macos")]
+    fn allocate_pipeline_state_storage(
+        &mut self,
+        memory: &mut dyn Memory,
+    ) -> Result<Option<u64>, GdkError> {
+        const OBJECT_BYTES: u64 = 16 + (crate::d3d12::PIPELINE_STATE_SLOT_COUNT as u64) * 8;
+        const PAGE_BYTES: u64 = ALLOCATION_GRANULARITY;
+        if let Some(storage) = self.d3d12.free_pipeline_state_objects.pop() {
+            return Ok(Some(storage));
+        }
+        if self.d3d12.pipeline_state_page_next + OBJECT_BYTES <= self.d3d12.pipeline_state_page_end
+        {
+            let storage = self.d3d12.pipeline_state_page_next;
+            self.d3d12.pipeline_state_page_next += OBJECT_BYTES;
+            return Ok(Some(storage));
+        }
+        let (base, status) = self.virtual_alloc(memory, &[0, PAGE_BYTES])?;
+        if !status.is_success() || base == 0 {
+            return Ok(None);
+        }
+        self.d3d12.pipeline_state_page_next = base + OBJECT_BYTES;
+        self.d3d12.pipeline_state_page_end = base + PAGE_BYTES;
+        Ok(Some(base))
+    }
+
+    /// Device slot 62: console `CreateComputePipelineStateX(this, desc, 0, 0, iid, out)`.
+    ///
+    /// The 0x38-byte compute descriptor is validated and its root signature and shader bytecode
+    /// are recorded on a reference-counted `ID3D12PipelineState`-shaped object. The DXBC bytes
+    /// are not compiled or lowered to Metal, so success does not mean GPU work can run;
+    /// command-list methods that need a compiled pipeline stay unsupported.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_compute_pipeline_state_x(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12CreateComputePipelineStateX";
+        const DESC_BYTES: usize = 0x38;
+        const MAX_SHADER_BYTES: u64 = 64 * 1024 * 1024;
+        let desc = arguments.get(1).copied().unwrap_or(0);
+        let reserved0 = arguments.get(2).copied().unwrap_or(0);
+        let reserved1 = arguments.get(3).copied().unwrap_or(0);
+        let iid = arguments.get(4).copied().unwrap_or(0);
+        let out = arguments.get(5).copied().unwrap_or(0);
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if iid == 0 {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let Ok(interface) = read_guid(memory, iid) else {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        };
+        if interface != crate::d3d12::ID3D12_PIPELINE_STATE
+            && interface != crate::d3d12::IID_IUNKNOWN
+        {
+            self.d3d12.note(METHOD, E_NOINTERFACE as u32);
+            return Ok((E_NOINTERFACE, GdkStatus::Success));
+        }
+        if reserved0 != 0 || reserved1 != 0 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if desc == 0 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut raw = [0_u8; DESC_BYTES];
+        if memory.read(desc, &mut raw).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let root_signature = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+        let shader_pointer = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+        let shader_size = u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes"));
+        let node_mask = u32::from_le_bytes(raw[24..28].try_into().expect("4 bytes"));
+        let cached_pointer = u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes"));
+        let cached_size = u64::from_le_bytes(raw[40..48].try_into().expect("8 bytes"));
+        let flags = u32::from_le_bytes(raw[48..52].try_into().expect("4 bytes"));
+        if root_signature != 0 && !self.d3d12.root_signatures.contains_key(&root_signature) {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if shader_pointer == 0 || !(4..=MAX_SHADER_BYTES).contains(&shader_size) {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut shader_header = [0_u8; 4];
+        if memory.read(shader_pointer, &mut shader_header).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        // Confirm the whole declared bytecode range is readable without copying it to the host.
+        let mut remaining = shader_size;
+        let mut at = shader_pointer;
+        let mut scratch = [0_u8; 4096];
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(0);
+            if memory.read(at, &mut scratch[..chunk]).is_err() {
+                self.d3d12.note(METHOD, E_POINTER as u32);
+                return Ok((E_POINTER, GdkStatus::Success));
+            }
+            at = at.saturating_add(chunk as u64);
+            remaining -= chunk as u64;
+        }
+        if cached_size != 0 {
+            if cached_pointer == 0 || cached_size > MAX_SHADER_BYTES {
+                self.d3d12.note(METHOD, E_INVALIDARG as u32);
+                return Ok((E_INVALIDARG, GdkStatus::Success));
+            }
+            let mut cached = vec![0_u8; usize::try_from(cached_size).unwrap_or(0)];
+            if memory.read(cached_pointer, &mut cached).is_err() {
+                self.d3d12.note(METHOD, E_POINTER as u32);
+                return Ok((E_POINTER, GdkStatus::Success));
+            }
+        }
+        if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+            eprintln!(
+                "[D3D12] compute PSO desc root_signature=0x{root_signature:x} shader=0x{shader_pointer:x} bytes={shader_size} magic={:02x?} node_mask=0x{node_mask:x} cached=0x{cached_pointer:x}/{cached_size} flags=0x{flags:x}",
+                shader_header
+            );
+        }
+        let Some(storage) = self.allocate_pipeline_state_storage(memory)? else {
+            self.d3d12.note(METHOD, E_OUTOFMEMORY as u32);
+            return Ok((E_OUTOFMEMORY, GdkStatus::Success));
+        };
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::PIPELINE_STATE_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_pipeline_state_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        if write_pointer(memory, out, storage).is_err() {
+            self.d3d12.free_pipeline_state_objects.push(storage);
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if root_signature != 0 {
+            if let Some(record) = self.d3d12.root_signatures.get_mut(&root_signature) {
+                record.refs = record.refs.saturating_add(1);
+            }
+        }
+        self.d3d12.pipeline_states.insert(
+            storage,
+            crate::d3d12::PipelineStateRecord {
+                refs: 1,
+                root_signature,
+                shader_pointer,
+                shader_size,
+                shader_magic: shader_header,
+                node_mask,
+                flags,
+                stages: vec![crate::d3d12::PipelineShaderStage {
+                    stage: 6,
+                    code: shader_pointer,
+                    size: shader_size,
+                    magic: shader_header,
+                }],
+                compute: true,
+                native: None,
+            },
+        );
+        self.d3d12.pipeline_state_creates = self.d3d12.pipeline_state_creates.saturating_add(1);
+        self.d3d12.compute_pipeline_state_creates =
+            self.d3d12.compute_pipeline_state_creates.saturating_add(1);
+        self.d3d12.add_ref();
+        self.d3d12.note(METHOD, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Device slot 86: console `CreatePipelineState(this, desc, iid, out)`.
+    ///
+    /// `desc` points to a `{size, stream}` pair. The stream is a sequence of subobjects: a
+    /// 4-byte kind, then data padded to 8 bytes. Shader subobjects (kinds 1..=6, 23 and 24,
+    /// 24 bytes) carry the bytecode pointer at +8 and its size at +16; kind 0 (16 bytes) carries
+    /// the root signature at +8. The stream is validated and its shaders, root signature and
+    /// compute/graphics class are recorded on a reference-counted `ID3D12PipelineState`-shaped
+    /// object. Bytecode is not compiled or lowered to Metal yet.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_pipeline_state(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12CreatePipelineState";
+        const DESC_BYTES: usize = 16;
+        const MAX_STREAM_BYTES: u64 = 1024 * 1024;
+        const MAX_SHADER_BYTES: u64 = 64 * 1024 * 1024;
+        // Every rejection stores its reason and, with D3D12 tracing on, prints it beside the
+        // call so a title run shows exactly which stream byte was refused.
+        macro_rules! reject {
+            ($hresult:expr, $message:expr) => {{
+                let message: String = $message;
+                self.d3d12.note_command_list_error(message.clone());
+                if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                    eprintln!("[D3D12] pipeline stream rejected: {message}");
+                }
+                self.d3d12.note(METHOD, $hresult as u32);
+                return Ok(($hresult, GdkStatus::Success));
+            }};
+        }
+        let desc = arguments.get(1).copied().unwrap_or(0);
+        let iid = arguments.get(2).copied().unwrap_or(0);
+        let out = arguments.get(3).copied().unwrap_or(0);
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if iid == 0 {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let Ok(interface) = read_guid(memory, iid) else {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        };
+        if interface != crate::d3d12::ID3D12_PIPELINE_STATE
+            && interface != crate::d3d12::IID_IUNKNOWN
+        {
+            self.d3d12.note(METHOD, E_NOINTERFACE as u32);
+            return Ok((E_NOINTERFACE, GdkStatus::Success));
+        }
+        if desc == 0 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut raw_desc = [0_u8; DESC_BYTES];
+        if memory.read(desc, &mut raw_desc).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let stream_size = u64::from_le_bytes(raw_desc[0..8].try_into().expect("size"));
+        let stream_pointer = u64::from_le_bytes(raw_desc[8..16].try_into().expect("stream"));
+        let tracing = std::env::var_os("ARCANE_TRACE_D3D12").is_some();
+        if tracing {
+            eprintln!(
+                "[D3D12] pipeline stream desc=0x{desc:x} size={stream_size} stream=0x{stream_pointer:x}"
+            );
+        }
+        if stream_pointer == 0 || !(8..=MAX_STREAM_BYTES).contains(&stream_size) {
+            reject!(
+                E_INVALIDARG,
+                format!(
+                    "pipeline stream description size={stream_size} stream=0x{stream_pointer:x} is out of bounds"
+                )
+            );
+        }
+        let mut stream = vec![0_u8; stream_size as usize];
+        if memory.read(stream_pointer, &mut stream).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if tracing {
+            let shown = stream.len().min(96);
+            eprintln!("[D3D12] pipeline stream head={:02x?}", &stream[..shown]);
+        }
+        let mut at = 0_usize;
+        let mut stages: Vec<crate::d3d12::PipelineShaderStage> = Vec::new();
+        let mut shader_blobs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut root_signature = 0_u64;
+        let mut has_compute = false;
+        let mut has_graphics = false;
+        while at + 8 <= stream.len() {
+            let kind = u32::from_le_bytes(stream[at..at + 4].try_into().expect("kind"));
+            let Some(size) = pipeline_subobject_bytes(kind) else {
+                reject!(
+                    E_INVALIDARG,
+                    format!(
+                        "pipeline stream subobject kind {kind} at offset {at} has no verified console size"
+                    )
+                );
+            };
+            if at + size > stream.len() {
+                reject!(
+                    E_INVALIDARG,
+                    format!(
+                        "pipeline stream subobject kind {kind} at offset {at} needs {size} bytes but only {} remain",
+                        stream.len() - at
+                    )
+                );
+            }
+            let data = &stream[at..at + size];
+            if let Some(stage) = pipeline_shader_stage(kind) {
+                let code = u64::from_le_bytes(data[8..16].try_into().expect("code"));
+                let bytecode_size = u64::from_le_bytes(data[16..24].try_into().expect("size"));
+                // The title writes a subobject for stages it does not use as a null code pointer
+                // with size zero. Such a stage is skipped; only a half-empty shader is refused.
+                if code != 0 || bytecode_size != 0 {
+                    if code == 0 || !(4..=MAX_SHADER_BYTES).contains(&bytecode_size) {
+                        reject!(
+                        E_INVALIDARG,
+                        format!(
+                            "pipeline stream shader stage {stage} has a null pointer or invalid size {bytecode_size}"
+                        )
+                    );
+                    }
+                    // Read the whole declared bytecode range once: its first bytes are the
+                    // container magic and the bytes themselves are decoded below for the
+                    // native GFX10 stage programs.
+                    let bytecode_length = usize::try_from(bytecode_size).unwrap_or(0);
+                    let mut bytecode = vec![0_u8; bytecode_length];
+                    if memory.read(code, &mut bytecode).is_err() {
+                        self.d3d12.note(METHOD, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    let magic: [u8; 4] = bytecode[..4].try_into().expect("validated shader size");
+                    shader_blobs.push((stage, bytecode));
+                    if stage == 6 {
+                        has_compute = true;
+                    } else {
+                        has_graphics = true;
+                    }
+                    stages.push(crate::d3d12::PipelineShaderStage {
+                        stage,
+                        code,
+                        size: bytecode_size,
+                        magic,
+                    });
+                }
+            } else if kind == 0 {
+                let named = u64::from_le_bytes(data[8..16].try_into().expect("root signature"));
+                if named != 0 {
+                    if !self.d3d12.root_signatures.contains_key(&named) {
+                        reject!(
+                            E_INVALIDARG,
+                            format!("pipeline stream root signature 0x{named:x} is not live")
+                        );
+                    }
+                    root_signature = named;
+                }
+            }
+            at += size;
+        }
+        if at != stream.len() {
+            reject!(
+                E_INVALIDARG,
+                format!(
+                    "pipeline stream has {} trailing byte(s) that do not form a subobject",
+                    stream.len() - at
+                )
+            );
+        }
+        if stages.is_empty() {
+            reject!(
+                E_INVALIDARG,
+                "pipeline stream has no shader stage with bytecode".to_owned()
+            );
+        }
+        if has_compute == has_graphics {
+            reject!(
+                E_INVALIDARG,
+                format!(
+                    "pipeline stream must describe exactly one compute or graphics pipeline (stages: {})",
+                    stages.len()
+                )
+            );
+        }
+        if has_compute && stages.len() != 1 {
+            reject!(
+                E_INVALIDARG,
+                format!(
+                    "a compute pipeline stream must hold exactly one compute shader, found {}",
+                    stages.len()
+                )
+            );
+        }
+        let first = stages.first().copied().expect("at least one shader stage");
+        if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+            let summary: Vec<String> = stages
+                .iter()
+                .map(|stage| {
+                    format!(
+                        "stage={} code=0x{:x} bytes={} magic={:02x?}",
+                        stage.stage, stage.code, stage.size, stage.magic
+                    )
+                })
+                .collect();
+            eprintln!(
+                "[D3D12] pipeline stream root_signature=0x{root_signature:x} compute={has_compute} stages=[{}]",
+                summary.join("; ")
+            );
+        }
+        // Decode the native GFX10 stages (`XBCH`/`FSSM`) that each shader container carries.
+        // A decode failure never fails the pipeline-state create; it is counted and reported so
+        // a later draw lowering refuses the state instead of using an incomplete program.
+        let mut native_stages: Vec<crate::native_shader::NativeStage> = Vec::new();
+        let mut native_failed = false;
+        for (stage, bytecode) in &shader_blobs {
+            self.d3d12.native_shader_decodes = self.d3d12.native_shader_decodes.saturating_add(1);
+            match crate::native_shader::decode_native_stages(bytecode) {
+                Ok(decoded) => {
+                    self.d3d12.native_shader_stages = self
+                        .d3d12
+                        .native_shader_stages
+                        .saturating_add(decoded.len() as u64);
+                    native_stages.extend(decoded);
+                }
+                Err(reason) => {
+                    native_failed = true;
+                    let message = format!("shader stage {stage}: {reason}");
+                    self.d3d12.native_shader_decode_failures =
+                        self.d3d12.native_shader_decode_failures.saturating_add(1);
+                    if tracing {
+                        eprintln!("[D3D12] pipeline native shader rejected: {message}");
+                    }
+                    self.d3d12.last_native_shader_error = Some(message);
+                }
+            }
+        }
+        let native = if native_failed || native_stages.is_empty() {
+            None
+        } else {
+            let program = crate::native_shader::NativeProgram::from_stages(native_stages);
+            let key = program.fingerprint();
+            match self.d3d12.native_programs.get(&key) {
+                Some(cached) if cached.stages == program.stages => Some(Arc::clone(cached)),
+                Some(_) => Some(Arc::new(program)),
+                None => {
+                    let shared = Arc::new(program);
+                    self.d3d12.native_programs.insert(key, Arc::clone(&shared));
+                    Some(shared)
+                }
+            }
+        };
+        if tracing {
+            match native.as_deref() {
+                Some(program) => {
+                    let summary: Vec<String> = program
+                        .stages
+                        .iter()
+                        .map(|stage| {
+                            format!(
+                                "{} words={} endpgm={} wave32={} vgprs={} sgprs={} root={} used={} in={} out={} patches={}",
+                                stage.stage.label(),
+                                stage.code.len(),
+                                stage
+                                    .endpgm_word
+                                    .map_or_else(|| "none".to_owned(), |word| word.to_string()),
+                                stage.wave32,
+                                stage.vgprs,
+                                stage.sgprs,
+                                stage.root_params.len(),
+                                stage.used_resources.len(),
+                                stage.inputs,
+                                stage.outputs,
+                                stage.export_patches
+                            )
+                        })
+                        .collect();
+                    eprintln!("[D3D12] pipeline native stages=[{}]", summary.join("; "));
+                }
+                None => eprintln!("[D3D12] pipeline native stages=none"),
+            }
+        }
+        let Some(storage) = self.allocate_pipeline_state_storage(memory)? else {
+            self.d3d12.note(METHOD, E_OUTOFMEMORY as u32);
+            return Ok((E_OUTOFMEMORY, GdkStatus::Success));
+        };
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::PIPELINE_STATE_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_pipeline_state_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        if write_pointer(memory, out, storage).is_err() {
+            self.d3d12.free_pipeline_state_objects.push(storage);
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if root_signature != 0 {
+            if let Some(record) = self.d3d12.root_signatures.get_mut(&root_signature) {
+                record.refs = record.refs.saturating_add(1);
+            }
+        }
+        self.d3d12.pipeline_states.insert(
+            storage,
+            crate::d3d12::PipelineStateRecord {
+                refs: 1,
+                root_signature,
+                shader_pointer: first.code,
+                shader_size: first.size,
+                shader_magic: first.magic,
+                node_mask: 0,
+                flags: 0,
+                stages,
+                compute: has_compute,
+                native,
+            },
+        );
+        self.d3d12.pipeline_state_creates = self.d3d12.pipeline_state_creates.saturating_add(1);
+        if has_compute {
+            self.d3d12.compute_pipeline_state_creates =
+                self.d3d12.compute_pipeline_state_creates.saturating_add(1);
+        } else {
+            self.d3d12.graphics_pipeline_state_creates =
+                self.d3d12.graphics_pipeline_state_creates.saturating_add(1);
+        }
+        self.d3d12.add_ref();
+        self.d3d12.note(METHOD, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Drops one guest reference to a compute pipeline state object and releases its root
+    /// signature reference when the pipeline object is destroyed.
+    #[cfg(target_os = "macos")]
+    fn release_pipeline_state(&mut self, this: u64) -> u32 {
+        let root_signature = {
+            let Some(record) = self.d3d12.pipeline_states.get_mut(&this) else {
+                return 0;
+            };
+            record.refs = record.refs.saturating_sub(1);
+            if record.refs != 0 {
+                return record.refs;
+            }
+            record.root_signature
+        };
+        self.d3d12.pipeline_states.remove(&this);
+        self.d3d12.free_pipeline_state_objects.push(this);
+        self.d3d12.pipeline_state_releases = self.d3d12.pipeline_state_releases.saturating_add(1);
+        if root_signature != 0 {
+            self.release_root_signature_reference(root_signature);
+        }
+        self.d3d12.release();
+        0
+    }
+
+    /// Dispatches one method on a live guest `ID3D12PipelineState`.
+    #[cfg(target_os = "macos")]
+    fn d3d12_pipeline_state_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        if !self.d3d12.pipeline_states.contains_key(&this) {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        match function {
+            "D3D12PipelineStateQueryInterface" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_PIPELINE_STATE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                if write_pointer(memory, out, this).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let record = self
+                    .d3d12
+                    .pipeline_states
+                    .get_mut(&this)
+                    .expect("checked pipeline state");
+                record.refs = record.refs.saturating_add(1);
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12PipelineStateAddRef" => {
+                let record = self
+                    .d3d12
+                    .pipeline_states
+                    .get_mut(&this)
+                    .expect("checked pipeline state");
+                record.refs = record.refs.saturating_add(1);
+                let refs = record.refs;
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12PipelineStateRelease" => {
+                let refs = self.release_pipeline_state(this);
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12PipelineStateSetName" => {
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12PipelineStateGetDevice" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_DEVICE11)
+                    && interface != Some(crate::d3d12::ID3D12_DEVICE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                let device = self.d3d12.object.unwrap_or(0);
+                if write_pointer(memory, out, device).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.add_ref();
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            _ => {
+                // Private-data storage and GetCachedBlob are not modelled; return E_NOTIMPL
+                // instead of inventing metadata or a blob the pipeline never cached.
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+        }
+    }
+
+    /// `XGSuggestSwizzleMode(const D3D12_RESOURCE_DESC*, flags, UINT32* layout)`: choose a
+    /// console swizzle layout for a resource description. The observed title call passes
+    /// flags 0 and writes the result back into the description's layout field. Only the
+    /// documented automatic choice is modelled; non-zero option flags are refused.
+    fn suggest_swizzle_mode(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let desc = arguments.first().copied().unwrap_or(0);
+        let options = arguments.get(1).copied().unwrap_or(0) as u32;
+        let out = arguments.get(2).copied().unwrap_or(0);
+        if desc == 0 || out == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut raw = [0_u8; 0x38];
+        if memory.read(desc, &mut raw).is_err() {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if options != 0 {
+            return Ok((E_NOTIMPL, GdkStatus::Success));
+        }
+        let dimension = u32::from_le_bytes(raw[0..4].try_into().expect("dimension"));
+        let width = u64::from_le_bytes(raw[16..24].try_into().expect("width"));
+        let flags = u32::from_le_bytes(raw[48..52].try_into().expect("flags"));
+        if !(2..=4).contains(&dimension) || width == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        const SWIZZLED: u32 = 0x100;
+        let layout = if dimension == 2 {
+            SWIZZLED
+        } else if flags & 2 != 0 {
+            SWIZZLED | 0x18
+        } else if flags & 1 != 0 {
+            SWIZZLED | 0x1b
+        } else {
+            SWIZZLED | 0x05
+        };
+        if memory.write(out, &layout.to_le_bytes()).is_err() {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Allocates one guest texture-computer object from the free list or a 64 KiB arena.
+    /// Texture loading creates one computer per resource, so one guest page per object would
+    /// consume too much of the bounded GDK heap.
+    #[cfg(target_os = "macos")]
+    fn allocate_texture_computer_storage(
+        &mut self,
+        memory: &mut dyn Memory,
+    ) -> Result<Option<u64>, GdkError> {
+        const ARENA_BYTES: u64 = 64 * 1024;
+        const OBJECT_BYTES: u64 = 16 + (crate::d3d12::XG_TEXTURE_COMPUTER_SLOT_COUNT as u64) * 8;
+        if let Some(storage) = self.d3d12.free_texture_computer_objects.pop() {
+            return Ok(Some(storage));
+        }
+        if self.d3d12.texture_computer_arena_next == 0
+            || self.d3d12.texture_computer_arena_next + OBJECT_BYTES
+                > self.d3d12.texture_computer_arena_end
+        {
+            let (base, status) = self.virtual_alloc(memory, &[0, ARENA_BYTES])?;
+            if !status.is_success() {
+                return Ok(None);
+            }
+            self.d3d12.texture_computer_arena_next = base;
+            self.d3d12.texture_computer_arena_end = base + ARENA_BYTES;
+        }
+        let storage = self.d3d12.texture_computer_arena_next;
+        self.d3d12.texture_computer_arena_next += OBJECT_BYTES;
+        Ok(Some(storage))
+    }
+
+    /// `XGCreateTextureComputer(const D3D12_RESOURCE_DESC*, XGTextureComputer**)`: creates a
+    /// reference-counted guest object whose linear layout comes from the resource description.
+    /// The title does not check the HRESULT, so an allocation failure still leaves a null output.
+    #[cfg(target_os = "macos")]
+    fn create_texture_computer(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let desc_pointer = arguments.first().copied().unwrap_or(0);
+        let out = arguments.get(1).copied().unwrap_or(0);
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if desc_pointer == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut raw = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+        if memory.read(desc_pointer, &mut raw).is_err() {
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let desc = crate::d3d12::ResourceDesc::parse(&raw);
+        if !(1..=4).contains(&desc.dimension) || desc.width == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if desc.dimension != 1 && desc.height == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let Some(storage) = self.allocate_texture_computer_storage(memory)? else {
+            return Ok((E_OUTOFMEMORY, GdkStatus::Success));
+        };
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::XG_TEXTURE_COMPUTER_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &xg_texture_computer_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        if write_pointer(memory, out, storage).is_err() {
+            self.d3d12.free_texture_computer_objects.push(storage);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let record = crate::d3d12::TextureComputerRecord::from_desc(desc);
+        if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+            eprintln!(
+                "[XG] XGCreateTextureComputer this=0x{storage:x} dim={} {}x{}x{} mips={} fmt={} layout=0x{:x} size={} align={}",
+                desc.dimension, desc.width, desc.height, desc.depth_or_array,
+                desc.mip_levels, desc.format, desc.layout, record.size_bytes, record.alignment
+            );
+        }
+        self.d3d12.texture_computers.insert(storage, record);
+        self.d3d12.texture_computer_creates = self.d3d12.texture_computer_creates.saturating_add(1);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Dispatches one method on a live guest `XGTextureComputer`.
+    #[cfg(target_os = "macos")]
+    fn texture_computer_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        let Some(record) = self.d3d12.texture_computers.get(&this).cloned() else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        match function {
+            "XGTextureComputerAddRef" => {
+                let refs = if let Some(entry) = self.d3d12.texture_computers.get_mut(&this) {
+                    entry.refs = entry.refs.saturating_add(1);
+                    entry.refs
+                } else {
+                    return Ok((0, GdkStatus::Success));
+                };
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "XGTextureComputerRelease" => {
+                let refs = if let Some(entry) = self.d3d12.texture_computers.get_mut(&this) {
+                    entry.refs = entry.refs.saturating_sub(1);
+                    entry.refs
+                } else {
+                    return Ok((0, GdkStatus::Success));
+                };
+                if refs == 0 {
+                    self.d3d12.texture_computers.remove(&this);
+                    self.d3d12.free_texture_computer_objects.push(this);
+                    self.d3d12.texture_computer_releases =
+                        self.d3d12.texture_computer_releases.saturating_add(1);
+                }
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "XGTextureComputerGetResourceSizeBytes" => Ok((record.size_bytes, GdkStatus::Success)),
+            "XGTextureComputerGetResourceBaseAlignmentBytes" => {
+                Ok((record.alignment, GdkStatus::Success))
+            }
+            "XGTextureComputerGetMipLevelOffsetBytes" => {
+                let plane = arguments.get(1).copied().unwrap_or(0);
+                let mip = arguments.get(2).copied().unwrap_or(0);
+                let offset = if plane == 0 {
+                    u32::try_from(mip)
+                        .ok()
+                        .and_then(|mip| record.level(mip))
+                        .map_or(0, |level| level.offset)
+                } else {
+                    0
+                };
+                Ok((offset, GdkStatus::Success))
+            }
+            "XGTextureComputerGetTexelElementOffsetBytes" => {
+                let plane = arguments.get(1).copied().unwrap_or(0);
+                let mip = arguments.get(2).copied().unwrap_or(0);
+                let x = arguments.get(3).copied().unwrap_or(0);
+                let y = arguments.get(4).copied().unwrap_or(0);
+                let z = arguments.get(5).copied().unwrap_or(0);
+                let bit_out = arguments.get(7).copied().unwrap_or(0);
+                let Some(level) = u32::try_from(mip).ok().and_then(|mip| record.level(mip)) else {
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                if plane != 0 {
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let (block_bytes, block_width, block_height) =
+                    crate::d3d12::format_blocks(record.desc.format).unwrap_or((4, 1, 1));
+                let column = x / block_width;
+                let row = y / block_height;
+                if z >= level.depth || row >= level.rows {
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let offset = level
+                    .offset
+                    .saturating_add(z.saturating_mul(level.row_pitch).saturating_mul(level.rows))
+                    .saturating_add(row.saturating_mul(level.row_pitch))
+                    .saturating_add(column.saturating_mul(block_bytes));
+                if bit_out != 0 && memory.write(bit_out, &0_u32.to_le_bytes()).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                Ok((offset, GdkStatus::Success))
+            }
+            "XGTextureComputerCopyIntoSubresource" => {
+                self.texture_computer_copy(memory, &record, arguments, true)
+            }
+            "XGTextureComputerCopyFromSubresource" => {
+                self.texture_computer_copy(memory, &record, arguments, false)
+            }
+            // Layout, coordinate and tiling structures have no observed caller yet; report
+            // E_NOTIMPL rather than fabricate a console-specific output layout.
+            _ => Ok((E_NOTIMPL, GdkStatus::Success)),
+        }
+    }
+
+    /// Copies rows between a guest linear buffer and the computer's linear resource layout.
+    /// Slot 8 is `(this, resource, plane, subresource, linear, row_pitch, slice_pitch)`; slot 9
+    /// is the reverse direction `(this, linear, plane, subresource, unused, resource,
+    /// row_pitch, slice_pitch)`.
+    #[cfg(target_os = "macos")]
+    fn texture_computer_copy(
+        &mut self,
+        memory: &mut dyn Memory,
+        record: &crate::d3d12::TextureComputerRecord,
+        arguments: &[u64],
+        into_resource: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let (linear, plane, subresource, resource, row_pitch, slice_pitch) = if into_resource {
+            (
+                arguments.get(4).copied().unwrap_or(0),
+                arguments.get(2).copied().unwrap_or(0) as u32,
+                arguments.get(3).copied().unwrap_or(0) as u32,
+                arguments.get(1).copied().unwrap_or(0),
+                arguments.get(5).copied().unwrap_or(0),
+                arguments.get(6).copied().unwrap_or(0),
+            )
+        } else {
+            (
+                arguments.get(1).copied().unwrap_or(0),
+                arguments.get(2).copied().unwrap_or(0) as u32,
+                arguments.get(3).copied().unwrap_or(0) as u32,
+                arguments.get(5).copied().unwrap_or(0),
+                arguments.get(6).copied().unwrap_or(0),
+                arguments.get(7).copied().unwrap_or(0),
+            )
+        };
+        let mip = subresource % record.mip_count.max(1);
+        let Some(level) = record.level(mip) else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        let Some(destination_offset) = record.destination_offset(subresource, mip) else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        if plane != 0 || linear == 0 || resource == 0 || level.row_bytes == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let Ok(row_bytes) = usize::try_from(level.row_bytes) else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        if row_bytes > 64 * 1024 * 1024 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let source_row_pitch = if row_pitch != 0 {
+            // The public signature types both pitches as UINT; the guest writes only the low
+            // 32 bits of the stack slot, so discard any stale high half.
+            row_pitch & 0xffff_ffff
+        } else {
+            level.row_pitch
+        };
+        let source_slice_pitch = if slice_pitch != 0 {
+            slice_pitch & 0xffff_ffff
+        } else {
+            level.row_pitch.saturating_mul(level.rows)
+        };
+        let resource_base = resource.saturating_add(destination_offset);
+        let mut buffer = vec![0_u8; row_bytes];
+        let mut failed = false;
+        let mut failed_detail = String::new();
+        'copy: for z in 0..level.depth {
+            let resource_z = resource_base
+                .saturating_add(z.saturating_mul(level.row_pitch).saturating_mul(level.rows));
+            let linear_z = linear.saturating_add(z.saturating_mul(source_slice_pitch));
+            for row in 0..level.rows {
+                let resource_row = resource_z.saturating_add(row.saturating_mul(level.row_pitch));
+                let linear_row = linear_z.saturating_add(row.saturating_mul(source_row_pitch));
+                let result = if into_resource {
+                    memory
+                        .read(linear_row, &mut buffer)
+                        .and_then(|()| memory.write(resource_row, &buffer))
+                } else {
+                    memory
+                        .read(resource_row, &mut buffer)
+                        .and_then(|()| memory.write(linear_row, &buffer))
+                };
+                if let Err(error) = result {
+                    failed = true;
+                    failed_detail = format!(
+                        "z={z} row={row} resource_row=0x{resource_row:x} linear_row=0x{linear_row:x} error={error:?}"
+                    );
+                    break 'copy;
+                }
+            }
+        }
+        if failed {
+            self.d3d12.texture_computer_copy_failures =
+                self.d3d12.texture_computer_copy_failures.saturating_add(1);
+            if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                eprintln!(
+                    "[XG] texture copy failed this=0x{:x} resource=0x{:x} linear=0x{:x} sub=0 subresource={} mip={} size={}x{} {failed_detail}",
+                    arguments.first().copied().unwrap_or(0),
+                    resource, linear, subresource, mip, level.row_bytes, level.rows
+                );
+            }
+            return Ok((E_FAIL, GdkStatus::Success));
+        }
+        self.d3d12.texture_computer_copies = self.d3d12.texture_computer_copies.saturating_add(1);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Device slot 74: `RegisterPagePoolX(this, gpu_address, page_count, handle_out)`. The
+    /// pool's pages are ordinary guest memory already mapped by `XMemMapPhysicalPages`; record
+    /// the range so GPU work can refer to it by a stable handle.
+    #[cfg(target_os = "macos")]
+    fn d3d12_register_page_pool_x(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12RegisterPagePoolX";
+        let address = arguments.get(1).copied().unwrap_or(0);
+        let pages = arguments.get(2).copied().unwrap_or(0);
+        let out = arguments.get(3).copied().unwrap_or(0);
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if address == 0 || pages == 0 || pages > (1 << 24) {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if !self
+            .d3d12
+            .page_pools
+            .iter()
+            .any(|(base, _)| *base == address)
+        {
+            self.d3d12.page_pools.push((address, pages));
+        }
+        if write_pointer(memory, out, address).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        self.d3d12.note(METHOD, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Device slot 41: desktop-compatible `CreateCommandSignature(this, desc, root, iid, out)`.
+    /// The descriptor is validated (byte stride, bounded argument count, readable argument
+    /// descs, node mask) and a reference-counted `ID3D12CommandSignature` object is returned.
+    /// The signature is recorded only; indirect command execution is not lowered to Metal.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_command_signature(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const METHOD: &str = "D3D12CreateCommandSignature";
+        const DESC_BYTES: usize = 24;
+        const ARGUMENT_DESC_BYTES: usize = 16;
+        const MAX_ARGUMENTS: u32 = 64;
+        let desc = arguments.get(1).copied().unwrap_or(0);
+        let root_signature = arguments.get(2).copied().unwrap_or(0);
+        let iid = arguments.get(3).copied().unwrap_or(0);
+        let out = arguments.get(4).copied().unwrap_or(0);
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if iid == 0 {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let Ok(interface) = read_guid(memory, iid) else {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        };
+        if interface != crate::d3d12::ID3D12_COMMAND_SIGNATURE
+            && interface != crate::d3d12::IID_IUNKNOWN
+        {
+            self.d3d12.note(METHOD, E_NOINTERFACE as u32);
+            return Ok((E_NOINTERFACE, GdkStatus::Success));
+        }
+        if desc == 0 {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut raw = [0_u8; DESC_BYTES];
+        if memory.read(desc, &mut raw).is_err() {
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let byte_stride = u32::from_le_bytes(raw[0..4].try_into().expect("stride"));
+        let argument_count = u32::from_le_bytes(raw[4..8].try_into().expect("argument count"));
+        let argument_descs = u64::from_le_bytes(raw[8..16].try_into().expect("argument descs"));
+        let node_mask = u32::from_le_bytes(raw[16..20].try_into().expect("node mask"));
+        if byte_stride == 0
+            || argument_count == 0
+            || argument_count > MAX_ARGUMENTS
+            || node_mask > 1
+            || (argument_count != 0 && argument_descs == 0)
+        {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let bytes = usize::try_from(argument_count)
+            .ok()
+            .and_then(|count| count.checked_mul(ARGUMENT_DESC_BYTES));
+        if let Some(bytes) = bytes {
+            let mut buffer = vec![0_u8; bytes];
+            if memory.read(argument_descs, &mut buffer).is_err() {
+                self.d3d12.note(METHOD, E_POINTER as u32);
+                return Ok((E_POINTER, GdkStatus::Success));
+            }
+        } else {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if root_signature != 0 && !self.d3d12.root_signatures.contains_key(&root_signature) {
+            self.d3d12.note(METHOD, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let vtable_bytes = (crate::d3d12::COMMAND_SIGNATURE_SLOT_COUNT as u64) * 8;
+        let storage = if let Some(storage) = self.d3d12.free_command_signature_objects.pop() {
+            storage
+        } else {
+            let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+            if !status.is_success() {
+                self.d3d12.note(METHOD, E_OUTOFMEMORY as u32);
+                return Ok((E_OUTOFMEMORY, GdkStatus::Success));
+            }
+            storage
+        };
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::COMMAND_SIGNATURE_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_command_signature_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        if write_pointer(memory, out, storage).is_err() {
+            self.d3d12.free_command_signature_objects.push(storage);
+            self.d3d12.note(METHOD, E_POINTER as u32);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        if root_signature != 0 {
+            if let Some(record) = self.d3d12.root_signatures.get_mut(&root_signature) {
+                record.refs = record.refs.saturating_add(1);
+            }
+        }
+        self.d3d12.command_signatures.insert(
+            storage,
+            crate::d3d12::CommandSignatureRecord {
+                refs: 1,
+                root_signature,
+            },
+        );
+        self.d3d12.command_signature_creates =
+            self.d3d12.command_signature_creates.saturating_add(1);
+        self.d3d12.add_ref();
+        self.d3d12.note(METHOD, 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Drops one guest reference to a command signature and releases its root signature
+    /// reference when the object is destroyed.
+    #[cfg(target_os = "macos")]
+    fn release_command_signature(&mut self, this: u64) -> u32 {
+        let root_signature = {
+            let Some(record) = self.d3d12.command_signatures.get_mut(&this) else {
+                return 0;
+            };
+            record.refs = record.refs.saturating_sub(1);
+            if record.refs != 0 {
+                return record.refs;
+            }
+            record.root_signature
+        };
+        self.d3d12.command_signatures.remove(&this);
+        self.d3d12.free_command_signature_objects.push(this);
+        self.d3d12.command_signature_releases =
+            self.d3d12.command_signature_releases.saturating_add(1);
+        if root_signature != 0 {
+            self.release_root_signature_reference(root_signature);
+        }
+        self.d3d12.release();
+        0
+    }
+
+    /// Dispatches one method on a live guest `ID3D12CommandSignature`.
+    #[cfg(target_os = "macos")]
+    fn d3d12_command_signature_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        if !self.d3d12.command_signatures.contains_key(&this) {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        match function {
+            "D3D12CommandSignatureQueryInterface" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_COMMAND_SIGNATURE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                if write_pointer(memory, out, this).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let record = self
+                    .d3d12
+                    .command_signatures
+                    .get_mut(&this)
+                    .expect("checked command signature");
+                record.refs = record.refs.saturating_add(1);
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandSignatureAddRef" => {
+                let record = self
+                    .d3d12
+                    .command_signatures
+                    .get_mut(&this)
+                    .expect("checked command signature");
+                record.refs = record.refs.saturating_add(1);
+                let refs = record.refs;
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12CommandSignatureRelease" => {
+                let refs = self.release_command_signature(this);
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12CommandSignatureSetName" => {
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandSignatureGetDevice" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if iid == 0 || out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let interface = read_guid(memory, iid).ok();
+                if interface != Some(crate::d3d12::ID3D12_DEVICE11)
+                    && interface != Some(crate::d3d12::ID3D12_DEVICE)
+                    && interface != Some(crate::d3d12::IID_IUNKNOWN)
+                {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    return Ok((E_NOINTERFACE, GdkStatus::Success));
+                }
+                let device = self.d3d12.object.unwrap_or(0);
+                if write_pointer(memory, out, device).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.add_ref();
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            _ => {
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+        }
+    }
+
     /// Dispatches one method on a live guest `ID3D12CommandAllocator`. The allocator has no
     /// native allocation of its own; Reset is refused while an associated command list is open.
     #[cfg(target_os = "macos")]
@@ -5237,6 +9782,20 @@ impl Gdk {
                 self.d3d12.note(function, 0);
                 Ok((0, GdkStatus::Success))
             }
+            // Console slot 9 registers an allocator memory callback. The runtime owns no
+            // title-visible allocator callback contract, so this is accepted as a no-op and
+            // never calls into or stores the guest callback pointers.
+            "D3D12CommandAllocatorMemoryCallback" => {
+                if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                    eprintln!(
+                        "[D3D12] allocator memory callback this=0x{this:x} callback=0x{:x} context=0x{:x}",
+                        arguments.get(1).copied().unwrap_or(0),
+                        arguments.get(2).copied().unwrap_or(0)
+                    );
+                }
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
             // Private-data storage is not part of the observed title path. Refuse it explicitly
             // rather than returning success while silently discarding data.
             "D3D12CommandAllocatorGetPrivateData"
@@ -5275,8 +9834,104 @@ impl Gdk {
         }
     }
 
-    /// Dispatches one method on a live console command list. Only the observed lifecycle is
-    /// implemented; command slots without a verified Metal lowering are recorded and refused.
+    /// True when the checked command list is open. A closed list records the error and
+    /// reports E_FAIL through `note`, so the caller returns E_FAIL without changing state.
+    #[cfg(target_os = "macos")]
+    fn command_list_recording(&mut self, this: u64, function: &str) -> bool {
+        if self
+            .d3d12
+            .command_list(this)
+            .expect("checked command list")
+            .closed
+        {
+            self.d3d12.note_command_list_error(format!(
+                "{function} was called after Close; no command was recorded"
+            ));
+            self.d3d12.note(function, E_FAIL as u32);
+            return false;
+        }
+        true
+    }
+
+    /// Counts an accepted command-list call towards the supported-command totals.
+    #[cfg(target_os = "macos")]
+    fn note_command_list_accepted(&mut self, function: &str) {
+        self.d3d12.command_list_calls = self.d3d12.command_list_calls.saturating_add(1);
+        self.d3d12.supported_command_calls = self.d3d12.supported_command_calls.saturating_add(1);
+        self.d3d12.note(function, 0);
+    }
+
+    /// Resolves an attachment-view descriptor handle (a CPU handle inside a live RTV or DSV
+    /// heap) to the live resource named by the record `CreateRenderTargetView` /
+    /// `CreateDepthStencilView` wrote there: 4-byte tag (`RTV1` / `DSV1`), validity flag, then
+    /// the 8-byte resource handle.
+    #[cfg(target_os = "macos")]
+    fn d3d12_attachment_view_resource(
+        &self,
+        memory: &dyn Memory,
+        heap_type: u32,
+        tag: &[u8; 4],
+        handle: u64,
+    ) -> Result<u64, &'static str> {
+        if handle == 0 {
+            return Err("attachment view handle is null");
+        }
+        let Some(increment) = crate::d3d12::descriptor_increment(heap_type) else {
+            return Err("unknown attachment heap type");
+        };
+        if !self.d3d12_descriptor_range_in(heap_type, handle, u64::from(increment), false) {
+            return Err("attachment view handle is not inside a live descriptor heap of that type");
+        }
+        let mut header = [0_u8; 16];
+        if memory.read(handle, &mut header).is_err() {
+            return Err("attachment view record is not readable");
+        }
+        if &header[0..4] != tag {
+            return Err("descriptor at the handle is not a view of the expected type");
+        }
+        let described = u32::from_le_bytes(header[4..8].try_into().expect("flag"));
+        if described == 0 {
+            return Err("attachment view record has no description");
+        }
+        let resource = u64::from_le_bytes(header[8..16].try_into().expect("resource"));
+        if self.d3d12.resource(resource).is_none() {
+            return Err("attachment view names a resource that is not live");
+        }
+        Ok(resource)
+    }
+
+    /// Resolves a GPU virtual address range used by an index or vertex buffer view to its live
+    /// buffer, when the range lies inside one. A buffer that registers a GPU range must own the
+    /// whole range; otherwise the live resource table is searched for a buffer that covers it.
+    #[cfg(target_os = "macos")]
+    fn d3d12_buffer_view_range(&self, address: u64, bytes: u64) -> Result<u64, &'static str> {
+        if address == 0 || bytes == 0 {
+            return Err("buffer view has a null address or zero size");
+        }
+        let Some(end) = address.checked_add(bytes) else {
+            return Err("buffer view range overflows");
+        };
+        if let Some(resource) = self.d3d12.gpu_resource_at(address, bytes) {
+            return match self.d3d12.resource(resource) {
+                Some(record) if record.kind == crate::d3d12::ResourceKind::Buffer => Ok(resource),
+                _ => Err("buffer view range names a resource that is not a buffer"),
+            };
+        }
+        for (storage, record) in &self.d3d12.resources {
+            if let Some(buffer) = record.buffer() {
+                let base = record.placed_va.unwrap_or_else(|| buffer.gpu_address());
+                if address >= base && end <= base.saturating_add(record.bytes) {
+                    return Ok(*storage);
+                }
+            }
+        }
+        Err("buffer view range is not inside a live buffer")
+    }
+
+    /// Dispatches one method on a live console command list. Lifecycle methods, the supported
+    /// copy/barrier commands and the console frame-list setters are implemented; the setters
+    /// validate their input and record render state or a lowered operation, and command slots
+    /// without a verified Metal lowering are recorded and refused.
     #[cfg(target_os = "macos")]
     fn d3d12_command_list_call(
         &mut self,
@@ -5449,7 +10104,7 @@ impl Gdk {
                 self.d3d12.note(function, 0);
                 Ok((0, GdkStatus::Success))
             }
-            "D3D12CommandListReset" => {
+            "D3D12CommandListReset" | "D3D12CommandListResetX" => {
                 if !self
                     .d3d12
                     .command_list(this)
@@ -5537,6 +10192,7 @@ impl Gdk {
                 record.commands.clear();
                 record.operations.clear();
                 record.dropped_commands = 0;
+                record.state.clear();
                 self.d3d12.command_list_resets = self.d3d12.command_list_resets.saturating_add(1);
                 self.d3d12.note(function, 0);
                 Ok((0, GdkStatus::Success))
@@ -5554,8 +10210,13 @@ impl Gdk {
                     self.d3d12.note(function, E_FAIL as u32);
                     return Ok((E_FAIL, GdkStatus::Success));
                 }
-                // No pipeline, descriptor or viewport state is retained yet, so resetting the
-                // command-list state is complete without creating GPU work.
+                // ClearState drops the retained pipeline, descriptor and viewport state without
+                // creating GPU work.
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .clear();
                 self.d3d12.command_list_calls = self.d3d12.command_list_calls.saturating_add(1);
                 self.d3d12.supported_command_calls =
                     self.d3d12.supported_command_calls.saturating_add(1);
@@ -5698,13 +10359,13 @@ impl Gdk {
                 let destination_len = self
                     .d3d12
                     .resource(destination)
-                    .and_then(ResourceRecord::buffer)
-                    .map(MetalBuffer::len);
+                    .filter(|record| record.buffer().is_some())
+                    .map(|record| record.bytes);
                 let source_len = self
                     .d3d12
                     .resource(source)
-                    .and_then(ResourceRecord::buffer)
-                    .map(MetalBuffer::len);
+                    .filter(|record| record.buffer().is_some())
+                    .map(|record| record.bytes);
                 let (Some(destination_len), Some(source_len)) = (destination_len, source_len)
                 else {
                     self.d3d12.note_command_list_error(
@@ -5790,8 +10451,14 @@ impl Gdk {
                     return Ok((E_INVALIDARG, GdkStatus::Success));
                 };
                 let (Some(destination_len), Some(source_len)) = (
-                    destination_record.buffer().map(MetalBuffer::len),
-                    source_record.buffer().map(MetalBuffer::len),
+                    destination_record
+                        .buffer()
+                        .is_some()
+                        .then_some(destination_record.bytes),
+                    source_record
+                        .buffer()
+                        .is_some()
+                        .then_some(source_record.bytes),
                 ) else {
                     // Texture blit lowering is not implemented; keep the call as a bounded
                     // unsupported diagnostic so submission refuses it instead of dropping it.
@@ -5838,9 +10505,870 @@ impl Gdk {
                 self.d3d12.note(function, 0);
                 Ok((0, GdkStatus::Success))
             }
-            "D3D12CommandListSlot131"
-            | "D3D12CommandListSlot132"
-            | "D3D12CommandListUnsupported" => {
+            "D3D12CommandListIASetPrimitiveTopology" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                // The observed frame list passes the console topology word 0x11. Every 32-bit
+                // topology value is retained; topology only gains meaning when draws lower.
+                let topology = arguments.get(1).copied().unwrap_or(0) as u32;
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .topology = Some(topology);
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListRSSetViewports" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                const VIEWPORT_BYTES: usize = 24;
+                const MAX_VIEWPORTS: u64 = 16;
+                let raw_count = arguments.get(1).copied().unwrap_or(0);
+                let pointer = arguments.get(2).copied().unwrap_or(0);
+                if raw_count > MAX_VIEWPORTS {
+                    self.d3d12.note_command_list_error(format!(
+                        "RSSetViewports count {raw_count} exceeds the D3D12 limit of {MAX_VIEWPORTS}"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let count = raw_count as usize;
+                let mut viewports = Vec::with_capacity(count);
+                if count != 0 {
+                    if pointer == 0 {
+                        self.d3d12.note_command_list_error(
+                            "RSSetViewports received a null viewport array".to_owned(),
+                        );
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let mut raw = vec![0_u8; count * VIEWPORT_BYTES];
+                    if memory.read(pointer, &mut raw).is_err() {
+                        self.d3d12.note_command_list_error(
+                            "RSSetViewports array is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    for chunk in raw.as_chunks::<VIEWPORT_BYTES>().0 {
+                        let read = |offset: usize| {
+                            f32::from_bits(u32::from_le_bytes(
+                                chunk[offset..offset + 4].try_into().expect("float"),
+                            ))
+                        };
+                        let viewport = crate::d3d12::ViewportRecord {
+                            top_left_x: read(0),
+                            top_left_y: read(4),
+                            width: read(8),
+                            height: read(12),
+                            min_depth: read(16),
+                            max_depth: read(20),
+                        };
+                        let finite = [
+                            viewport.top_left_x,
+                            viewport.top_left_y,
+                            viewport.width,
+                            viewport.height,
+                            viewport.min_depth,
+                            viewport.max_depth,
+                        ]
+                        .iter()
+                        .all(|value| value.is_finite());
+                        if !finite
+                            || viewport.width < 0.0
+                            || viewport.height < 0.0
+                            || !(0.0..=1.0).contains(&viewport.min_depth)
+                            || !(0.0..=1.0).contains(&viewport.max_depth)
+                            || viewport.min_depth > viewport.max_depth
+                        {
+                            self.d3d12.note_command_list_error(
+                                "RSSetViewports received an invalid D3D12_VIEWPORT".to_owned(),
+                            );
+                            self.d3d12.note(function, E_INVALIDARG as u32);
+                            return Ok((E_INVALIDARG, GdkStatus::Success));
+                        }
+                        viewports.push(viewport);
+                    }
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .viewports = viewports;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListRSSetScissorRects" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                const RECT_BYTES: usize = 16;
+                const MAX_RECTS: u64 = 16;
+                let raw_count = arguments.get(1).copied().unwrap_or(0);
+                let pointer = arguments.get(2).copied().unwrap_or(0);
+                if raw_count > MAX_RECTS {
+                    self.d3d12.note_command_list_error(format!(
+                        "RSSetScissorRects count {raw_count} exceeds the D3D12 limit of {MAX_RECTS}"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let count = raw_count as usize;
+                let mut rects = Vec::with_capacity(count);
+                if count != 0 {
+                    if pointer == 0 {
+                        self.d3d12.note_command_list_error(
+                            "RSSetScissorRects received a null rectangle array".to_owned(),
+                        );
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let mut raw = vec![0_u8; count * RECT_BYTES];
+                    if memory.read(pointer, &mut raw).is_err() {
+                        self.d3d12.note_command_list_error(
+                            "RSSetScissorRects array is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    for chunk in raw.as_chunks::<RECT_BYTES>().0 {
+                        let read = |offset: usize| {
+                            i32::from_le_bytes(chunk[offset..offset + 4].try_into().expect("int"))
+                        };
+                        rects.push(crate::d3d12::ScissorRectRecord {
+                            left: read(0),
+                            top: read(4),
+                            right: read(8),
+                            bottom: read(12),
+                        });
+                    }
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .scissor_rects = rects;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListOMSetBlendFactor" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let pointer = arguments.get(1).copied().unwrap_or(0);
+                let factor = if pointer == 0 {
+                    // D3D12: a null blend-factor pointer restores the default (1, 1, 1, 1).
+                    [1.0_f32; 4]
+                } else {
+                    let mut raw = [0_u8; 16];
+                    if memory.read(pointer, &mut raw).is_err() {
+                        self.d3d12.note_command_list_error(
+                            "OMSetBlendFactor pointer is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    let mut factor = [0.0_f32; 4];
+                    for (index, value) in factor.iter_mut().enumerate() {
+                        *value = f32::from_bits(u32::from_le_bytes(
+                            raw[index * 4..index * 4 + 4].try_into().expect("float"),
+                        ));
+                    }
+                    if !factor.iter().all(|value| value.is_finite()) {
+                        self.d3d12.note_command_list_error(
+                            "OMSetBlendFactor received a non-finite factor".to_owned(),
+                        );
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    factor
+                };
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .blend_factor = factor;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListOMSetStencilRef" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let stencil_ref = arguments.get(1).copied().unwrap_or(0) as u32;
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .stencil_ref = stencil_ref;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListOMSetSampleMaskX" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let mask = arguments.get(1).copied().unwrap_or(u64::MAX);
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .sample_mask = mask;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListSetPipelineState" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let pipeline = arguments.get(1).copied().unwrap_or(0);
+                if pipeline != 0 && !self.d3d12.pipeline_states.contains_key(&pipeline) {
+                    self.d3d12.note_command_list_error(
+                        "SetPipelineState received a non-live pipeline-state handle".to_owned(),
+                    );
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .pipeline_state = pipeline;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListSetDescriptorHeaps" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let raw_count = arguments.get(1).copied().unwrap_or(0);
+                let pointer = arguments.get(2).copied().unwrap_or(0);
+                if raw_count == 0 || raw_count > 2 {
+                    self.d3d12.note_command_list_error(format!(
+                        "SetDescriptorHeaps count {raw_count} must be 1 or 2"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let Some(heaps) = read_u64s(memory, pointer, raw_count as usize)? else {
+                    self.d3d12.note_command_list_error(
+                        "SetDescriptorHeaps heap array is not readable".to_owned(),
+                    );
+                    self.d3d12.note(function, E_POINTER as u32);
+                    return Ok((E_POINTER, GdkStatus::Success));
+                };
+                let mut seen_types = Vec::with_capacity(heaps.len());
+                let mut resolved_heaps = Vec::with_capacity(heaps.len());
+                for heap in &heaps {
+                    let found = self
+                        .d3d12
+                        .descriptor_heaps
+                        .get(heap)
+                        .map(|record| (record.heap_type, *heap));
+                    let matched = found.or_else(|| {
+                        self.d3d12
+                            .descriptor_heaps
+                            .iter()
+                            .find(|(_, record)| {
+                                record.cpu_handle == *heap
+                                    || (record.gpu_handle != 0 && record.gpu_handle == *heap)
+                            })
+                            .map(|(storage, record)| (record.heap_type, *storage))
+                    });
+                    let Some((heap_type, storage)) = matched else {
+                        self.d3d12.note_command_list_error(format!(
+                            "SetDescriptorHeaps named 0x{heap:x}, which is not a live descriptor heap"
+                        ));
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    };
+                    if seen_types.contains(&heap_type) {
+                        self.d3d12.note_command_list_error(
+                            "SetDescriptorHeaps named two heaps of the same heap type".to_owned(),
+                        );
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    seen_types.push(heap_type);
+                    // Keep the canonical heap object handle so later lowering resolves it.
+                    resolved_heaps.push(storage);
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .descriptor_heaps = resolved_heaps;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListSetGraphicsRootSignature" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let root_signature = arguments.get(1).copied().unwrap_or(0);
+                if root_signature != 0 && !self.d3d12.root_signatures.contains_key(&root_signature)
+                {
+                    self.d3d12.note_command_list_error(
+                        "SetGraphicsRootSignature received a non-live root signature".to_owned(),
+                    );
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .graphics_root_signature = root_signature;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListSetGraphicsRootDescriptorTable" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let root_index = arguments.get(1).copied().unwrap_or(u64::MAX);
+                let handle = arguments.get(2).copied().unwrap_or(0);
+                if root_index > 63 {
+                    self.d3d12.note_command_list_error(format!(
+                        "SetGraphicsRootDescriptorTable root index {root_index} exceeds the D3D12 limit of 63"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .set_root_table(root_index as u32, handle);
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListIASetIndexBuffer" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let pointer = arguments.get(1).copied().unwrap_or(0);
+                let view = if pointer == 0 {
+                    None
+                } else {
+                    let mut raw = [0_u8; 16];
+                    if memory.read(pointer, &mut raw).is_err() {
+                        self.d3d12.note_command_list_error(
+                            "IASetIndexBuffer view is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    let view = crate::d3d12::IndexBufferViewRecord {
+                        buffer_location: u64::from_le_bytes(raw[0..8].try_into().expect("address")),
+                        size_bytes: u32::from_le_bytes(raw[8..12].try_into().expect("size")),
+                        format: u32::from_le_bytes(raw[12..16].try_into().expect("format")),
+                    };
+                    let element = match view.format {
+                        42 => 4,
+                        57 => 2,
+                        _ => {
+                            self.d3d12.note_command_list_error(format!(
+                                "IASetIndexBuffer format {} is not R16_UINT or R32_UINT",
+                                view.format
+                            ));
+                            self.d3d12.note(function, E_INVALIDARG as u32);
+                            return Ok((E_INVALIDARG, GdkStatus::Success));
+                        }
+                    };
+                    if view.size_bytes == 0 || !view.size_bytes.is_multiple_of(element) {
+                        self.d3d12.note_command_list_error(
+                            "IASetIndexBuffer size is zero or not a multiple of the index size"
+                                .to_owned(),
+                        );
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    if let Err(reason) = self
+                        .d3d12_buffer_view_range(view.buffer_location, u64::from(view.size_bytes))
+                    {
+                        self.d3d12
+                            .note_command_list_error(format!("IASetIndexBuffer: {reason}"));
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    Some(view)
+                };
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .index_buffer = view;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListIASetVertexBuffers" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let start = arguments.get(1).copied().unwrap_or(u64::MAX);
+                let raw_count = arguments.get(2).copied().unwrap_or(0);
+                let pointer = arguments.get(3).copied().unwrap_or(0);
+                if start > 31 || raw_count > 32 || start + raw_count > 32 {
+                    self.d3d12.note_command_list_error(format!(
+                        "IASetVertexBuffers range start={start} count={raw_count} exceeds the D3D12 input slots"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let count = raw_count as usize;
+                let mut views = Vec::with_capacity(count);
+                if count != 0 {
+                    if pointer == 0 {
+                        self.d3d12.note_command_list_error(
+                            "IASetVertexBuffers received a null view array".to_owned(),
+                        );
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let mut raw = vec![0_u8; count * 16];
+                    if memory.read(pointer, &mut raw).is_err() {
+                        self.d3d12.note_command_list_error(
+                            "IASetVertexBuffers view array is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    for chunk in raw.as_chunks::<16>().0 {
+                        let view = crate::d3d12::VertexBufferViewRecord {
+                            buffer_location: u64::from_le_bytes(
+                                chunk[0..8].try_into().expect("address"),
+                            ),
+                            size_bytes: u32::from_le_bytes(chunk[8..12].try_into().expect("size")),
+                            stride_in_bytes: u32::from_le_bytes(
+                                chunk[12..16].try_into().expect("stride"),
+                            ),
+                        };
+                        if let Err(reason) = self.d3d12_buffer_view_range(
+                            view.buffer_location,
+                            u64::from(view.size_bytes),
+                        ) {
+                            self.d3d12
+                                .note_command_list_error(format!("IASetVertexBuffers: {reason}"));
+                            self.d3d12.note(function, E_INVALIDARG as u32);
+                            return Ok((E_INVALIDARG, GdkStatus::Success));
+                        }
+                        views.push(view);
+                    }
+                }
+                let state = &mut self
+                    .d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state;
+                for (offset, view) in views.into_iter().enumerate() {
+                    state.set_vertex_buffer(start as u32 + offset as u32, view);
+                }
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListOMSetRenderTargets" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let raw_count = arguments.get(1).copied().unwrap_or(0);
+                let handles_pointer = arguments.get(2).copied().unwrap_or(0);
+                let one_range = arguments.get(3).copied().unwrap_or(0) as u32;
+                let depth_pointer = arguments.get(4).copied().unwrap_or(0);
+                if raw_count > 8 {
+                    self.d3d12.note_command_list_error(format!(
+                        "OMSetRenderTargets count {raw_count} exceeds the D3D12 limit of 8"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let count = raw_count as usize;
+                let handles: Vec<u64> = if count == 0 {
+                    Vec::new()
+                } else if one_range != 0 {
+                    let Some(first) = read_u64s(memory, handles_pointer, 1)? else {
+                        self.d3d12.note_command_list_error(
+                            "OMSetRenderTargets handle pointer is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    };
+                    let first = first[0];
+                    (0..count as u64)
+                        .map(|index| first.wrapping_add(112 * index))
+                        .collect()
+                } else {
+                    let Some(handles) = read_u64s(memory, handles_pointer, count)? else {
+                        self.d3d12.note_command_list_error(
+                            "OMSetRenderTargets handle array is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    };
+                    handles
+                };
+                let mut render_targets = Vec::with_capacity(count);
+                for handle in &handles {
+                    match self.d3d12_attachment_view_resource(memory, 2, b"RTV1", *handle) {
+                        Ok(resource) => render_targets.push(resource),
+                        Err(reason) => {
+                            self.d3d12
+                                .note_command_list_error(format!("OMSetRenderTargets: {reason}"));
+                            self.d3d12.note(function, E_INVALIDARG as u32);
+                            return Ok((E_INVALIDARG, GdkStatus::Success));
+                        }
+                    }
+                }
+                let depth_target = if depth_pointer == 0 {
+                    0
+                } else {
+                    let Some(depth) = read_u64s(memory, depth_pointer, 1)? else {
+                        self.d3d12.note_command_list_error(
+                            "OMSetRenderTargets depth handle is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    };
+                    if depth[0] == 0 {
+                        0
+                    } else {
+                        match self.d3d12_attachment_view_resource(memory, 3, b"DSV1", depth[0]) {
+                            Ok(resource) => resource,
+                            Err(reason) => {
+                                self.d3d12.note_command_list_error(format!(
+                                    "OMSetRenderTargets: {reason}"
+                                ));
+                                self.d3d12.note(function, E_INVALIDARG as u32);
+                                return Ok((E_INVALIDARG, GdkStatus::Success));
+                            }
+                        }
+                    }
+                };
+                let state = &mut self
+                    .d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state;
+                state.render_targets = render_targets;
+                state.depth_target = depth_target;
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListClearRenderTargetView" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let handle = arguments.get(1).copied().unwrap_or(0);
+                let color_pointer = arguments.get(2).copied().unwrap_or(0);
+                let raw_rect_count = arguments.get(3).copied().unwrap_or(0);
+                let rects_pointer = arguments.get(4).copied().unwrap_or(0);
+                if raw_rect_count != 0 {
+                    // A rectangle-scoped clear needs scissor setup the Metal pass does not model
+                    // yet; keep the call as a bounded unsupported diagnostic so submission still
+                    // refuses instead of dropping the clear.
+                    self.record_command_list_call(this, function, arguments);
+                    self.d3d12.note_command_list_error(
+                        "ClearRenderTargetView with rectangles has no verified Metal lowering; no GPU work was submitted"
+                            .to_owned(),
+                    );
+                    self.d3d12.note(function, E_NOTIMPL as u32);
+                    return Ok((E_NOTIMPL, GdkStatus::Success));
+                }
+                let _ = rects_pointer;
+                if color_pointer == 0 {
+                    self.d3d12.note_command_list_error(
+                        "ClearRenderTargetView received a null colour pointer".to_owned(),
+                    );
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let mut raw_color = [0_u8; 16];
+                if memory.read(color_pointer, &mut raw_color).is_err() {
+                    self.d3d12.note_command_list_error(
+                        "ClearRenderTargetView colour is not readable".to_owned(),
+                    );
+                    self.d3d12.note(function, E_POINTER as u32);
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let mut color = [0.0_f32; 4];
+                for (index, value) in color.iter_mut().enumerate() {
+                    *value = f32::from_bits(u32::from_le_bytes(
+                        raw_color[index * 4..index * 4 + 4]
+                            .try_into()
+                            .expect("float"),
+                    ));
+                }
+                if !color.iter().all(|value| value.is_finite()) {
+                    self.d3d12.note_command_list_error(
+                        "ClearRenderTargetView received a non-finite colour".to_owned(),
+                    );
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let resource = match self.d3d12_attachment_view_resource(memory, 2, b"RTV1", handle)
+                {
+                    Ok(resource) => resource,
+                    Err(reason) => {
+                        self.d3d12
+                            .note_command_list_error(format!("ClearRenderTargetView: {reason}"));
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                };
+                let Some(desc) = self.d3d12.resource(resource).map(|record| record.desc) else {
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                if desc.is_buffer()
+                    || desc.dimension != 3
+                    || desc.flags & crate::d3d12::RESOURCE_FLAG_ALLOW_RENDER_TARGET == 0
+                {
+                    self.d3d12.note_command_list_error(format!(
+                        "ClearRenderTargetView target 0x{resource:x} is not a 2D render-target texture"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                if !crate::d3d12::clear_format_supported(desc.format) {
+                    self.d3d12.note_command_list_error(format!(
+                        "ClearRenderTargetView format {} has no Metal render-pass clear lowering",
+                        desc.format
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let existing = self
+                    .d3d12
+                    .command_list(this)
+                    .expect("checked command list")
+                    .operations
+                    .len();
+                if existing >= D3D12_MAX_COMMAND_LIST_OPERATIONS {
+                    self.d3d12.note_command_list_error(format!(
+                        "ClearRenderTargetView exceeds the bounded {D3D12_MAX_COMMAND_LIST_OPERATIONS}-operation command-list limit"
+                    ));
+                    self.d3d12.note(function, E_FAIL as u32);
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .operations
+                    .push(crate::d3d12::CommandOp::ClearRenderTargetView { resource, color });
+                self.d3d12.clear_commands_recorded =
+                    self.d3d12.clear_commands_recorded.saturating_add(1);
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListBarrierGroups" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let raw_count = arguments.get(1).copied().unwrap_or(0);
+                let groups_pointer = arguments.get(2).copied().unwrap_or(0);
+                if raw_count > 64 {
+                    self.d3d12.note_command_list_error(format!(
+                        "BarrierGroups count {raw_count} exceeds the bounded 64-group limit"
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                if raw_count != 0 {
+                    if groups_pointer == 0 {
+                        self.d3d12.note_command_list_error(
+                            "BarrierGroups received a null group array".to_owned(),
+                        );
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let mut raw = vec![0_u8; (raw_count as usize) * 16];
+                    if memory.read(groups_pointer, &mut raw).is_err() {
+                        self.d3d12.note_command_list_error(
+                            "BarrierGroups group array is not readable".to_owned(),
+                        );
+                        self.d3d12.note(function, E_POINTER as u32);
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    for chunk in raw.as_chunks::<16>().0 {
+                        let kind = u32::from_le_bytes(chunk[0..4].try_into().expect("kind"));
+                        let barrier_count =
+                            u32::from_le_bytes(chunk[4..8].try_into().expect("count"));
+                        let barriers = u64::from_le_bytes(chunk[8..16].try_into().expect("array"));
+                        if kind > 2 {
+                            self.d3d12.note_command_list_error(format!(
+                                "BarrierGroups group kind {kind} is not global, texture or buffer"
+                            ));
+                            self.d3d12.note(function, E_INVALIDARG as u32);
+                            return Ok((E_INVALIDARG, GdkStatus::Success));
+                        }
+                        if barrier_count != 0 && barriers == 0 {
+                            self.d3d12.note_command_list_error(
+                                "BarrierGroups group names barriers through a null pointer"
+                                    .to_owned(),
+                            );
+                            self.d3d12.note(function, E_INVALIDARG as u32);
+                            return Ok((E_INVALIDARG, GdkStatus::Success));
+                        }
+                    }
+                }
+                // The enhanced barrier groups order shader writes with layouts instead of
+                // states. Metal has no resource-state transitions and this runtime submits every
+                // lower in order, so one global UAV barrier records the ordering point, as the
+                // reference host path does for the same call.
+                let existing = self
+                    .d3d12
+                    .command_list(this)
+                    .expect("checked command list")
+                    .operations
+                    .len();
+                if existing >= D3D12_MAX_COMMAND_LIST_OPERATIONS {
+                    self.d3d12.note_command_list_error(format!(
+                        "BarrierGroups exceeds the bounded {D3D12_MAX_COMMAND_LIST_OPERATIONS}-operation command-list limit"
+                    ));
+                    self.d3d12.note(function, E_FAIL as u32);
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .operations
+                    .push(crate::d3d12::CommandOp::Barrier(
+                        crate::d3d12::ResourceBarrier::Uav { resource: 0 },
+                    ));
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListWrite32BitValueBottomOfPipeX"
+            | "D3D12CommandListWrite64BitValueBottomOfPipeX" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let address = arguments.get(1).copied().unwrap_or(0);
+                let value = arguments.get(2).copied().unwrap_or(0);
+                let flags = arguments.get(4).copied().unwrap_or(0) as u32;
+                let bytes = if function == "D3D12CommandListWrite32BitValueBottomOfPipeX" {
+                    4
+                } else {
+                    8
+                };
+                if address == 0 {
+                    self.d3d12
+                        .note_command_list_error(format!("{function} received a null address"));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let existing = self
+                    .d3d12
+                    .command_list(this)
+                    .expect("checked command list")
+                    .operations
+                    .len();
+                if existing >= D3D12_MAX_COMMAND_LIST_OPERATIONS {
+                    self.d3d12.note_command_list_error(format!(
+                        "{function} exceeds the bounded {D3D12_MAX_COMMAND_LIST_OPERATIONS}-operation command-list limit"
+                    ));
+                    self.d3d12.note(function, E_FAIL as u32);
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .operations
+                    .push(crate::d3d12::CommandOp::WriteValue {
+                        address,
+                        value,
+                        bytes,
+                        flags,
+                    });
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListWait64BitValueX" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let address = arguments.get(1).copied().unwrap_or(0);
+                let comparison = arguments.get(2).copied().unwrap_or(0) as u32;
+                let reference = arguments.get(3).copied().unwrap_or(0);
+                if address == 0 {
+                    self.d3d12
+                        .note_command_list_error(format!("{function} received a null address"));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let existing = self
+                    .d3d12
+                    .command_list(this)
+                    .expect("checked command list")
+                    .operations
+                    .len();
+                if existing >= D3D12_MAX_COMMAND_LIST_OPERATIONS {
+                    self.d3d12.note_command_list_error(format!(
+                        "{function} exceeds the bounded {D3D12_MAX_COMMAND_LIST_OPERATIONS}-operation command-list limit"
+                    ));
+                    self.d3d12.note(function, E_FAIL as u32);
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .operations
+                    .push(crate::d3d12::CommandOp::WaitValue {
+                        address,
+                        bytes: 8,
+                        comparison,
+                        reference,
+                        mask: u64::MAX,
+                    });
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListDepthOrder" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let first = arguments.get(1).copied().unwrap_or(0);
+                let second = arguments.get(2).copied().unwrap_or(0);
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .depth_order = Some((first, second));
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListShadingRate" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let rate = arguments.get(1).copied().unwrap_or(0) as u32;
+                self.d3d12
+                    .command_list_mut(this)
+                    .expect("checked command list")
+                    .state
+                    .shading_rate = Some(rate);
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListDepthBounds"
+            | "D3D12CommandListSyncTop"
+            | "D3D12CommandListSyncBottom" => {
+                // Depth bounds and the top/bottom-of-pipe sync points carry no Metal state: the
+                // bounds arrive in XMM registers and Metal has no depth-bounds test, and every
+                // submission here is ordered on one queue. Both are accepted as metadata.
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            function
+                if function == "D3D12CommandListUnsupported"
+                    || function.starts_with("D3D12CommandListSlot") =>
+            {
                 let method = if function == "D3D12CommandListUnsupported" {
                     self.d3d12
                         .pending_command_list_unsupported_slot
@@ -5958,10 +11486,11 @@ impl Gdk {
                 }
                 let record = self.d3d12.take_resource(this).expect("checked resource");
                 let mapped = record.mapped;
+                let placed = record.placed_va.is_some();
                 if let Some(backing) = mapped {
                     let _ = self.virtual_free(&[backing, 0, 0]);
                 }
-                if mapped.is_none() {
+                if mapped.is_none() && !placed {
                     self.d3d12.keep_resource(record);
                 } else {
                     drop(record);
@@ -6008,13 +11537,14 @@ impl Gdk {
                 if subresource != 0 {
                     return Ok((E_INVALIDARG, GdkStatus::Success));
                 }
-                let (len, heap_kind, shared, existing) = {
+                let (len, buffer_offset, heap_kind, shared, existing) = {
                     let record = self.d3d12.resource(this).expect("checked resource");
                     let Some(buffer) = record.buffer() else {
                         return Ok((E_INVALIDARG, GdkStatus::Success));
                     };
                     (
-                        buffer.len(),
+                        record.bytes,
+                        record.buffer_offset,
                         record.heap.kind,
                         buffer.is_shared(),
                         record.mapped,
@@ -6035,7 +11565,10 @@ impl Gdk {
                         .and_then(|buffer| buffer.contents());
                     if let Some(contents) = contents {
                         let bytes = unsafe {
-                            std::slice::from_raw_parts(contents.cast::<u8>(), len as usize)
+                            std::slice::from_raw_parts(
+                                contents.cast::<u8>().add(buffer_offset as usize),
+                                len as usize,
+                            )
                         };
                         if memory.write(backing, bytes).is_err() {
                             let _ = self.virtual_free(&[backing, 0, 0]);
@@ -6059,7 +11592,7 @@ impl Gdk {
                 Ok((0, GdkStatus::Success))
             }
             "D3D12ResourceUnmap" => {
-                let (backing, len, contents, heap_kind) = {
+                let (backing, len, buffer_offset, contents, heap_kind) = {
                     let record = self.d3d12.resource(this).expect("checked resource");
                     let Some(backing) = record.mapped else {
                         return Ok((0, GdkStatus::Success));
@@ -6067,7 +11600,13 @@ impl Gdk {
                     let Some(buffer) = record.buffer() else {
                         return Ok((E_INVALIDARG, GdkStatus::Success));
                     };
-                    (backing, buffer.len(), buffer.contents(), record.heap.kind)
+                    (
+                        backing,
+                        record.bytes,
+                        record.buffer_offset,
+                        buffer.contents(),
+                        record.heap.kind,
+                    )
                 };
                 if heap_kind != 3 {
                     let Some(contents) = contents else {
@@ -6090,7 +11629,7 @@ impl Gdk {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             bytes.as_ptr(),
-                            contents.cast::<u8>(),
+                            contents.cast::<u8>().add(buffer_offset as usize),
                             bytes.len(),
                         );
                     }
@@ -6121,12 +11660,10 @@ impl Gdk {
                 Ok((0, GdkStatus::Success))
             }
             "D3D12ResourceGetGPUVirtualAddress" => {
-                let address = self
-                    .d3d12
-                    .resource(this)
-                    .expect("checked resource")
-                    .buffer()
-                    .map_or(0, MetalBuffer::gpu_address);
+                let record = self.d3d12.resource(this).expect("checked resource");
+                let address = record
+                    .placed_va
+                    .unwrap_or_else(|| record.buffer().map_or(0, MetalBuffer::gpu_address));
                 self.d3d12.note(function, 0);
                 Ok((address, GdkStatus::Success))
             }
@@ -6481,15 +12018,6 @@ impl Gdk {
                     return Ok((E_INVALIDARG, GdkStatus::Success));
                 }
                 self.d3d12.present_attempts = self.d3d12.present_attempts.saturating_add(1);
-                if plane_count != 1 {
-                    let message = format!(
-                        "PresentX with {plane_count} planes is not supported; plane 0 only"
-                    );
-                    self.d3d12.last_queue_error = Some(message.clone());
-                    self.d3d12.last_present_error = Some(message);
-                    self.d3d12.note(function, E_NOTIMPL as u32);
-                    return Ok((E_NOTIMPL, GdkStatus::Success));
-                }
                 let present_parameters = arguments.get(3).copied().unwrap_or(0);
                 if present_parameters != 0 {
                     let mut raw_params = [0_u8; crate::d3d12::XBOX_PRESENT_PARAMETERS_BYTES];
@@ -6514,131 +12042,185 @@ impl Gdk {
                         return Ok((hresult, GdkStatus::Success));
                     }
                 }
-                let mut raw_plane = [0_u8; crate::d3d12::XBOX_PRESENT_PLANE_BYTES];
-                if memory.read(planes, &mut raw_plane).is_err() {
-                    let message = "PresentX plane parameter block is not readable".to_owned();
-                    self.d3d12.last_queue_error = Some(message.clone());
-                    self.d3d12.last_present_error = Some(message);
-                    self.d3d12.note(function, E_INVALIDARG as u32);
-                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                let mut requested: Vec<(crate::d3d12::XboxPresentPlane, u64)> =
+                    Vec::with_capacity(plane_count as usize);
+                for plane_index in 0..plane_count as usize {
+                    let block =
+                        planes + plane_index as u64 * crate::d3d12::XBOX_PRESENT_PLANE_BYTES as u64;
+                    let mut raw_plane = [0_u8; crate::d3d12::XBOX_PRESENT_PLANE_BYTES];
+                    if memory.read(block, &mut raw_plane).is_err() {
+                        let message =
+                            format!("PresentX plane {plane_index} parameter block is not readable");
+                        self.d3d12.last_queue_error = Some(message.clone());
+                        self.d3d12.last_present_error = Some(message);
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let plane = crate::d3d12::XboxPresentPlane::parse(&raw_plane);
+                    if trace_enabled() {
+                        eprintln!(
+                            "[d3d12] PresentX plane {plane_index}: token=0x{:x} resources={} color_space={} filter={} flags=0x{:x} rects=0x{:x} placement=0x{:x} extended={}@0x{:x}",
+                            plane.token,
+                            plane.resource_count,
+                            plane.color_space,
+                            plane.scale_filter,
+                            plane.flags,
+                            plane.src_view_rects,
+                            plane.dest_placement,
+                            plane.extended_desc_count,
+                            plane.extended_descs
+                        );
+                    }
+                    if let Err(reason) = plane.validate_supported() {
+                        let message = format!("PresentX plane {plane_index} is invalid: {reason}");
+                        let hresult = if plane.resource_count == 0 || plane.resources == 0 {
+                            E_INVALIDARG
+                        } else {
+                            E_NOTIMPL
+                        };
+                        self.d3d12.last_queue_error = Some(message.clone());
+                        self.d3d12.last_present_error = Some(message);
+                        self.d3d12.note(function, hresult as u32);
+                        return Ok((hresult, GdkStatus::Success));
+                    }
+                    let mut resource_bytes = [0_u8; 8];
+                    if memory.read(plane.resources, &mut resource_bytes).is_err() {
+                        let message =
+                            format!("PresentX plane {plane_index} resource array is not readable");
+                        self.d3d12.last_queue_error = Some(message.clone());
+                        self.d3d12.last_present_error = Some(message);
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    let resource = u64::from_le_bytes(resource_bytes);
+                    if resource == 0 {
+                        let message =
+                            format!("PresentX plane {plane_index} resource handle is null");
+                        self.d3d12.last_queue_error = Some(message.clone());
+                        self.d3d12.last_present_error = Some(message);
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                    requested.push((plane, resource));
                 }
-                let plane = crate::d3d12::XboxPresentPlane::parse(&raw_plane);
-                if let Err(reason) = plane.validate_supported() {
-                    let message = format!("PresentX plane is invalid: {reason}");
-                    let hresult = if plane.resource_count == 0 || plane.resources == 0 {
-                        E_INVALIDARG
-                    } else {
-                        E_NOTIMPL
-                    };
-                    self.d3d12.last_queue_error = Some(message.clone());
-                    self.d3d12.last_present_error = Some(message);
-                    self.d3d12.note(function, hresult as u32);
-                    return Ok((hresult, GdkStatus::Success));
-                }
-                let mut resource_bytes = [0_u8; 8];
-                if memory.read(plane.resources, &mut resource_bytes).is_err() {
-                    let message = "PresentX plane resource array is not readable".to_owned();
-                    self.d3d12.last_queue_error = Some(message.clone());
-                    self.d3d12.last_present_error = Some(message);
-                    self.d3d12.note(function, E_INVALIDARG as u32);
-                    return Ok((E_INVALIDARG, GdkStatus::Success));
-                }
-                let resource = u64::from_le_bytes(resource_bytes);
-                if resource == 0 {
-                    let message = "PresentX plane resource handle is null".to_owned();
-                    self.d3d12.last_queue_error = Some(message.clone());
-                    self.d3d12.last_present_error = Some(message);
-                    self.d3d12.note(function, E_INVALIDARG as u32);
-                    return Ok((E_INVALIDARG, GdkStatus::Success));
-                }
+                let frame_sink = self.frame_sink.clone();
                 let outcome: Result<crate::d3d12::PresentTrace, (u64, String)> = (|| {
-                    let record = self.d3d12.resource(resource).ok_or_else(|| {
-                        (
-                            E_INVALIDARG,
-                            format!("PresentX resource 0x{resource:x} is not a live resource"),
-                        )
-                    })?;
-                    if record.kind != crate::d3d12::ResourceKind::Texture {
-                        return Err((
-                            E_INVALIDARG,
-                            "PresentX resource is not a texture".to_owned(),
-                        ));
+                    struct ShownPlane {
+                        token: u64,
+                        resource: u64,
+                        format: u32,
+                        color_space: u32,
+                        placement: Option<crate::d3d12::XboxPresentPlacement>,
                     }
-                    let desc = record.desc;
-                    if let Err(reason) = desc.validate_present_target() {
-                        return Err((
-                            E_INVALIDARG,
-                            format!("PresentX resource is invalid: {reason}"),
-                        ));
-                    }
-                    let width = u32::try_from(desc.width).unwrap_or(0);
-                    let height = desc.height;
-                    if plane.src_view_rects != 0 {
-                        let mut raw_rect = [0_u8; crate::d3d12::XBOX_PRESENT_RECT_BYTES];
-                        memory
-                            .read(plane.src_view_rects, &mut raw_rect)
-                            .map_err(|_| {
-                                (
-                                    E_INVALIDARG,
-                                    "PresentX source view rect is not readable".to_owned(),
-                                )
-                            })?;
-                        let rect = crate::d3d12::XboxPresentRect::parse(&raw_rect);
-                        if !rect.is_well_formed(width, height) {
+                    let mut shown: Vec<ShownPlane> = Vec::with_capacity(requested.len());
+                    for (plane_index, (plane, resource)) in requested.iter().enumerate() {
+                        let record = self.d3d12.resource(*resource).ok_or_else(|| {
+                            (
+                                E_INVALIDARG,
+                                format!(
+                                    "PresentX plane {plane_index} resource 0x{resource:x} is not a live resource"
+                                ),
+                            )
+                        })?;
+                        if record.kind != crate::d3d12::ResourceKind::Texture {
+                            return Err((
+                                E_INVALIDARG,
+                                format!("PresentX plane {plane_index} resource is not a texture"),
+                            ));
+                        }
+                        let desc = record.desc;
+                        if let Err(reason) = desc.validate_present_target() {
                             return Err((
                                 E_INVALIDARG,
                                 format!(
-                                    "PresentX source view rect ({},{},{},{}) is outside {width}x{height}",
-                                    rect.left, rect.top, rect.right, rect.bottom
+                                    "PresentX plane {plane_index} resource is invalid: {reason}"
                                 ),
                             ));
                         }
-                        if !rect.is_full_frame(width, height) {
-                            return Err((
-                                E_NOTIMPL,
-                                "PresentX cropped source view rect is not supported".to_owned(),
-                            ));
-                        }
-                    }
-                    if plane.dest_placement != 0 {
-                        let mut raw_placement = [0_u8; crate::d3d12::XBOX_PRESENT_PLACEMENT_BYTES];
-                        memory
-                            .read(plane.dest_placement, &mut raw_placement)
-                            .map_err(|_| {
-                                (
+                        let width = u32::try_from(desc.width).unwrap_or(0);
+                        let height = desc.height;
+                        if plane.src_view_rects != 0 {
+                            let mut raw_rect = [0_u8; crate::d3d12::XBOX_PRESENT_RECT_BYTES];
+                            memory
+                                .read(plane.src_view_rects, &mut raw_rect)
+                                .map_err(|_| {
+                                    (
+                                        E_INVALIDARG,
+                                        format!(
+                                            "PresentX plane {plane_index} source view rect is not readable"
+                                        ),
+                                    )
+                                })?;
+                            let rect = crate::d3d12::XboxPresentRect::parse(&raw_rect);
+                            if !rect.is_well_formed(width, height) {
+                                return Err((
                                     E_INVALIDARG,
-                                    "PresentX destination placement is not readable".to_owned(),
-                                )
-                            })?;
-                        let placement = crate::d3d12::XboxPresentPlacement::parse(&raw_placement);
-                        if !placement.is_well_formed() {
-                            return Err((
-                                E_INVALIDARG,
-                                format!(
-                                    "PresentX destination placement ({},{},{},{}) is not a valid fractional rect",
-                                    placement.left,
-                                    placement.top,
-                                    placement.right,
-                                    placement.bottom
-                                ),
-                            ));
+                                    format!(
+                                        "PresentX plane {plane_index} source view rect ({},{},{},{}) is outside {width}x{height}",
+                                        rect.left, rect.top, rect.right, rect.bottom
+                                    ),
+                                ));
+                            }
+                            if !rect.is_full_frame(width, height) {
+                                return Err((
+                                    E_NOTIMPL,
+                                    format!(
+                                        "PresentX plane {plane_index} cropped source view rect is not supported"
+                                    ),
+                                ));
+                            }
                         }
-                        if !placement.is_full_output() {
-                            return Err((
-                                E_NOTIMPL,
-                                "PresentX scaled or positioned destination is not supported"
-                                    .to_owned(),
-                            ));
+                        let mut placement = None;
+                        if plane.dest_placement != 0 {
+                            let mut raw_placement =
+                                [0_u8; crate::d3d12::XBOX_PRESENT_PLACEMENT_BYTES];
+                            memory
+                                .read(plane.dest_placement, &mut raw_placement)
+                                .map_err(|_| {
+                                    (
+                                        E_INVALIDARG,
+                                        format!(
+                                            "PresentX plane {plane_index} destination placement is not readable"
+                                        ),
+                                    )
+                                })?;
+                            let read = crate::d3d12::XboxPresentPlacement::parse(&raw_placement);
+                            if !read.is_well_formed() {
+                                return Err((
+                                    E_INVALIDARG,
+                                    format!(
+                                        "PresentX plane {plane_index} destination placement ({},{},{},{}) is not a valid fractional rect",
+                                        read.left, read.top, read.right, read.bottom
+                                    ),
+                                ));
+                            }
+                            if !read.is_full_output() {
+                                if plane_index == 0 {
+                                    return Err((
+                                        E_NOTIMPL,
+                                        "PresentX scaled or positioned base destination is not supported"
+                                            .to_owned(),
+                                    ));
+                                }
+                                placement = Some(read);
+                            }
                         }
-                    }
-                    if record.state != crate::d3d12::RESOURCE_STATE_COMMON {
-                        return Err((
-                            E_INVALIDARG,
-                            format!(
-                                "PresentX resource is in state 0x{:x}, not COMMON (PRESENT)",
-                                record.state
-                            ),
-                        ));
+                        // Xbox PresentX accepts a plane in any usage state and performs the
+                        // display transition itself; the state is metadata here because the
+                        // offscreen pass only samples the texture.
+                        if trace_enabled() {
+                            eprintln!(
+                                "[d3d12] PresentX plane {plane_index} resource=0x{resource:x} {}x{} format={} flags=0x{:x} state=0x{:x}",
+                                desc.width, desc.height, desc.format, desc.flags, record.state
+                            );
+                        }
+                        shown.push(ShownPlane {
+                            token: plane.token,
+                            resource: *resource,
+                            format: desc.format,
+                            color_space: plane.color_space,
+                            placement,
+                        });
                     }
                     let queue_record = self.d3d12.queue(this).expect("checked queue");
                     if queue_record.suspended {
@@ -6655,35 +12237,84 @@ impl Gdk {
                         )
                     })?;
                     let native_queue = Arc::clone(&queue_record.native);
-                    let crate::d3d12::NativeResource::Texture(texture) = &record.native else {
+                    let first_record = self
+                        .d3d12
+                        .resource(shown[0].resource)
+                        .expect("checked plane");
+                    let crate::d3d12::NativeResource::Texture(first_texture) = &first_record.native
+                    else {
                         return Err((
                             E_INVALIDARG,
-                            "PresentX resource has no Metal texture".to_owned(),
+                            "PresentX plane 0 resource has no Metal texture".to_owned(),
                         ));
                     };
-                    let frame = backend
-                        .present_texture_offscreen(&native_queue, texture)
-                        .map_err(|error| {
-                            (E_FAIL, format!("Metal PresentX pass failed: {error}"))
-                        })?;
-                    Ok(crate::d3d12::PresentTrace {
+                    let frame = if shown.len() == 1 {
+                        backend
+                            .present_texture_offscreen(&native_queue, first_texture)
+                            .map_err(|error| {
+                                (E_FAIL, format!("Metal PresentX pass failed: {error}"))
+                            })?
+                    } else {
+                        let second_record = self
+                            .d3d12
+                            .resource(shown[1].resource)
+                            .expect("checked plane");
+                        let crate::d3d12::NativeResource::Texture(second_texture) =
+                            &second_record.native
+                        else {
+                            return Err((
+                                E_INVALIDARG,
+                                "PresentX plane 1 resource has no Metal texture".to_owned(),
+                            ));
+                        };
+                        let placement = shown[1]
+                            .placement
+                            .map(|read| [read.left, read.top, read.right, read.bottom]);
+                        backend
+                            .present_two_planes_offscreen(
+                                &native_queue,
+                                first_texture,
+                                second_texture,
+                                placement,
+                            )
+                            .map_err(|error| {
+                                (
+                                    E_FAIL,
+                                    format!("Metal PresentX two-plane pass failed: {error}"),
+                                )
+                            })?
+                    };
+                    let trace = crate::d3d12::PresentTrace {
                         sequence: self.d3d12.presents.saturating_add(1),
-                        frame_token: plane.token,
+                        frame_token: shown[0].token,
                         queue: this,
-                        resource,
+                        resource: shown[0].resource,
                         width: frame.width,
                         height: frame.height,
-                        format: desc.format,
-                        format_name: crate::d3d12::format_name(desc.format),
-                        color_space: plane.color_space,
+                        format: shown[0].format,
+                        format_name: crate::d3d12::format_name(shown[0].format),
+                        color_space: shown[0].color_space,
+                        plane_count: shown.len() as u32,
                         checksum: frame.checksum,
                         first_pixel: frame.first_pixel,
-                    })
+                    };
+                    if let Some(sink) = frame_sink.as_ref() {
+                        sink.publish(XboxPresentedFrame {
+                            sequence: trace.sequence,
+                            width: frame.width,
+                            height: frame.height,
+                            pixels: frame.pixels,
+                        });
+                    }
+                    Ok(trace)
                 })(
                 );
                 let trace = match outcome {
                     Ok(trace) => trace,
                     Err((hresult, message)) => {
+                        if trace_enabled() {
+                            eprintln!("[d3d12] PresentX rejected (0x{hresult:08x}): {message}");
+                        }
                         self.d3d12.last_queue_error = Some(message.clone());
                         self.d3d12.last_present_error = Some(message);
                         self.d3d12.note(function, hresult as u32);
@@ -6697,7 +12328,10 @@ impl Gdk {
                     .desc
                     .list_type;
                 self.d3d12.presents = self.d3d12.presents.saturating_add(1);
-                self.d3d12.present_planes = self.d3d12.present_planes.saturating_add(1);
+                self.d3d12.present_planes = self
+                    .d3d12
+                    .present_planes
+                    .saturating_add(u64::from(trace.plane_count));
                 self.d3d12
                     .mark_frame_flipped(trace.frame_token, crate::windows::qpc());
                 if self.d3d12.first_present.is_none() {
@@ -6706,8 +12340,10 @@ impl Gdk {
                 self.d3d12.last_present = Some(trace.clone());
                 self.d3d12.last_present_error = None;
                 self.d3d12.last_queue_type = Some(queue_type);
-                self.d3d12.last_queue_submission =
-                    Some(format!("PresentX(frame {})", trace.sequence));
+                self.d3d12.last_queue_submission = Some(format!(
+                    "PresentX(frame {}, {} plane(s))",
+                    trace.sequence, trace.plane_count
+                ));
                 if let Some(record) = self.d3d12.queue_mut(this) {
                     record.submissions = record.submissions.saturating_add(1);
                     record.last_submission = Some(arcane_platform::gpu::MetalSubmission {
@@ -6904,17 +12540,37 @@ impl Gdk {
         // Simulate resource states across every submitted list before changing any live state or
         // submitting native work. A validation failure leaves both guest state and Metal untouched.
         type CopyRange = (u64, u64, u64, u64, u64);
-        type ValidationOutcome = (HashMap<u64, u32>, Vec<CopyRange>, u64, u64);
+        type ClearTarget = (u64, [f32; 4]);
+        type ValueWrite = (u64, u64, u8, u32);
+        type ValueWait = (u64, u8, u32, u64, u64);
+        struct ValidationOutcome {
+            simulated: HashMap<u64, u32>,
+            copies: Vec<CopyRange>,
+            clears: Vec<ClearTarget>,
+            writes: Vec<ValueWrite>,
+            waits: Vec<ValueWait>,
+            barrier_count: u64,
+            copy_count: u64,
+            clear_count: u64,
+        }
         let validation = (|| -> Result<ValidationOutcome, (String, u64)> {
             let mut simulated: HashMap<u64, u32> = HashMap::new();
             let mut copies = Vec::new();
+            let mut clears = Vec::new();
+            let mut writes = Vec::new();
+            let mut waits = Vec::new();
             let mut barrier_count = 0_u64;
             let mut copy_count = 0_u64;
+            let mut clear_count = 0_u64;
             let live_buffer = |handle: u64| {
-                self.d3d12
-                    .resource(handle)
-                    .and_then(ResourceRecord::buffer)
-                    .map(|buffer| (buffer.len(), buffer.gpu_address()))
+                self.d3d12.resource(handle).and_then(|record| {
+                    record.buffer().map(|buffer| {
+                        (
+                            record.bytes,
+                            record.placed_va.unwrap_or_else(|| buffer.gpu_address()),
+                        )
+                    })
+                })
             };
             let current_state = |simulated: &HashMap<u64, u32>, handle: u64| {
                 simulated
@@ -7196,12 +12852,117 @@ impl Gdk {
                             copies.push((destination, 0, source, 0, destination_len));
                             copy_count = copy_count.saturating_add(1);
                         }
+                        crate::d3d12::CommandOp::ClearRenderTargetView { resource, color } => {
+                            let Some(record) = self.d3d12.resource(resource) else {
+                                return Err((
+                                    format!(
+                                        "{function} clear target 0x{resource:x} is not a live resource"
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let desc = record.desc;
+                            if desc.is_buffer()
+                                || desc.dimension != 3
+                                || desc.sample_count != 1
+                                || desc.flags & crate::d3d12::RESOURCE_FLAG_ALLOW_RENDER_TARGET == 0
+                            {
+                                return Err((
+                                    format!(
+                                        "{function} clear target 0x{resource:x} is not a single-sample 2D render target"
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            if !crate::d3d12::clear_format_supported(desc.format) {
+                                return Err((
+                                    format!(
+                                        "{function} clear target 0x{resource:x} format {} has no Metal render-pass clear lowering",
+                                        desc.format
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            if !color.iter().all(|value| value.is_finite()) {
+                                return Err((
+                                    format!("{function} clear colour is not finite"),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            clears.push((resource, color));
+                            clear_count = clear_count.saturating_add(1);
+                        }
+                        crate::d3d12::CommandOp::WriteValue {
+                            address,
+                            value,
+                            bytes,
+                            flags,
+                        } => {
+                            if bytes != 4 && bytes != 8 {
+                                return Err((
+                                    format!(
+                                        "{function} value write has an unsupported width {bytes}"
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            // Prove the guest range is readable and writable before any Metal
+                            // work is committed: rewriting the same bytes changes nothing.
+                            let mut probe = [0_u8; 8];
+                            let width = usize::from(bytes);
+                            let writable = memory.read(address, &mut probe[..width]).is_ok()
+                                && memory.write(address, &probe[..width]).is_ok();
+                            if !writable {
+                                return Err((
+                                    format!(
+                                        "{function} bottom-of-pipe write to 0x{address:x} is not writable guest memory"
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            writes.push((address, value, bytes, flags));
+                        }
+                        crate::d3d12::CommandOp::WaitValue {
+                            address,
+                            bytes,
+                            comparison,
+                            reference,
+                            mask,
+                        } => {
+                            if bytes != 4 && bytes != 8 {
+                                return Err((
+                                    format!(
+                                        "{function} value wait has an unsupported width {bytes}"
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            waits.push((address, bytes, comparison, reference, mask));
+                        }
                     }
                 }
             }
-            Ok((simulated, copies, barrier_count, copy_count))
+            Ok(ValidationOutcome {
+                simulated,
+                copies,
+                clears,
+                writes,
+                waits,
+                barrier_count,
+                copy_count,
+                clear_count,
+            })
         })();
-        let (simulated_states, copy_ops, barrier_count, copy_count) = match validation {
+        let ValidationOutcome {
+            simulated: simulated_states,
+            copies: copy_ops,
+            clears: clear_ops,
+            writes: value_writes,
+            waits: value_waits,
+            barrier_count,
+            copy_count,
+            clear_count,
+        } = match validation {
             Ok(validated) => validated,
             Err((message, hresult)) => {
                 self.d3d12.last_queue_error = Some(message);
@@ -7209,7 +12970,10 @@ impl Gdk {
                 return Ok((hresult, GdkStatus::Success));
             }
         };
-        let mut submitted_submission: Option<arcane_platform::gpu::MetalSubmission> = None;
+        // Each encoded batch (copies, then clears) commits separately and counts as its own
+        // queue submission; the last committed batch is kept as the queue's last submission.
+        let mut committed_submissions = 0_u64;
+        let mut last_committed: Option<arcane_platform::gpu::MetalSubmission> = None;
         if !copy_ops.is_empty() {
             // Borrow live Metal buffers only for the encode call; all copies go into one blit
             // command buffer so a list with many copies has one commit and one completion guard.
@@ -7219,25 +12983,27 @@ impl Gdk {
                 let mut metal_copies = Vec::with_capacity(copy_ops.len());
                 let mut missing = None;
                 for &(destination, destination_offset, source, source_offset, bytes) in &copy_ops {
-                    let Some(destination_buffer) = self
-                        .d3d12
-                        .resource(destination)
-                        .and_then(ResourceRecord::buffer)
+                    let Some((destination_buffer, destination_buffer_offset)) =
+                        self.d3d12.resource(destination).and_then(|record| {
+                            record.buffer().map(|buffer| (buffer, record.buffer_offset))
+                        })
                     else {
                         missing = Some(destination);
                         break;
                     };
-                    let Some(source_buffer) =
-                        self.d3d12.resource(source).and_then(ResourceRecord::buffer)
+                    let Some((source_buffer, source_buffer_offset)) =
+                        self.d3d12.resource(source).and_then(|record| {
+                            record.buffer().map(|buffer| (buffer, record.buffer_offset))
+                        })
                     else {
                         missing = Some(source);
                         break;
                     };
                     metal_copies.push(arcane_platform::gpu::MetalBufferCopy {
                         source: source_buffer,
-                        source_offset,
+                        source_offset: source_offset + source_buffer_offset,
                         destination: destination_buffer,
-                        destination_offset,
+                        destination_offset: destination_offset + destination_buffer_offset,
                         length: bytes,
                     });
                 }
@@ -7258,7 +13024,65 @@ impl Gdk {
                 }
             };
             match copies_result {
-                Ok(submission) => submitted_submission = Some(submission),
+                Ok(submission) => {
+                    if submission.committed {
+                        committed_submissions = committed_submissions.saturating_add(1);
+                    }
+                    last_committed = Some(submission);
+                }
+                Err((message, hresult)) => {
+                    self.d3d12.last_queue_error = Some(message);
+                    self.d3d12.note(function, hresult as u32);
+                    return Ok((hresult, GdkStatus::Success));
+                }
+            }
+        }
+        if !clear_ops.is_empty() {
+            // Each clear is a real Metal render pass (load action Clear, store action Store) in
+            // one batched render command buffer. Borrow live textures only for the encode call.
+            let clears_result: Result<arcane_platform::gpu::MetalSubmission, (String, u64)> = {
+                let native_queue =
+                    Arc::clone(&self.d3d12.queue(this).expect("checked queue").native);
+                let mut metal_clears = Vec::with_capacity(clear_ops.len());
+                let mut missing = None;
+                for &(resource, color) in &clear_ops {
+                    let Some(texture) =
+                        self.d3d12
+                            .resource(resource)
+                            .and_then(|record| match &record.native {
+                                crate::d3d12::NativeResource::Texture(texture) => Some(texture),
+                                crate::d3d12::NativeResource::Buffer(_) => None,
+                            })
+                    else {
+                        missing = Some(resource);
+                        break;
+                    };
+                    metal_clears
+                        .push(arcane_platform::gpu::MetalRenderTargetClear { texture, color });
+                }
+                if let Some(handle) = missing {
+                    Err((
+                        format!("{function} clear references non-live texture handle 0x{handle:x}"),
+                        E_FAIL,
+                    ))
+                } else {
+                    native_queue
+                        .submit_render_target_clears(&metal_clears)
+                        .map_err(|error| {
+                            (
+                                format!("Metal render-target clear submission failed: {error}"),
+                                E_FAIL,
+                            )
+                        })
+                }
+            };
+            match clears_result {
+                Ok(submission) => {
+                    if submission.committed {
+                        committed_submissions = committed_submissions.saturating_add(1);
+                    }
+                    last_committed = Some(submission);
+                }
                 Err((message, hresult)) => {
                     self.d3d12.last_queue_error = Some(message);
                     self.d3d12.note(function, hresult as u32);
@@ -7273,27 +13097,108 @@ impl Gdk {
             }
         }
         self.d3d12.barriers_applied = self.d3d12.barriers_applied.saturating_add(barrier_count);
-        if let Some(submission) = submitted_submission {
-            if submission.committed {
+        // Bottom-of-pipe value writes: the GPU work above is either complete or ordered on one
+        // queue, so the writes land now, in recorded order. Flag 1 stores the GPU timestamp and
+        // flag 2 the system timestamp; the host monotonic clock backs both. A wait that does not
+        // hold after the writes is recorded as deferred instead of blocking the calling thread:
+        // submissions here are synchronous, and blocking could stop the guest thread that will
+        // satisfy the wait.
+        let mut write_failure: Option<String> = None;
+        for &(address, value, bytes, flags) in &value_writes {
+            let stored = if bytes == 8 {
+                match flags {
+                    1 | 2 => crate::windows::qpc(),
+                    _ => value,
+                }
+            } else {
+                value & 0xffff_ffff
+            };
+            let written = if bytes == 8 {
+                memory.write(address, &stored.to_le_bytes())
+            } else {
+                memory.write(address, &(stored as u32).to_le_bytes())
+            };
+            if written.is_err() {
+                write_failure = Some(format!(
+                    "{function} bottom-of-pipe write to 0x{address:x} is not writable guest memory"
+                ));
+                break;
+            }
+            self.d3d12.value_writes_executed = self.d3d12.value_writes_executed.saturating_add(1);
+        }
+        if let Some(message) = write_failure {
+            self.d3d12.last_queue_error = Some(message);
+            self.d3d12.note(function, E_FAIL as u32);
+            return Ok((E_FAIL, GdkStatus::Success));
+        }
+        for &(address, bytes, comparison, reference, mask) in &value_waits {
+            let mut raw = [0_u8; 8];
+            let observed = if memory.read(address, &mut raw[..usize::from(bytes)]).is_ok() {
+                let mut value = u64::from_le_bytes(raw);
+                if bytes == 4 {
+                    value &= 0xffff_ffff;
+                }
+                Some(value & mask)
+            } else {
+                None
+            };
+            if observed.is_some_and(|value| comparison_holds(comparison, value, reference)) {
+                self.d3d12.value_waits_satisfied =
+                    self.d3d12.value_waits_satisfied.saturating_add(1);
+            } else {
+                self.d3d12.value_waits_deferred = self.d3d12.value_waits_deferred.saturating_add(1);
+            }
+        }
+        if let Some(submission) = last_committed {
+            if committed_submissions != 0 {
                 if let Some(record) = self.d3d12.queue_mut(this) {
-                    record.submissions = record.submissions.saturating_add(1);
+                    record.submissions = record.submissions.saturating_add(committed_submissions);
                     record.last_submission = Some(submission);
                 }
-                self.d3d12.queue_submissions = self.d3d12.queue_submissions.saturating_add(1);
+                self.d3d12.queue_submissions = self
+                    .d3d12
+                    .queue_submissions
+                    .saturating_add(committed_submissions);
             }
-            self.d3d12.copy_commands_executed =
-                self.d3d12.copy_commands_executed.saturating_add(copy_count);
-            self.d3d12.copy_batches_submitted = self.d3d12.copy_batches_submitted.saturating_add(1);
+            if copy_count != 0 {
+                self.d3d12.copy_commands_executed =
+                    self.d3d12.copy_commands_executed.saturating_add(copy_count);
+                self.d3d12.copy_batches_submitted =
+                    self.d3d12.copy_batches_submitted.saturating_add(1);
+            }
+            if clear_count != 0 {
+                self.d3d12.clear_commands_executed = self
+                    .d3d12
+                    .clear_commands_executed
+                    .saturating_add(clear_count);
+                self.d3d12.clear_batches_submitted =
+                    self.d3d12.clear_batches_submitted.saturating_add(1);
+            }
             self.d3d12.last_queue_type = Some(queue_type);
-            self.d3d12.last_queue_submission = Some("MetalCopyBatch".to_owned());
+            self.d3d12.last_queue_submission = Some(
+                if clear_count != 0 {
+                    "MetalClearBatch"
+                } else {
+                    "MetalCopyBatch"
+                }
+                .to_owned(),
+            );
             self.d3d12.last_queue_error = None;
             self.d3d12.note(function, 0);
             return Ok((0, GdkStatus::Success));
         }
-        if barrier_count != 0 {
-            // Barrier-only lists update tracked state without creating an empty Metal submission.
+        if barrier_count != 0 || !value_writes.is_empty() || !value_waits.is_empty() {
+            // State-only lists (barriers, value writes and waits) update guest state without
+            // creating an empty Metal submission.
             self.d3d12.last_queue_type = Some(queue_type);
-            self.d3d12.last_queue_submission = Some("BarriersOnly".to_owned());
+            self.d3d12.last_queue_submission = Some(
+                if barrier_count != 0 {
+                    "BarriersOnly"
+                } else {
+                    "ValueOpsOnly"
+                }
+                .to_owned(),
+            );
             self.d3d12.last_queue_error = None;
             self.d3d12.note(function, 0);
             return Ok((0, GdkStatus::Success));
@@ -7493,6 +13398,38 @@ impl Gdk {
                     }
                 }
             }
+            "D3D12FenceCompletedValueAddress" => {
+                let target = arguments.get(1).copied().unwrap_or(0);
+                let (cell, native) = {
+                    let record = self.d3d12.fence(this).expect("checked fence");
+                    (record.value_cell, Arc::clone(&record.native))
+                };
+                let completed = native.completed_value();
+                if write_u64s(memory, cell, &[completed]).is_err() {
+                    self.d3d12.note(function, E_FAIL as u32);
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                if let Some(space) = memory.shared_space() {
+                    let fence = Arc::clone(&native);
+                    if let Err(error) = native.register_waiter(target, move || {
+                        let value = fence.completed_value();
+                        let _ = space.with(|guest| {
+                            let _ = guest.write(cell, &value.to_le_bytes());
+                        });
+                    }) {
+                        // A removed device already wrote UINT64_MAX into the cell. Only a
+                        // poisoned waiter table is a failure of the address request itself.
+                        if native.error().is_none() {
+                            self.d3d12.note_fence_error(error.to_string());
+                            self.d3d12.note(function, E_FAIL as u32);
+                            return Ok((E_FAIL, GdkStatus::Success));
+                        }
+                    }
+                }
+                self.d3d12.last_fence_value = Some(completed);
+                self.d3d12.note(function, 0);
+                Ok((cell, GdkStatus::Success))
+            }
             _ => {
                 self.d3d12.note(function, E_NOTIMPL as u32);
                 Ok((E_NOTIMPL, GdkStatus::Success))
@@ -7508,7 +13445,11 @@ impl Gdk {
     ) -> Result<GdkCall, GdkError> {
         const E_NOTIMPL: u64 = 0x8000_4001;
         let this = arguments.first().copied().unwrap_or(0);
-        let (value, status) = if self.dstorage_files.contains_key(&this) {
+        let (value, status) = if self.dstorage_queues.contains_key(&this) {
+            self.dstorage_queue_method(memory, function, arguments)?
+        } else if self.dstorage_status_arrays.contains_key(&this) {
+            self.dstorage_status_method(memory, function, arguments)?
+        } else if self.dstorage_files.contains_key(&this) {
             match function {
                 "QueryInterface" => self.dstorage_file_query_interface(memory, arguments)?,
                 "AddRef" => self.dstorage_file_add_ref(arguments),
@@ -7521,6 +13462,8 @@ impl Gdk {
             match function {
                 "DStorageGetFactory" => self.dstorage_get_factory(memory, arguments)?,
                 "OpenFile" => self.dstorage_open_file(memory, arguments)?,
+                "CreateStatusArray" => self.dstorage_create_status_array(memory, arguments)?,
+                "CreateQueue" => self.dstorage_create_queue(memory, arguments)?,
                 "QueryInterface" => self.dstorage_query_interface(memory, arguments)?,
                 "AddRef" => self.dstorage_add_ref(arguments),
                 "Release" => self.dstorage_release(arguments),
@@ -7532,6 +13475,580 @@ impl Gdk {
             }
         };
         Ok(GdkCall { value, status })
+    }
+
+    /// Allocates one guest COM object with a token vtable for a DirectStorage queue or status
+    /// array. Reused objects keep their fixed-size guest storage.
+    fn allocate_dstorage_extra_object(
+        &mut self,
+        memory: &mut dyn Memory,
+        methods: &[&str],
+        token: fn(usize) -> u64,
+        reusable: Option<u64>,
+    ) -> Result<Option<u64>, GdkError> {
+        let storage = if let Some(storage) = reusable {
+            storage
+        } else {
+            let vtable_bytes = (methods.len() as u64) * 8;
+            let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+            if !status.is_success() {
+                return Ok(None);
+            }
+            storage
+        };
+        let vtable = storage + 16;
+        for index in 0..methods.len() {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &1_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        Ok(Some(storage))
+    }
+
+    /// Factory slot 5: `CreateStatusArray(capacity, name, riid, out)`.
+    fn dstorage_create_status_array(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        let out = arguments.get(4).copied().unwrap_or(0);
+        if self.dstorage_object != Some(this) || self.dstorage_refs == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let capacity = arguments.get(1).copied().unwrap_or(0);
+        if capacity > (1 << 20) {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let reusable = self.free_dstorage_status_objects.pop();
+        let Some(storage) = self.allocate_dstorage_extra_object(
+            memory,
+            &DSTORAGE_STATUS_METHODS,
+            dstorage_status_token,
+            reusable,
+        )?
+        else {
+            if let Some(storage) = reusable {
+                self.free_dstorage_status_objects.push(storage);
+            }
+            return Ok((0x8007_000e, GdkStatus::Success));
+        };
+        if write_pointer(memory, out, storage).is_err() {
+            self.free_dstorage_status_objects.push(storage);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        self.dstorage_status_arrays.insert(
+            storage,
+            DStorageStatusArray {
+                refs: 1,
+                capacity: capacity as u32,
+                completed: vec![false; capacity as usize],
+                results: vec![0; capacity as usize],
+            },
+        );
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Factory slot 10: `CreateQueue(desc, riid, out)`.
+    fn dstorage_create_queue(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = arguments.first().copied().unwrap_or(0);
+        let out = arguments.get(3).copied().unwrap_or(0);
+        if self.dstorage_object != Some(this) || self.dstorage_refs == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if out == 0 || write_pointer(memory, out, 0).is_err() {
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        let desc = arguments.get(1).copied().unwrap_or(0);
+        let interface = arguments.get(2).copied().unwrap_or(0);
+        if desc == 0 || interface == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let reusable = self.free_dstorage_queue_objects.pop();
+        let Some(storage) = self.allocate_dstorage_extra_object(
+            memory,
+            &DSTORAGE_QUEUE_METHODS,
+            dstorage_queue_token,
+            reusable,
+        )?
+        else {
+            if let Some(storage) = reusable {
+                self.free_dstorage_queue_objects.push(storage);
+            }
+            return Ok((0x8007_000e, GdkStatus::Success));
+        };
+        if write_pointer(memory, out, storage).is_err() {
+            self.free_dstorage_queue_objects.push(storage);
+            return Ok((E_POINTER, GdkStatus::Success));
+        }
+        self.dstorage_queues.insert(storage, 1);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Dispatches one method on a guest DirectStorage queue object.
+    fn dstorage_queue_method(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const E_NOTIMPL: u64 = 0x8000_4001;
+        let this = arguments.first().copied().unwrap_or(0);
+        match function {
+            "DStorageQueueQueryInterface" => {
+                let interface = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                if interface == 0 || read_guid(memory, interface).is_err() {
+                    write_pointer(memory, out, 0)?;
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                write_pointer(memory, out, this)?;
+                if let Some(refs) = self.dstorage_queues.get_mut(&this) {
+                    *refs = refs.saturating_add(1);
+                }
+                Ok((0, GdkStatus::Success))
+            }
+            "DStorageQueueAddRef" => {
+                let refs = self.dstorage_queues.entry(this).or_insert(1);
+                *refs = refs.saturating_add(1);
+                Ok((u64::from(*refs), GdkStatus::Success))
+            }
+            "DStorageQueueRelease" => {
+                let Some(refs) = self.dstorage_queues.get_mut(&this) else {
+                    return Ok((0, GdkStatus::Success));
+                };
+                *refs = refs.saturating_sub(1);
+                let refs = *refs;
+                if refs == 0 {
+                    self.dstorage_queues.remove(&this);
+                    self.free_dstorage_queue_objects.push(this);
+                }
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "DStorageQueueEnqueueRequest" => {
+                let request = arguments.get(1).copied().unwrap_or(0);
+                self.dstorage_enqueue_request(memory, request)?;
+                Ok((0, GdkStatus::Success))
+            }
+            "DStorageQueueEnqueueStatus" => {
+                let array = arguments.get(1).copied().unwrap_or(0);
+                let index = arguments.get(2).copied().unwrap_or(0);
+                let hresult = self.dstorage_queue_hresult;
+                self.dstorage_queue_hresult = 0;
+                if let Ok(index) = u32::try_from(index) {
+                    if let Some(record) = self.dstorage_status_arrays.get_mut(&array) {
+                        if index < record.capacity {
+                            let position = index as usize;
+                            if record.completed.len() <= position {
+                                record.completed.resize(position + 1, false);
+                            }
+                            if record.results.len() <= position {
+                                record.results.resize(position + 1, 0);
+                            }
+                            record.completed[position] = true;
+                            record.results[position] = hresult;
+                        }
+                    }
+                }
+                Ok((0, GdkStatus::Success))
+            }
+            "DStorageQueueEnqueueSignal" => {
+                let fence = arguments.get(1).copied().unwrap_or(0);
+                let value = arguments.get(2).copied().unwrap_or(0);
+                #[cfg(target_os = "macos")]
+                if let Some(record) = self.d3d12.fence(fence) {
+                    let _ = record.native.signal_cpu(value);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = (fence, value);
+                Ok((0, GdkStatus::Success))
+            }
+            "DStorageQueueEnqueueSetEvent" => {
+                let event = arguments.get(1).copied().unwrap_or(0);
+                #[cfg(target_os = "macos")]
+                if let Some(signal) = self.guest_event_signal.clone() {
+                    signal.signal(event);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = event;
+                Ok((0, GdkStatus::Success))
+            }
+            "DStorageQueueSubmit"
+            | "DStorageQueueCancelRequestsWithTag"
+            | "DStorageQueueClose"
+            | "DStorageQueueGetErrorEvent" => Ok((0, GdkStatus::Success)),
+            _ => Ok((E_NOTIMPL, GdkStatus::Success)),
+        }
+    }
+
+    /// Records one failed DirectStorage request without trapping the guest: the request is a
+    /// void enqueue method, so a failure is visible through the status array and the diagnostic.
+    fn dstorage_fail_request(&mut self, request: u64, message: impl Into<String>) {
+        let message = message.into();
+        self.dstorage_request_failures = self.dstorage_request_failures.saturating_add(1);
+        if self.dstorage_queue_hresult == 0 {
+            self.dstorage_queue_hresult = E_FAIL as u32;
+        }
+        self.dstorage_last_error = Some(message.clone());
+        if trace_enabled() {
+            eprintln!("[DSTORAGE] EnqueueRequest failed request=0x{request:x}: {message}");
+        }
+    }
+
+    /// Runs one DirectStorage read request synchronously. Game files and memory sources are
+    /// copied to the destination, with optional zlib decompression; a status enqueue then sees
+    /// the request already complete.
+    fn dstorage_enqueue_request(
+        &mut self,
+        memory: &mut dyn Memory,
+        request: u64,
+    ) -> Result<(), GdkError> {
+        if request == 0 {
+            self.dstorage_fail_request(request, "null request pointer");
+            return Ok(());
+        }
+        let mut raw = [0_u8; 0x48];
+        if memory.read(request, &mut raw).is_err() {
+            self.dstorage_fail_request(request, "unreadable request structure");
+            return Ok(());
+        }
+        let options = u64::from_le_bytes(raw[0..8].try_into().expect("options"));
+        let destination = u64::from_le_bytes(raw[0x08..0x10].try_into().expect("dest"));
+        let destination_page_offset =
+            u16::from_le_bytes(raw[0x10..0x12].try_into().expect("dest offset")) as u64;
+        let destination_size =
+            u32::from_le_bytes(raw[0x18..0x1c].try_into().expect("dest size")) as usize;
+        let source = u64::from_le_bytes(raw[0x20..0x28].try_into().expect("source"));
+        let source_offset = u64::from_le_bytes(raw[0x28..0x30].try_into().expect("source offset"));
+        let source_size =
+            u32::from_le_bytes(raw[0x30..0x34].try_into().expect("source size")) as usize;
+        let intermediate_size =
+            u32::from_le_bytes(raw[0x34..0x38].try_into().expect("intermediate"));
+        let memory_source = options & 0x0040_0000 != 0;
+        let destination_physical = options & 0x0020_0000 != 0;
+        let source_physical = options & 0x0080_0000 != 0;
+        let zlib_compressed = options & 1 != 0;
+        let bcpack = options & 0x1e != 0;
+        if bcpack || intermediate_size != 0 {
+            self.dstorage_fail_request(
+                request,
+                format!("unsupported compression options=0x{options:x} intermediate={intermediate_size}"),
+            );
+            return Ok(());
+        }
+        if destination_size > (1 << 30) || source_size > (1 << 30) {
+            self.dstorage_fail_request(
+                request,
+                format!("oversized request source={source_size} destination={destination_size}"),
+            );
+            return Ok(());
+        }
+        if destination_size != 0 && destination == 0 {
+            self.dstorage_fail_request(request, "null destination pointer");
+            return Ok(());
+        }
+        let source_bytes = if source_size == 0 {
+            Vec::new()
+        } else if memory_source {
+            if source == 0 {
+                self.dstorage_fail_request(request, "null memory source pointer");
+                return Ok(());
+            }
+            if source_physical {
+                let page_offset =
+                    u16::from_le_bytes(raw[0x28..0x2a].try_into().expect("page offset")) as u64;
+                match self.dstorage_read_physical_pages(memory, source, page_offset, source_size) {
+                    Ok(bytes) => bytes,
+                    Err(message) => {
+                        self.dstorage_fail_request(request, message);
+                        return Ok(());
+                    }
+                }
+            } else {
+                let mut bytes = vec![0_u8; source_size];
+                if memory.read(source, &mut bytes).is_err() {
+                    self.dstorage_fail_request(
+                        request,
+                        format!("unreadable memory source 0x{source:x} size={source_size}"),
+                    );
+                    return Ok(());
+                }
+                bytes
+            }
+        } else {
+            match self.dstorage_read_file_source(source, source_offset, source_size) {
+                Ok(bytes) => bytes,
+                Err(message) => {
+                    self.dstorage_fail_request(request, message);
+                    return Ok(());
+                }
+            }
+        };
+        let mut output = if zlib_compressed {
+            match dstorage_inflate_zlib(&source_bytes, destination_size) {
+                Some(bytes) => bytes,
+                None => {
+                    self.dstorage_fail_request(
+                        request,
+                        format!("zlib inflate failed source={source_size} destination={destination_size}"),
+                    );
+                    return Ok(());
+                }
+            }
+        } else {
+            source_bytes
+        };
+        if output.len() < destination_size {
+            output.resize(destination_size, 0);
+        } else if output.len() > destination_size {
+            output.truncate(destination_size);
+        }
+        if destination_size != 0 {
+            if destination_physical {
+                if let Err(message) = self.dstorage_write_physical_pages(
+                    memory,
+                    destination,
+                    destination_page_offset,
+                    &output,
+                ) {
+                    self.dstorage_fail_request(request, message);
+                    return Ok(());
+                }
+            } else if memory.write(destination, &output).is_err() {
+                self.dstorage_fail_request(
+                    request,
+                    format!("unwritable destination 0x{destination:x} size={destination_size}"),
+                );
+                return Ok(());
+            }
+        }
+        self.dstorage_request_count = self.dstorage_request_count.saturating_add(1);
+        self.dstorage_request_bytes = self
+            .dstorage_request_bytes
+            .saturating_add(destination_size as u64);
+        if trace_enabled() && self.dstorage_request_count <= 4 {
+            eprintln!(
+                "[DSTORAGE] request options=0x{options:x} source={source_size} destination={destination_size} file=0x{source:x}+0x{source_offset:x}"
+            );
+        }
+        Ok(())
+    }
+
+    fn dstorage_read_file_source(
+        &mut self,
+        handle: u64,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>, String> {
+        let record = self
+            .dstorage_files
+            .get_mut(&handle)
+            .ok_or_else(|| format!("unknown file handle 0x{handle:x}"))?;
+        let file = record
+            .file
+            .as_mut()
+            .ok_or_else(|| format!("closed file handle 0x{handle:x}"))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("file seek 0x{offset:x}: {error}"))?;
+        let mut bytes = vec![0_u8; size];
+        file.read_exact(&mut bytes)
+            .map_err(|error| format!("file read 0x{offset:x} size={size}: {error}"))?;
+        Ok(bytes)
+    }
+
+    fn dstorage_physical_frame_location(&self, frame: u64) -> Option<(usize, u64)> {
+        if !self.gpu_pages.gdk_physical_frame_is_live(frame) {
+            return None;
+        }
+        let index = self.physical_backings.iter().position(|backing| {
+            backing.pages != 0
+                && frame >= backing.first_frame
+                && (frame - backing.first_frame)
+                    .is_multiple_of(crate::custom_runtime::FRAMES_PER_PAGE)
+                && (frame - backing.first_frame) / crate::custom_runtime::FRAMES_PER_PAGE
+                    < backing.pages
+        })?;
+        let offset = (frame - self.physical_backings[index].first_frame)
+            / crate::custom_runtime::FRAMES_PER_PAGE
+            * ALLOCATION_GRANULARITY;
+        Some((index, offset))
+    }
+
+    fn dstorage_read_physical_pages(
+        &mut self,
+        memory: &mut dyn Memory,
+        page_array: u64,
+        page_offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>, String> {
+        const PAGE: usize = 64 * 1024;
+        let span = usize::try_from(page_offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(size))
+            .ok_or_else(|| "physical page offset overflow".to_owned())?;
+        let count = span.div_ceil(PAGE);
+        let pages = read_u64s(memory, page_array, count)
+            .map_err(|error| format!("page array: {error}"))?
+            .ok_or_else(|| "unreadable physical page array".to_owned())?;
+        let mut output = vec![0_u8; size];
+        let mut done = 0_usize;
+        for (index, &frame) in pages.iter().enumerate() {
+            let skip = if index == 0 { page_offset as usize } else { 0 };
+            let take = (PAGE - skip).min(size - done);
+            if take == 0 {
+                continue;
+            }
+            let Some((backing, offset)) = self.dstorage_physical_frame_location(frame) else {
+                return Err(format!("physical page 0x{frame:x} is not live"));
+            };
+            let file = &mut self.physical_backings[backing].file;
+            file.seek(SeekFrom::Start(offset + skip as u64))
+                .map_err(|error| format!("physical page seek: {error}"))?;
+            file.read_exact(&mut output[done..done + take])
+                .map_err(|error| format!("physical page read: {error}"))?;
+            done += take;
+        }
+        if done < size {
+            return Err("physical page array ended early".to_owned());
+        }
+        Ok(output)
+    }
+
+    fn dstorage_write_physical_pages(
+        &mut self,
+        memory: &mut dyn Memory,
+        page_array: u64,
+        page_offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        const PAGE: usize = 64 * 1024;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let span = usize::try_from(page_offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(bytes.len()))
+            .ok_or_else(|| "physical page offset overflow".to_owned())?;
+        let count = span.div_ceil(PAGE);
+        let pages = read_u64s(memory, page_array, count)
+            .map_err(|error| format!("page array: {error}"))?
+            .ok_or_else(|| "unreadable physical page array".to_owned())?;
+        let mut done = 0_usize;
+        for (index, &frame) in pages.iter().enumerate() {
+            let skip = if index == 0 { page_offset as usize } else { 0 };
+            let take = (PAGE - skip).min(bytes.len() - done);
+            if take == 0 {
+                continue;
+            }
+            let Some((backing, offset)) = self.dstorage_physical_frame_location(frame) else {
+                return Err(format!("physical page 0x{frame:x} is not live"));
+            };
+            let file = &mut self.physical_backings[backing].file;
+            file.seek(SeekFrom::Start(offset + skip as u64))
+                .map_err(|error| format!("physical page seek: {error}"))?;
+            file.write_all(&bytes[done..done + take])
+                .map_err(|error| format!("physical page write: {error}"))?;
+            done += take;
+        }
+        if done < bytes.len() {
+            return Err("physical page array ended early".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Dispatches one method on a guest DirectStorage status array.
+    fn dstorage_status_method(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const E_NOTIMPL: u64 = 0x8000_4001;
+        let this = arguments.first().copied().unwrap_or(0);
+        match function {
+            "DStorageStatusQueryInterface" => {
+                let interface = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                if interface == 0 || read_guid(memory, interface).is_err() {
+                    write_pointer(memory, out, 0)?;
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                write_pointer(memory, out, this)?;
+                if let Some(record) = self.dstorage_status_arrays.get_mut(&this) {
+                    record.refs = record.refs.saturating_add(1);
+                }
+                Ok((0, GdkStatus::Success))
+            }
+            "DStorageStatusAddRef" => {
+                let Some(record) = self.dstorage_status_arrays.get_mut(&this) else {
+                    return Ok((0, GdkStatus::Success));
+                };
+                record.refs = record.refs.saturating_add(1);
+                Ok((u64::from(record.refs), GdkStatus::Success))
+            }
+            "DStorageStatusRelease" => {
+                let Some(record) = self.dstorage_status_arrays.get_mut(&this) else {
+                    return Ok((0, GdkStatus::Success));
+                };
+                record.refs = record.refs.saturating_sub(1);
+                let refs = record.refs;
+                if refs == 0 {
+                    self.dstorage_status_arrays.remove(&this);
+                    self.free_dstorage_status_objects.push(this);
+                }
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "DStorageStatusIsComplete" => {
+                let index = arguments.get(1).copied().unwrap_or(0);
+                let complete = self
+                    .dstorage_status_arrays
+                    .get(&this)
+                    .map(|record| {
+                        let position = index as usize;
+                        record.completed.get(position).copied().unwrap_or(false)
+                            || (index < u64::from(record.capacity)
+                                && record.completed.len() <= position)
+                    })
+                    .unwrap_or(false);
+                Ok((u64::from(complete), GdkStatus::Success))
+            }
+            "DStorageStatusGetHResult" => {
+                let index = arguments.get(1).copied().unwrap_or(0);
+                let result = self.dstorage_status_arrays.get(&this).and_then(|record| {
+                    let position = usize::try_from(index).ok()?;
+                    if position < record.capacity as usize {
+                        Some(record.results.get(position).copied().unwrap_or(0))
+                    } else {
+                        None
+                    }
+                });
+                Ok((result.map_or(E_INVALIDARG, u64::from), GdkStatus::Success))
+            }
+            _ => Ok((E_NOTIMPL, GdkStatus::Success)),
+        }
     }
 
     fn dstorage_get_factory(
@@ -9003,6 +15520,44 @@ impl Gdk {
         self.image_base = image_base;
     }
 
+    /// Records the main image range and every loaded support image range so
+    /// `RtlPcToFileHeader` can find the image that owns a code address.
+    pub fn set_image_ranges(
+        &mut self,
+        image_base: u64,
+        image_size: u64,
+        support: impl IntoIterator<Item = (u64, u64)>,
+    ) {
+        self.image_ranges.clear();
+        if image_size != 0 {
+            self.image_ranges.push((image_base, image_size));
+        }
+        self.image_ranges
+            .extend(support.into_iter().filter(|(_, size)| *size != 0));
+    }
+
+    /// `RtlPcToFileHeader(PcValue, BaseOfImage)`: finds the loaded image that contains `PcValue`,
+    /// writes its base to `BaseOfImage` when that pointer is non-null, and returns the base. An
+    /// address outside every loaded image returns NULL and stores NULL.
+    fn rtl_pc_to_file_header(
+        &self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let pc = arguments.first().copied().unwrap_or(0);
+        let output = arguments.get(1).copied().unwrap_or(0);
+        let base = self.image_ranges.iter().find_map(|&(base, size)| {
+            (pc >= base && base.checked_add(size).is_some_and(|end| pc < end)).then_some(base)
+        });
+        let base = base.unwrap_or(0);
+        if output != 0 {
+            memory
+                .write(output, &base.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(output, 8))?;
+        }
+        Ok((base, GdkStatus::Success))
+    }
+
     fn get_module_handle(
         &mut self,
         memory: &dyn Memory,
@@ -9471,21 +16026,39 @@ impl Gdk {
         if size == 0 {
             return self.failed_allocation(GdkStatus::InvalidParameter);
         }
-        if self.heap_size == 0 {
-            return self.failed_allocation(GdkStatus::OutOfMemory);
-        }
+        let allocation_type = arguments.get(2).copied().unwrap_or(0) as u32;
         let Some(aligned) = size
             .checked_add(ALLOCATION_GRANULARITY - 1)
             .map(|size| size & !(ALLOCATION_GRANULARITY - 1))
         else {
             return self.failed_allocation(GdkStatus::InvalidParameter);
         };
-        // Type bit 0x2000_0000 marks graphics memory: even small requests belong in the shared
-        // guest space, not the 8 MiB GDK heap. The large windows are the same class.
-        if aligned >= GPU_RESERVATION_THRESHOLD
-            || arguments.get(2).copied().unwrap_or(0) & 0x2000_0000 != 0
+        let flags = arguments.get(3).copied().unwrap_or(0);
+        // A replacement must keep the placeholder's exact address and size. It comes before
+        // the graphics check because the 64 KiB page mode also carries the graphics bit.
+        if hint != 0 && allocation_type & MEM_REPLACE_PLACEHOLDER != 0 {
+            return self.replace_placeholder(hint, aligned, flags);
+        }
+        // A placeholder reserves address space only. The title carves its five memory windows
+        // out of one 185 MiB placeholder; that range is not charged to the bounded GDK heap.
+        if hint == 0
+            && allocation_type & MEM_RESERVE != 0
+            && allocation_type & MEM_RESERVE_PLACEHOLDER != 0
+            && allocation_type & MEM_COMMIT == 0
         {
-            return self.reserve_gpu_window(aligned);
+            return self.reserve_placeholder(aligned);
+        }
+        if self.heap_size == 0 {
+            return self.failed_allocation(GdkStatus::OutOfMemory);
+        }
+        // Type bit 0x2000_0000 marks graphics memory: even small requests belong in the shared
+        // guest space, not the bounded GDK heap. The large windows are the same class.
+        if aligned >= GPU_RESERVATION_THRESHOLD || allocation_type & 0x2000_0000 != 0 {
+            let (base, status) = self.reserve_gpu_window(aligned)?;
+            if status.is_success() && base != 0 && flags & XMEM_MAPPABLE != 0 {
+                self.mappable_windows.push((base, aligned));
+            }
+            return Ok((base, status));
         }
         let offset = if hint != 0 {
             // A fixed-address request is honoured only at a granularity boundary inside this
@@ -9543,6 +16116,105 @@ impl Gdk {
     fn failed_allocation(&mut self, status: GdkStatus) -> Result<(u64, GdkStatus), GdkError> {
         self.allocation_failures += 1;
         Ok((0, status))
+    }
+
+    /// Reserves a `MEM_RESERVE_PLACEHOLDER` range in the guest space. Nothing is committed until
+    /// the title replaces the placeholder with a real reservation and commits its pages.
+    fn reserve_placeholder(&mut self, size: u64) -> Result<(u64, GdkStatus), GdkError> {
+        let Some(space) = self.space.clone() else {
+            return self.failed_allocation(GdkStatus::NotSupported(
+                "placeholders need the loaded image's guest space",
+            ));
+        };
+        let mapped = space
+            .with(|space| {
+                space.allocate_lazy(
+                    size,
+                    PLACEHOLDER_ALIGNMENT,
+                    Protection::ReadWrite,
+                    RegionKind::Heap,
+                    "gdk placeholder",
+                )
+            })
+            .map_err(|error| {
+                if trace_enabled() {
+                    eprintln!("[VMEM] placeholder 0x{size:x} failed: {error}");
+                }
+                GdkError::GuestMemory(0, usize::try_from(size).unwrap_or(usize::MAX))
+            })?;
+        match mapped {
+            Ok(region) => {
+                if trace_enabled() {
+                    eprintln!(
+                        "[VMEM] placeholder -> 0x{:x} size=0x{:x}",
+                        region.start, region.len
+                    );
+                }
+                self.virtual_allocations.push((region.start, region.len));
+                self.placeholders.push((region.start, region.len));
+                Ok((region.start, GdkStatus::Success))
+            }
+            Err(error) => {
+                if trace_enabled() {
+                    eprintln!("[VMEM] placeholder 0x{size:x} failed: {error:?}");
+                }
+                self.failed_allocation(GdkStatus::OutOfMemory)
+            }
+        }
+    }
+
+    /// Replaces one placeholder piece with a real reservation at the same address. The host
+    /// mapping is already lazy; only the placeholder bookkeeping changes here.
+    fn replace_placeholder(
+        &mut self,
+        base: u64,
+        size: u64,
+        flags: u64,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let Some(index) = self
+            .placeholders
+            .iter()
+            .position(|(start, len)| *start == base && *len == size)
+        else {
+            return self.failed_allocation(GdkStatus::InvalidParameter);
+        };
+        if self.space.is_none() {
+            return self.failed_allocation(GdkStatus::NotSupported(
+                "placeholders need the loaded image's guest space",
+            ));
+        }
+        self.placeholders.remove(index);
+        if flags & XMEM_MAPPABLE != 0 {
+            self.mappable_windows.push((base, size));
+        }
+        if trace_enabled() {
+            eprintln!("[VMEM] placeholder replace -> 0x{base:x} size=0x{size:x}");
+        }
+        Ok((base, GdkStatus::Success))
+    }
+
+    /// Splits one placeholder piece at `address` when `XMemVirtualFree` passes
+    /// `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER`; both halves stay placeholders.
+    fn split_placeholder(&mut self, address: u64, size: u64) -> Option<(u64, GdkStatus)> {
+        let index = self
+            .placeholders
+            .iter()
+            .position(|(start, _)| *start == address)?;
+        let (start, len) = self.placeholders[index];
+        if size == 0
+            || size >= len
+            || !address.is_multiple_of(ALLOCATION_GRANULARITY)
+            || !size.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
+            return Some((0, GdkStatus::InvalidParameter));
+        }
+        self.placeholders[index] = (start, size);
+        self.placeholders.push((start + size, len - size));
+        self.placeholders.sort_by_key(|(start, _)| *start);
+        if trace_enabled() {
+            eprintln!("[VMEM] placeholder split -> 0x{start:x} size=0x{size:x}");
+        }
+        Some((1, GdkStatus::Success))
     }
 
     /// The default `XMemAlloc`/`XMemAllocDefault` heap hook. Only the zero/default attribute set
@@ -9627,16 +16299,22 @@ impl Gdk {
     fn virtual_free(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
         let address = arguments.first().copied().unwrap_or(0);
         let size = arguments.get(1).copied().unwrap_or(0);
-        let free_type = arguments.get(2).copied().unwrap_or(0);
+        let free_type = arguments.get(2).copied().unwrap_or(0) as u32;
         // Windows accepts this documented no-op form of MEM_RELEASE.
-        if address == 0 && size == 0 && free_type & 0x8000 != 0 {
+        if address == 0 && size == 0 && free_type & MEM_RELEASE != 0 {
             return (1, GdkStatus::Success);
+        }
+        if free_type & MEM_RELEASE != 0 && free_type & MEM_PRESERVE_PLACEHOLDER != 0 {
+            if let Some(result) = self.split_placeholder(address, size) {
+                return result;
+            }
         }
         if let Some(index) = self
             .virtual_allocations
             .iter()
             .position(|(base, _)| *base == address)
         {
+            let released = self.virtual_allocations[index];
             let unmapped = self.space.as_ref().map(|space| {
                 space
                     .with(|space| space.unmap(address))
@@ -9646,6 +16324,14 @@ impl Gdk {
             });
             if unmapped == Some(true) {
                 self.virtual_allocations.remove(index);
+                self.placeholders.retain(|(start, len)| {
+                    *start >= released.0.saturating_add(released.1)
+                        || start.saturating_add(*len) <= released.0
+                });
+                self.mappable_windows.retain(|(start, len)| {
+                    *start >= released.0.saturating_add(released.1)
+                        || start.saturating_add(*len) <= released.0
+                });
                 self.free_requests += 1;
                 return (1, GdkStatus::Success);
             }
@@ -10037,7 +16723,26 @@ impl Gdk {
             let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
             return Ok((0, GdkStatus::OutOfMemory));
         };
+        let file = match create_shared_backing_file(bytes) {
+            Ok(file) => file,
+            Err(_) => {
+                let _ = space.with(|space| space.unmap(region.start));
+                let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+                return Ok((0, GdkStatus::OutOfMemory));
+            }
+        };
+        let mapped = space
+            .with(|space| space.map_shared_file(region.start, bytes, &file, 0))
+            .map_err(|_| {
+                GdkError::GuestMemory(region.start, usize::try_from(bytes).unwrap_or(usize::MAX))
+            })?;
+        if mapped.is_err() {
+            let _ = space.with(|space| space.unmap(region.start));
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::OutOfMemory));
+        }
         let numbers = reservation.frames();
+        let first_frame = numbers.first().copied().unwrap_or(0);
         if let Err(error) = write_u64s(memory, pages_pointer, &numbers) {
             let _ = space.with(|space| space.unmap(region.start));
             let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
@@ -10051,6 +16756,261 @@ impl Gdk {
             let _ = space.with(|space| space.unmap(region.start));
             let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
             return Ok((0, GdkStatus::OutOfMemory));
+        }
+        self.physical_backings.push(PhysicalBacking {
+            first_frame,
+            pages: reservation.pages(),
+            file,
+        });
+        Ok((1, GdkStatus::Success))
+    }
+
+    /// `XMemMapPhysicalPages(VirtualAddress, NumberOfPages, PageArray)`: maps 64 KiB physical
+    /// pages allocated by `XMemAllocatePhysicalPages` into a mappable 64 KiB-page reservation.
+    /// The target and the section's backing are both `MAP_SHARED` mappings of the same file, so
+    /// writes through either guest address are visible through the other. A null `PageArray`
+    /// unmaps the range and leaves the reservation in place.
+    fn map_physical_pages(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let virtual_address = arguments.first().copied().unwrap_or(0);
+        let pages = arguments.get(1).copied().unwrap_or(0);
+        let page_array = arguments.get(2).copied().unwrap_or(0);
+        let Some(space) = self.space.clone() else {
+            return Ok((
+                0,
+                GdkStatus::NotSupported(
+                    "physical page mappings need the loaded image's guest space",
+                ),
+            ));
+        };
+        if virtual_address == 0
+            || pages == 0
+            || !virtual_address.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let Some(bytes) = pages.checked_mul(ALLOCATION_GRANULARITY) else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let Some(end) = virtual_address.checked_add(bytes) else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        if !self
+            .mappable_windows
+            .iter()
+            .any(|(start, len)| virtual_address >= *start && end <= start.saturating_add(*len))
+        {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        if page_array == 0 {
+            let unmapped =
+                space.with(|space| space.decommit_physical_range(virtual_address, bytes));
+            return match unmapped {
+                Ok(Ok(())) => {
+                    if trace_enabled() {
+                        eprintln!(
+                            "[VMEM] unmap physical pages va=0x{virtual_address:x} pages=0x{pages:x}"
+                        );
+                    }
+                    Ok((virtual_address, GdkStatus::Success))
+                }
+                _ => Ok((0, GdkStatus::OutOfMemory)),
+            };
+        }
+        let Some(count) = usize::try_from(pages)
+            .ok()
+            .filter(|count| *count <= (1 << 24))
+        else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let Some(frames) = read_u64s(memory, page_array, count)? else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let mut runs: Vec<(u64, u64, usize, u64)> = Vec::new();
+        for (index, &frame) in frames.iter().enumerate() {
+            if !self.gpu_pages.gdk_physical_frame_is_live(frame) {
+                return Ok((0, GdkStatus::InvalidParameter));
+            }
+            let Some(backing_index) = self.physical_backings.iter().position(|backing| {
+                backing.pages != 0
+                    && frame >= backing.first_frame
+                    && (frame - backing.first_frame)
+                        .is_multiple_of(crate::custom_runtime::FRAMES_PER_PAGE)
+                    && (frame - backing.first_frame) / crate::custom_runtime::FRAMES_PER_PAGE
+                        < backing.pages
+            }) else {
+                return Ok((0, GdkStatus::InvalidParameter));
+            };
+            let backing = &self.physical_backings[backing_index];
+            let file_offset = (frame - backing.first_frame)
+                / crate::custom_runtime::FRAMES_PER_PAGE
+                * ALLOCATION_GRANULARITY;
+            let target = virtual_address + (index as u64) * ALLOCATION_GRANULARITY;
+            if let Some(last) = runs.last_mut() {
+                if last.2 == backing_index
+                    && last.0 + last.1 == target
+                    && last.3 + last.1 == file_offset
+                {
+                    last.1 += ALLOCATION_GRANULARITY;
+                    continue;
+                }
+            }
+            runs.push((target, ALLOCATION_GRANULARITY, backing_index, file_offset));
+        }
+        let mut mapped: Vec<(u64, u64)> = Vec::new();
+        for (target, len, backing_index, file_offset) in runs {
+            let file = &self.physical_backings[backing_index].file;
+            let result = space.with(|space| space.map_shared_file(target, len, file, file_offset));
+            match result {
+                Ok(Ok(())) => mapped.push((target, len)),
+                _ => {
+                    for (mapped_target, mapped_len) in mapped.into_iter().rev() {
+                        let _ = space
+                            .with(|space| space.decommit_physical_range(mapped_target, mapped_len));
+                    }
+                    return Ok((0, GdkStatus::OutOfMemory));
+                }
+            }
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[VMEM] map physical pages va=0x{virtual_address:x} pages=0x{pages:x} first_frame=0x{:x}",
+                frames.first().copied().unwrap_or(0)
+            );
+        }
+        Ok((virtual_address, GdkStatus::Success))
+    }
+
+    /// `XMemMapPhysicalPagesScatter(addresses, count, pages)`: maps or unmaps one 64 KiB page at
+    /// each address. A null page array, or a zero page entry, removes that address's mapping.
+    /// Every entry is validated before any mapping changes, so a bad entry leaves the previous
+    /// state intact.
+    fn map_physical_pages_scatter(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let address_array = arguments.first().copied().unwrap_or(0);
+        let count = arguments.get(1).copied().unwrap_or(0);
+        let page_array = arguments.get(2).copied().unwrap_or(0);
+        let Some(space) = self.space.clone() else {
+            return Ok((
+                0,
+                GdkStatus::NotSupported("scatter mappings need the loaded image's guest space"),
+            ));
+        };
+        if address_array == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let Some(count) = usize::try_from(count)
+            .ok()
+            .filter(|count| *count <= (1 << 24))
+        else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        if count == 0 {
+            return Ok((1, GdkStatus::Success));
+        }
+        let Some(addresses) = read_u64s(memory, address_array, count)? else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let frames = if page_array == 0 {
+            None
+        } else {
+            let Some(frames) = read_u64s(memory, page_array, count)? else {
+                return Ok((0, GdkStatus::InvalidParameter));
+            };
+            Some(frames)
+        };
+        let mut unmaps: Vec<(u64, u64)> = Vec::new();
+        let mut runs: Vec<(u64, u64, usize, u64)> = Vec::new();
+        for (index, &target) in addresses.iter().enumerate() {
+            // The title stores zero in an address slot when it only wants to clear that entry.
+            if target == 0 {
+                continue;
+            }
+            if !target.is_multiple_of(ALLOCATION_GRANULARITY) {
+                return Ok((0, GdkStatus::InvalidParameter));
+            }
+            let end = target.saturating_add(ALLOCATION_GRANULARITY);
+            if !self
+                .mappable_windows
+                .iter()
+                .any(|(start, len)| target >= *start && end <= start.saturating_add(*len))
+            {
+                return Ok((0, GdkStatus::InvalidParameter));
+            }
+            let frame = frames.as_ref().map_or(0, |frames| frames[index]);
+            if frame == 0 {
+                if let Some(last) = unmaps.last_mut() {
+                    if last.0.saturating_add(last.1) == target {
+                        last.1 = last.1.saturating_add(ALLOCATION_GRANULARITY);
+                        continue;
+                    }
+                }
+                unmaps.push((target, ALLOCATION_GRANULARITY));
+                continue;
+            }
+            if !self.gpu_pages.gdk_physical_frame_is_live(frame) {
+                return Ok((0, GdkStatus::InvalidParameter));
+            }
+            let Some(backing_index) = self.physical_backings.iter().position(|backing| {
+                backing.pages != 0
+                    && frame >= backing.first_frame
+                    && (frame - backing.first_frame)
+                        .is_multiple_of(crate::custom_runtime::FRAMES_PER_PAGE)
+                    && (frame - backing.first_frame) / crate::custom_runtime::FRAMES_PER_PAGE
+                        < backing.pages
+            }) else {
+                return Ok((0, GdkStatus::InvalidParameter));
+            };
+            let backing = &self.physical_backings[backing_index];
+            let file_offset = (frame - backing.first_frame)
+                / crate::custom_runtime::FRAMES_PER_PAGE
+                * ALLOCATION_GRANULARITY;
+            if let Some(last) = runs.last_mut() {
+                if last.2 == backing_index
+                    && last.0.saturating_add(last.1) == target
+                    && last.3.saturating_add(last.1) == file_offset
+                {
+                    last.1 = last.1.saturating_add(ALLOCATION_GRANULARITY);
+                    continue;
+                }
+            }
+            runs.push((target, ALLOCATION_GRANULARITY, backing_index, file_offset));
+        }
+        for (target, len) in &unmaps {
+            if space
+                .with(|space| space.decommit_physical_range(*target, *len))
+                .is_err()
+            {
+                return Ok((0, GdkStatus::OutOfMemory));
+            }
+        }
+        let mut mapped: Vec<(u64, u64)> = Vec::new();
+        for (target, len, backing_index, file_offset) in runs {
+            let file = &self.physical_backings[backing_index].file;
+            let result = space.with(|space| space.map_shared_file(target, len, file, file_offset));
+            match result {
+                Ok(Ok(())) => mapped.push((target, len)),
+                _ => {
+                    for (mapped_target, mapped_len) in mapped.into_iter().rev() {
+                        let _ = space
+                            .with(|space| space.decommit_physical_range(mapped_target, mapped_len));
+                    }
+                    return Ok((0, GdkStatus::OutOfMemory));
+                }
+            }
+        }
+        if trace_enabled() {
+            eprintln!(
+                "[VMEM] scatter map count={count} mapped={} unmapped={}",
+                addresses.len(),
+                unmaps.len()
+            );
         }
         Ok((1, GdkStatus::Success))
     }
@@ -10092,7 +17052,12 @@ impl Gdk {
                 })
             });
         match result {
-            Ok(()) => Ok((1, GdkStatus::Success)),
+            Ok(()) => {
+                let live_sections = self.gpu_pages.gdk_physical_first_frames();
+                self.physical_backings
+                    .retain(|backing| live_sections.contains(&backing.first_frame));
+                Ok((1, GdkStatus::Success))
+            }
             Err(PageError::GdkUnmapFailed) => Ok((
                 0,
                 GdkStatus::NotSupported("the host refused to unmap a physical-page section"),
@@ -10177,6 +17142,64 @@ impl Gdk {
             .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
         Ok((0, GdkStatus::Success))
     }
+}
+
+/// Creates an unlinked temporary file sized for one GDK physical-page section. Two guest
+/// addresses map the same file pages, so the section and its mapped windows stay coherent.
+/// Inflates one DirectStorage zlib stream into a buffer sized from `DestinationSize`. A few
+/// title streams omit the zlib header, so a raw-deflate attempt follows a header failure.
+fn dstorage_inflate_zlib(input: &[u8], expected: usize) -> Option<Vec<u8>> {
+    for zlib_header in [true, false] {
+        let mut decompressor = flate2::Decompress::new(zlib_header);
+        let mut output = vec![0_u8; expected.max(1)];
+        let mut input_position = 0_usize;
+        let mut output_position = 0_usize;
+        loop {
+            let before_input = decompressor.total_in();
+            let before_output = decompressor.total_out();
+            let status = match decompressor.decompress(
+                &input[input_position..],
+                &mut output[output_position..],
+                flate2::FlushDecompress::None,
+            ) {
+                Ok(status) => status,
+                Err(_) => break,
+            };
+            input_position = decompressor.total_in() as usize;
+            output_position = decompressor.total_out() as usize;
+            if status == flate2::Status::StreamEnd {
+                output.truncate(output_position);
+                return Some(output);
+            }
+            if input_position == before_input as usize && output_position == before_output as usize
+            {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn create_shared_backing_file(size: u64) -> std::io::Result<std::fs::File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_BACKING_FILE: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT_BACKING_FILE.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "elvora-phys-{}-{unique}-{stamp}.bin",
+        std::process::id()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let _ = std::fs::remove_file(&path);
+    file.set_len(size)?;
+    Ok(file)
 }
 
 /// Zeroes a guest allocation without creating one host buffer proportional to its size.
@@ -10278,14 +17301,17 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
         ),
         "xmem" => matches!(
             function,
-            "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"
+            "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats" | "XMemMapPhysicalPagesScatter"
         ),
-        // Device creation and the virtual-memory policy have real handlers. Root-signature
-        // serialization remains unresolved: those exports are not bound to a refusal or a
-        // guessed object, so the loader cannot count them as ready.
-        "d3d12_xs" => {
-            function == "D3D12ConfigureVirtualMemoryX" || function == "D3D12XboxCreateDevice"
-        }
+        "xg_xs" => matches!(function, "XGSuggestSwizzleMode" | "XGCreateTextureComputer"),
+        // Device creation, the virtual-memory policy and the title's PRIV root-signature
+        // serializer have real handlers. The deserializer export stays unresolved.
+        "d3d12_xs" => matches!(
+            function,
+            "D3D12ConfigureVirtualMemoryX"
+                | "D3D12XboxCreateDevice"
+                | "D3D12SerializeVersionedRootSignature"
+        ),
         // The verified export and its observed first vtable slot. Unknown factory slots are not
         // exports; they are vtable entries answered explicitly with E_NOTIMPL.
         "xcrdapi" => function == "DStorageGetFactory",
@@ -10318,11 +17344,11 @@ pub fn partial_export(module: &str, function: &str) -> Option<&'static str> {
     if module == "xmem"
         && matches!(
             function,
-            "XMemAllocatePhysicalPages" | "XMemFreePhysicalPages"
+            "XMemAllocatePhysicalPages" | "XMemMapPhysicalPages" | "XMemFreePhysicalPages"
         )
     {
         return Some(
-            "real 64 KiB backing and page numbers; page mapping, scatter maps and GPU-visible aliasing are not implemented",
+            "real 64 KiB backing and page numbers; 2 MiB clusters, scatter maps and GPU-visible aliasing are not implemented",
         );
     }
     if (module == "kernel32" || module.starts_with("api-ms-win-core-memory"))
@@ -10467,6 +17493,51 @@ fn write_u64s(memory: &mut dyn Memory, pointer: u64, values: &[u64]) -> Result<(
 
 /// Reads a dense `u64` array. An unreadable pointer is `None`, not an engine fault: the caller
 /// is a Windows API that reports an invalid parameter to the guest.
+/// The byte size of one console pipeline-stream subobject, type word included, or None when
+/// the kind has no verified console size. Amplification and mesh shaders are kinds 23 and 24.
+fn pipeline_subobject_bytes(kind: u32) -> Option<usize> {
+    match kind {
+        1..=6 | 23 | 24 => Some(24),
+        0 => Some(16),
+        12 | 19 => Some(24),
+        7 | 15 => Some(40),
+        8 => Some(336),
+        10 => Some(48),
+        11 => Some(56),
+        17 => Some(16),
+        21 => Some(64),
+        22 => Some(32),
+        9 | 13 | 14 | 16 | 18 | 20 => Some(8),
+        _ => None,
+    }
+}
+
+/// Maps a shader subobject kind to its D3D12 shader-stage number, or None for non-shader kinds.
+fn pipeline_shader_stage(kind: u32) -> Option<u32> {
+    match kind {
+        1..=6 => Some(kind),
+        23 => Some(23),
+        24 => Some(24),
+        _ => None,
+    }
+}
+
+/// Evaluates a `D3D12_COMPARISON_FUNC` (1 NEVER through 8 ALWAYS) on an already masked guest
+/// value. An unknown comparison holds the wait so it never spins forever.
+fn comparison_holds(comparison: u32, value: u64, reference: u64) -> bool {
+    match comparison {
+        1 => false,
+        2 => value < reference,
+        3 => value == reference,
+        4 => value <= reference,
+        5 => value > reference,
+        6 => value != reference,
+        7 => value >= reference,
+        8 => true,
+        _ => true,
+    }
+}
+
 fn read_u64s(
     memory: &mut dyn Memory,
     pointer: u64,
@@ -11133,6 +18204,674 @@ mod tests {
                 .unwrap(),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn xmem_placeholder_reserves_splits_and_replaces_windows() {
+        let space = std::sync::Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x4000_0000).expect("space"),
+        ));
+        let mut gdk = gdk();
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let reserve = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0x20_0000, 0x42000, 0x7, 0x1],
+            )
+            .expect("placeholder");
+        assert!(reserve.status.is_success());
+        let base = reserve.value;
+        assert_ne!(base, 0);
+        assert_eq!(base % 0x20_0000, 0, "placeholders are 2 MiB aligned");
+        assert_eq!(
+            space.with(|space| space.stats().committed_bytes).unwrap(),
+            0,
+            "a placeholder reserves address space without committing pages"
+        );
+        let split = gdk
+            .call(
+                &mut memory,
+                "kernel32.dll",
+                "VirtualFree",
+                &[base, 0x10_0000, 0x8002],
+            )
+            .expect("placeholder split");
+        assert!(split.status.is_success());
+        assert_eq!(split.value, 1);
+        let replace = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[base, 0x10_0000, 0x2040_6000, 0x27, 0x1004],
+            )
+            .expect("placeholder replace");
+        assert!(replace.status.is_success());
+        assert_eq!(
+            replace.value, base,
+            "a replacement keeps the placeholder address"
+        );
+        let bad = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[base + 0x10_0000, 0x8_0000, 0x2040_6000, 0x27, 0x1404],
+            )
+            .expect("mismatched replacement");
+        assert_eq!(bad.status, GdkStatus::InvalidParameter);
+        assert_eq!(bad.value, 0);
+        let second = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[base + 0x10_0000, 0x10_0000, 0x2040_6000, 0x27, 0x1404],
+            )
+            .expect("second placeholder replace");
+        assert!(second.status.is_success());
+        assert_eq!(second.value, base + 0x10_0000);
+        memory
+            .write(base + 0x10_0000, b"window")
+            .expect("replaced range is guest-writable");
+        assert_eq!(
+            gdk.heap_stats().used,
+            0,
+            "windows do not use the 64 KiB heap"
+        );
+        let freed = gdk
+            .call(
+                &mut memory,
+                "kernel32.dll",
+                "VirtualFree",
+                &[base, 0, 0x8000],
+            )
+            .expect("placeholder release");
+        assert!(freed.status.is_success());
+        assert_eq!(freed.value, 1);
+        assert_eq!(
+            space
+                .with(|space| (space.regions().len(), space.stats().committed_bytes))
+                .unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn xmem_185_mib_title_request_reserves_lazily() {
+        let space = std::sync::Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x4000_0000).expect("space"),
+        ));
+        let mut gdk = gdk();
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let call = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0xb90_0000, 0x42000, 0x7, 0x1],
+            )
+            .expect("185 MiB placeholder");
+        assert!(call.status.is_success());
+        assert_ne!(call.value, 0);
+        assert_eq!(call.value % 0x20_0000, 0, "placeholder is 2 MiB aligned");
+        assert_eq!(
+            space.with(|space| space.stats().committed_bytes).unwrap(),
+            0,
+            "the 185 MiB reservation commits no guest pages"
+        );
+    }
+
+    #[test]
+    fn xmem_185_mib_heap_request_succeeds_in_the_lazy_gdk_heap() {
+        let space = std::sync::Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x4000_0000).expect("space"),
+        ));
+        let heap = space
+            .with(|space| {
+                space.allocate_lazy(
+                    0x1000_0000,
+                    crate::gdk::ALLOCATION_GRANULARITY,
+                    Protection::ReadWrite,
+                    RegionKind::Heap,
+                    "gdk heap",
+                )
+            })
+            .expect("space lock")
+            .expect("lazy heap");
+        let mut gdk = Gdk::new(0x1234_5678, heap.start, 0x1000_0000);
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let call = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0xb90_0000, 0x3000, 0x04, 0],
+            )
+            .expect("185 MiB heap allocation");
+        assert!(call.status.is_success());
+        assert_eq!(call.value, heap.start);
+        assert_eq!(gdk.heap_stats().used, 0xb90_0000);
+        assert_eq!(gdk.heap_stats().peak_used, 0xb90_0000);
+        assert!(
+            space.with(|space| space.stats().committed_bytes).unwrap() >= 0xb90_0000,
+            "the allocation's pages are materialized in the lazy heap"
+        );
+    }
+
+    #[test]
+    fn xmem_map_physical_pages_aliases_shared_pages_into_mappable_windows() {
+        let space = std::sync::Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x4000_0000).expect("space"),
+        ));
+        let mut gdk = gdk();
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let control = space
+            .with(|space| {
+                space
+                    .allocate(
+                        0x1000,
+                        0,
+                        Protection::ReadWrite,
+                        RegionKind::Custom,
+                        "map test control",
+                    )
+                    .expect("control")
+            })
+            .expect("space lock")
+            .start;
+        let frames_pointer = control + 0x100;
+        memory.write(control, &2_u64.to_le_bytes()).expect("count");
+        let allocated = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemAllocatePhysicalPages",
+                &[0x180, control, frames_pointer],
+            )
+            .expect("physical allocation");
+        assert!(allocated.status.is_success());
+        assert_eq!(allocated.value, 1);
+        let mut encoded = [0_u8; 16];
+        memory
+            .read(frames_pointer, &mut encoded)
+            .expect("frame array");
+        let frames: Vec<u64> = encoded
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(frames, vec![0x10_0000, 0x10_0010]);
+        let backing = space
+            .with(|space| {
+                space
+                    .regions()
+                    .iter()
+                    .find(|region| region.label == "physical pages")
+                    .expect("physical region")
+                    .start
+            })
+            .expect("space lock");
+        let reserved = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0x20_0000, 0x42000, 0x7, 0x1],
+            )
+            .expect("placeholder");
+        assert!(reserved.status.is_success());
+        let base = reserved.value;
+        let window = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[base, 0x20_0000, 0x2040_6000, 0x27, 0x1004],
+            )
+            .expect("mappable window");
+        assert!(window.status.is_success());
+        assert_eq!(window.value, base);
+        let refused = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemMapPhysicalPages",
+                &[base + 0x20_0000, 2, frames_pointer],
+            )
+            .expect("outside-window map");
+        assert_eq!(refused.value, 0);
+        assert_eq!(refused.status, GdkStatus::InvalidParameter);
+        let mapped = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemMapPhysicalPages",
+                &[base, 2, frames_pointer],
+            )
+            .expect("physical map");
+        assert!(mapped.status.is_success());
+        assert_eq!(mapped.value, base);
+        memory
+            .write(backing + 0x1_0000, b"physical")
+            .expect("write backing");
+        let mut alias = [0_u8; 8];
+        memory
+            .read(base + 0x1_0000, &mut alias)
+            .expect("read mapped alias");
+        assert_eq!(&alias, b"physical");
+        memory.write(base, b"window").expect("write alias");
+        let mut backing_bytes = [0_u8; 6];
+        memory
+            .read(backing, &mut backing_bytes)
+            .expect("read backing");
+        assert_eq!(&backing_bytes, b"window");
+        let unmapped = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemMapPhysicalPages",
+                &[base, 2, 0],
+            )
+            .expect("physical unmap");
+        assert!(unmapped.status.is_success());
+        assert_eq!(unmapped.value, base);
+        let regions_before = space.with(|space| space.regions().len()).unwrap();
+        let mut zeroes = [0xaa_u8; 8];
+        memory
+            .read(base, &mut zeroes)
+            .expect("unmapped target reads zero");
+        assert_eq!(zeroes, [0_u8; 8]);
+        assert_eq!(
+            space.with(|space| space.regions().len()).unwrap(),
+            regions_before,
+            "unmapping keeps the reservation"
+        );
+        let freed_pages = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemFreePhysicalPages",
+                &[2, frames_pointer],
+            )
+            .expect("free physical pages");
+        assert!(freed_pages.status.is_success());
+        let freed_window = gdk
+            .call(
+                &mut memory,
+                "kernel32.dll",
+                "VirtualFree",
+                &[base, 0, 0x8000],
+            )
+            .expect("release window");
+        assert!(freed_window.status.is_success());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_placed_buffer_aliases_mapped_physical_pages_without_copy() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping placed resource test: this Mac has no Metal device");
+            return;
+        };
+        let space = Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x4000_0000).expect("space"),
+        ));
+        space
+            .with(|space| {
+                space.map(
+                    0x1_0000_0000,
+                    0x4_0000,
+                    Protection::ReadWrite,
+                    RegionKind::Heap,
+                    "placed test heap",
+                    None,
+                )
+            })
+            .expect("space lock")
+            .expect("test heap");
+        let mut gdk = Gdk::new(0x1234_5678, 0x1_0000_0000, 0x4_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let control = space
+            .with(|space| {
+                space
+                    .allocate(
+                        0x1000,
+                        0,
+                        Protection::ReadWrite,
+                        RegionKind::Custom,
+                        "placed test control",
+                    )
+                    .expect("control")
+            })
+            .expect("space lock")
+            .start;
+        let params = control;
+        let device_iid = control + 0x80;
+        let device_out = control + 0xa0;
+        let desc = control + 0x100;
+        let resource_iid = control + 0x180;
+        let resource_out = control + 0x1a0;
+        let frames_count = control + 0x1c0;
+        let frames_pointer = control + 0x200;
+        let mut raw_params = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        raw_params[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        memory.write(params, &raw_params).expect("params");
+        memory
+            .write(device_iid, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        let device = gdk
+            .call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, params, device_iid, device_out],
+            )
+            .expect("device");
+        assert!(device.status.is_success());
+        assert_eq!(device.value, 0);
+        let device_handle = u64::from_le_bytes({
+            let mut raw = [0_u8; 8];
+            memory.read(device_out, &mut raw).expect("device out");
+            raw
+        });
+        assert_ne!(device_handle, 0);
+        memory
+            .write(frames_count, &2_u64.to_le_bytes())
+            .expect("count");
+        let allocated = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemAllocatePhysicalPages",
+                &[0x180, frames_count, frames_pointer],
+            )
+            .expect("physical allocation");
+        assert!(allocated.status.is_success());
+        assert_eq!(allocated.value, 1);
+        let reserved = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0x20_0000, 0x42000, 0x7, 0x1],
+            )
+            .expect("placeholder");
+        assert!(reserved.status.is_success());
+        let base = reserved.value;
+        let window = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[base, 0x20_0000, 0x2040_6000, 0x27, 0x1004],
+            )
+            .expect("mappable window");
+        assert!(window.status.is_success());
+        let mapped = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemMapPhysicalPages",
+                &[base, 2, frames_pointer],
+            )
+            .expect("physical map");
+        assert!(mapped.status.is_success());
+
+        let mut raw_desc = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+        raw_desc[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        raw_desc[16..24].copy_from_slice(&0x20_000u64.to_le_bytes());
+        raw_desc[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        raw_desc[28..30].copy_from_slice(&1_u16.to_le_bytes());
+        raw_desc[30..32].copy_from_slice(&1_u16.to_le_bytes());
+        raw_desc[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        raw_desc[44..48].copy_from_slice(&1_u32.to_le_bytes());
+        raw_desc[48..52].copy_from_slice(&0x2_0004_u32.to_le_bytes());
+        memory.write(desc, &raw_desc).expect("desc");
+        memory
+            .write(resource_iid, &crate::d3d12::ID3D12_RESOURCE)
+            .expect("resource iid");
+        let rejected = gdk
+            .call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12CreatePlacedResourceX",
+                &[device_handle, base, desc, 1, 0, resource_iid, resource_out],
+            )
+            .expect("unsupported initial layout");
+        assert_eq!(rejected.value, 0x8007_0057);
+        assert!(rejected.status.is_success());
+        let created = gdk
+            .call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12CreatePlacedResourceX",
+                &[
+                    device_handle,
+                    base,
+                    desc,
+                    u64::from(u32::MAX),
+                    0,
+                    resource_iid,
+                    resource_out,
+                ],
+            )
+            .expect("placed resource");
+        assert_eq!(created.value, 0);
+        assert!(created.status.is_success());
+        let resource = u64::from_le_bytes({
+            let mut raw = [0_u8; 8];
+            memory.read(resource_out, &mut raw).expect("resource out");
+            raw
+        });
+        assert_ne!(resource, 0);
+        assert_eq!(
+            gdk.call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12ResourceGetGPUVirtualAddress",
+                &[resource]
+            )
+            .expect("gpu address")
+            .value,
+            base,
+            "a placed resource reports its guest GPU address"
+        );
+        memory.write(base, b"guest!!!").expect("guest write");
+        let contents = gdk
+            .d3d12
+            .resource(resource)
+            .and_then(ResourceRecord::buffer)
+            .and_then(MetalBuffer::contents)
+            .expect("no-copy shared buffer contents");
+        let seen = unsafe { std::slice::from_raw_parts(contents.cast::<u8>(), 8) };
+        assert_eq!(seen, b"guest!!!", "Metal sees guest writes without a copy");
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"metal!!!".as_ptr(), contents.cast::<u8>(), 8);
+        }
+        let mut guest_seen = [0_u8; 8];
+        memory.read(base, &mut guest_seen).expect("guest read");
+        assert_eq!(
+            &guest_seen, b"metal!!!",
+            "guest sees Metal writes without a copy"
+        );
+        let released = gdk
+            .call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12ResourceRelease",
+                &[resource],
+            )
+            .expect("release placed resource");
+        assert_eq!(released.value, 0);
+        assert_eq!(
+            gdk.d3d12_status().residency.cached_resources,
+            0,
+            "a placed resource is never cached for committed-resource reuse"
+        );
+        let freed_pages = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemFreePhysicalPages",
+                &[2, frames_pointer],
+            )
+            .expect("free physical pages");
+        assert!(freed_pages.status.is_success());
+        let freed_window = gdk
+            .call(
+                &mut memory,
+                "kernel32.dll",
+                "VirtualFree",
+                &[base, 0, 0x8000],
+            )
+            .expect("release window");
+        assert!(freed_window.status.is_success());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_placed_texture_creates_a_metal_texture_at_its_gpu_address() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping placed texture test: this Mac has no Metal device");
+            return;
+        };
+        let space = Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x4000_0000).expect("space"),
+        ));
+        space
+            .with(|space| {
+                space.map(
+                    0x1_0000_0000,
+                    0x4_0000,
+                    Protection::ReadWrite,
+                    RegionKind::Heap,
+                    "placed texture test heap",
+                    None,
+                )
+            })
+            .expect("space lock")
+            .expect("test heap");
+        let mut gdk = Gdk::new(0x1234_5678, 0x1_0000_0000, 0x4_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let control = space
+            .with(|space| {
+                space
+                    .allocate(
+                        0x1000,
+                        0,
+                        Protection::ReadWrite,
+                        RegionKind::Custom,
+                        "placed texture test control",
+                    )
+                    .expect("control")
+            })
+            .expect("space lock")
+            .start;
+        let params = control;
+        let device_iid = control + 0x80;
+        let device_out = control + 0xa0;
+        let desc = control + 0x100;
+        let resource_iid = control + 0x180;
+        let resource_out = control + 0x1a0;
+        let mut raw_params = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        raw_params[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        memory.write(params, &raw_params).expect("params");
+        memory
+            .write(device_iid, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        let device = gdk
+            .call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, params, device_iid, device_out],
+            )
+            .expect("device");
+        assert_eq!(device.value, 0);
+        let device_handle = u64::from_le_bytes({
+            let mut raw = [0_u8; 8];
+            memory.read(device_out, &mut raw).expect("device out");
+            raw
+        });
+        let texture = crate::d3d12::ResourceDesc {
+            dimension: 3,
+            alignment: 0x1_0000,
+            width: 128,
+            height: 128,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0x105,
+            flags: crate::d3d12::RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+        memory
+            .write(desc, &texture.to_bytes())
+            .expect("texture desc");
+        memory
+            .write(resource_iid, &crate::d3d12::ID3D12_RESOURCE)
+            .expect("resource iid");
+        let virtual_address = control + 0x2_0000;
+        let created = gdk
+            .call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12CreatePlacedResourceX",
+                &[
+                    device_handle,
+                    virtual_address,
+                    desc,
+                    6,
+                    0,
+                    resource_iid,
+                    resource_out,
+                ],
+            )
+            .expect("placed texture");
+        assert_eq!(created.value, 0);
+        let resource = u64::from_le_bytes({
+            let mut raw = [0_u8; 8];
+            memory.read(resource_out, &mut raw).expect("resource out");
+            raw
+        });
+        assert_ne!(resource, 0);
+        let record = gdk.d3d12.resource(resource).expect("texture record");
+        assert_eq!(record.kind, crate::d3d12::ResourceKind::Texture);
+        assert_eq!(record.placed_va, Some(virtual_address));
+        assert_eq!(record.bytes, 65_536);
+        assert_eq!(
+            record.state,
+            crate::d3d12::RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | crate::d3d12::RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        );
+        assert_eq!(
+            gdk.d3d12.gpu_resource_at(virtual_address, 0x100),
+            Some(resource)
+        );
+        let released = gdk
+            .call(
+                &mut memory,
+                "d3d12_xs.dll",
+                "D3D12ResourceRelease",
+                &[resource],
+            )
+            .expect("release placed texture");
+        assert_eq!(released.value, 0);
+        assert_eq!(gdk.d3d12.gpu_resource_at(virtual_address, 0x100), None);
+        assert_eq!(gdk.d3d12.resources.len(), 0);
     }
 
     #[test]
@@ -11865,7 +19604,11 @@ mod tests {
                 "{export} must still have an explicitly classified partial handler"
             );
         }
-        for export in ["XMemAllocatePhysicalPages", "XMemFreePhysicalPages"] {
+        for export in [
+            "XMemAllocatePhysicalPages",
+            "XMemMapPhysicalPages",
+            "XMemFreePhysicalPages",
+        ] {
             assert!(
                 resolve_export("xmem.dll", export).is_err(),
                 "{export} must not be counted as a complete implementation"
@@ -11875,16 +19618,15 @@ mod tests {
                 "{export} must still have an explicitly classified partial handler"
             );
         }
-        for export in ["XMemMapPhysicalPages", "XMemTransferMemory"] {
-            assert!(
-                resolve_export("xmem.dll", export).is_err(),
-                "{export} must remain unresolved until its real semantics exist"
-            );
-            assert!(
-                partial_export("xmem.dll", export).is_none(),
-                "{export} must not claim a handler it does not have"
-            );
-        }
+        let export = "XMemTransferMemory";
+        assert!(
+            resolve_export("xmem.dll", export).is_err(),
+            "{export} must remain unresolved until its real semantics exist"
+        );
+        assert!(
+            partial_export("xmem.dll", export).is_none(),
+            "{export} must not claim a handler it does not have"
+        );
     }
 
     #[test]
@@ -12105,15 +19847,8 @@ mod tests {
     fn d3d12_binding_only_claims_the_implemented_policy_export() {
         assert!(resolve_export("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX").is_ok());
         assert!(resolve_export("d3d12_xs.dll", "D3D12XboxCreateDevice").is_ok());
-        for unimplemented in [
-            "D3D12SerializeVersionedRootSignature",
-            "D3D12CreateRootSignatureDeserializer",
-        ] {
-            assert!(
-                resolve_export("d3d12_xs.dll", unimplemented).is_err(),
-                "{unimplemented} must stay unresolved, not count as bound"
-            );
-        }
+        assert!(resolve_export("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature").is_ok());
+        assert!(resolve_export("d3d12_xs.dll", "D3D12CreateRootSignatureDeserializer").is_err());
 
         let mut gdk = gdk();
         let mut image = Image::new(0x400, 0x4_0000);
@@ -12127,16 +19862,16 @@ mod tests {
             .expect("device refusal");
         assert_eq!(explicit.value, E_POINTER);
         assert!(explicit.status.is_success());
-        for function in [
-            "D3D12SerializeVersionedRootSignature",
-            "D3D12CreateRootSignatureDeserializer",
-        ] {
-            let call = gdk
-                .call(&mut image, "d3d12_xs", function, &[0, 0, 0, 0])
-                .expect("explicit refusal");
-            assert_eq!(call.value, 0);
-            assert!(matches!(call.status, GdkStatus::NotSupported(_)));
-        }
+        let call = gdk
+            .call(
+                &mut image,
+                "d3d12_xs",
+                "D3D12CreateRootSignatureDeserializer",
+                &[0, 0, 0, 0],
+            )
+            .expect("explicit refusal");
+        assert_eq!(call.value, 0);
+        assert!(matches!(call.status, GdkStatus::NotSupported(_)));
     }
 
     #[test]
@@ -12813,6 +20548,101 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    fn d3d12_resource_allocation_info2_writes_aggregate_and_per_resource_records() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping D3D12 allocation-info test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = gdk();
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x400, 0x8_0000);
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device creation")
+            .value,
+            0
+        );
+        let object = read_u64(&image, 0x100);
+
+        // One 64x64 RGBA8 render target has a 64 KiB console tile footprint and 64 KiB
+        // alignment. Slot 108 fills both the 16-byte aggregate and the 24-byte INFO1 record.
+        let desc = crate::d3d12::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: crate::d3d12::RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+        image.write(0x200, &desc.to_bytes()).expect("desc");
+        let result = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12GetResourceAllocationInfo2",
+                &[0x300, object, 1, 1, 0x200, 0x320],
+            )
+            .expect("allocation info 2");
+        assert_eq!(result.value, 0x300);
+        assert_eq!(read_u64(&image, 0x300), 65_536, "SizeInBytes");
+        assert_eq!(read_u64(&image, 0x308), 65_536, "Alignment");
+        assert_eq!(read_u64(&image, 0x320), 0, "INFO1 offset");
+        assert_eq!(read_u64(&image, 0x328), 65_536, "INFO1 alignment");
+        assert_eq!(read_u64(&image, 0x330), 65_536, "INFO1 size");
+
+        // A valid description in a format without a Metal mapping still gets a non-zero
+        // conservative allocation instead of the invalid-argument result that traps the title.
+        let unknown = crate::d3d12::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 100,
+            height: 50,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format: 999,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: crate::d3d12::RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        };
+        image
+            .write(0x220, &unknown.to_bytes())
+            .expect("unknown desc");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12GetResourceAllocationInfo2",
+                &[0x340, object, 1, 1, 0x220, 0x360],
+            )
+            .expect("fallback allocation info")
+            .value,
+            0x340
+        );
+        assert_eq!(read_u64(&image, 0x340), 65_536);
+        assert_eq!(read_u64(&image, 0x360), 0);
+        assert_eq!(read_u64(&image, 0x368), 65_536);
+        assert_eq!(read_u64(&image, 0x370), 65_536);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn d3d12_device_creation_returns_a_real_metal_backed_com_object() {
         let Ok(metal) = MetalBackend::initialize() else {
             eprintln!("skipping D3D12 device test: this Mac has no Metal device");
@@ -12843,15 +20673,65 @@ mod tests {
         assert_ne!(object, 0);
         let vtable = read_u64(&image, object);
         assert_eq!(
+            vtable,
+            object + DEVICE_CONSOLE_LAYOUT_BYTES,
+            "the device token table follows the console-visible header"
+        );
+        assert_eq!(
+            read_u64(&image, object + 0x10),
+            0,
+            "the device has no null constant buffer address"
+        );
+        assert_eq!(
+            read_u64(&image, object + 0x18),
+            1,
+            "the out-of-line flag makes the title call device methods through the table"
+        );
+        assert_eq!(
             read_u64(&image, vtable),
             d3d12_token(0),
             "slot 0 is QueryInterface"
+        );
+        assert_eq!(
+            read_u64(&image, vtable + 15 * 8),
+            d3d12_token(15),
+            "slot 15 is GetDescriptorHandleIncrementSize"
         );
         assert_eq!(
             read_u64(&image, vtable + 26 * 8),
             d3d12_token(26),
             "slot 26 is GetCustomHeapProperties"
         );
+        for (heap_type, expected) in [(0_u64, 32_u64), (1, 16), (2, 112), (3, 128)] {
+            assert_eq!(
+                gdk.call(
+                    &mut image,
+                    "d3d12_xs.dll",
+                    "D3D12GetDescriptorHandleIncrementSize",
+                    &[object, heap_type]
+                )
+                .expect("descriptor increment")
+                .value,
+                expected,
+                "descriptor stride for heap type {heap_type}"
+            );
+        }
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12GetDescriptorHandleIncrementSize",
+                &[object, 4]
+            )
+            .expect("unknown heap type")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.d3d12_status().last_method_hresult,
+            Some(E_INVALIDARG as u32)
+        );
+        assert_eq!(gdk.d3d12_status().unsupported_slots, Vec::<usize>::new());
         let status = gdk.d3d12_status();
         assert!(status.created);
         assert_eq!(status.last_create_hresult, Some(0));
@@ -12990,6 +20870,21 @@ mod tests {
         let queue = read_u64(&image, 0x1D0);
         assert_ne!(queue, 0, "queue creation publishes a real guest object");
         let queue_vtable = read_u64(&image, queue);
+        assert_eq!(
+            queue_vtable,
+            queue + QUEUE_CONSOLE_LAYOUT_BYTES,
+            "the queue token table follows the console-visible header"
+        );
+        assert_eq!(
+            read_u64(&image, queue + 0x08),
+            1_u64 << 32,
+            "the queue header has zero bits and one reference at +0x0c"
+        );
+        assert_eq!(
+            read_u64(&image, queue + 0x10),
+            0,
+            "the title reads the DIRECT queue kind at +0x10"
+        );
         assert_eq!(read_u64(&image, queue_vtable), d3d12_queue_token(0));
         assert_eq!(
             read_u64(&image, queue_vtable + 10 * 8),
@@ -13366,6 +21261,36 @@ mod tests {
             .value,
             2
         );
+        let cell = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12FenceCompletedValueAddress",
+                &[fence, 2, 0x600, 1],
+            )
+            .expect("console fence completed-value address")
+            .value;
+        assert_ne!(
+            cell, 0,
+            "slot 12 returns a guest cell address, not E_NOTIMPL"
+        );
+        assert_eq!(
+            read_u64(&image, cell),
+            2,
+            "the cell starts at the completed value"
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12FenceCompletedValueAddress",
+                &[fence, 3, 0x600, 1],
+            )
+            .expect("console fence completed-value address for a pending target")
+            .value,
+            cell,
+            "the same fence keeps one completed-value cell"
+        );
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -13401,6 +21326,22 @@ mod tests {
             .expect("GPU-signalled fence value")
             .value,
             3
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12FenceCompletedValueAddress",
+                &[fence, 3, 0x600, 1],
+            )
+            .expect("completed-value cell refresh")
+            .value,
+            cell
+        );
+        assert_eq!(
+            read_u64(&image, cell),
+            3,
+            "the cell follows the fence value"
         );
         assert_eq!(
             gdk.call(&mut image, "d3d12_xs.dll", "D3D12FenceRelease", &[fence])
@@ -13787,6 +21728,27 @@ mod tests {
             "slot 8 is Reset"
         );
         assert_eq!(
+            read_u64(&image, allocator_vtable + 9 * 8),
+            d3d12_allocator_token(9),
+            "slot 9 is the console memory callback"
+        );
+        assert_eq!(
+            read_u64(&image, allocator_vtable + 15 * 8),
+            d3d12_allocator_token(15),
+            "the full 16-entry allocator table has no null slot"
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandAllocatorMemoryCallback",
+                &[allocator, 0x1234, 0x5678]
+            )
+            .expect("allocator memory callback")
+            .value,
+            0
+        );
+        assert_eq!(
             gdk.call(
                 &mut image,
                 "d3d12_xs.dll",
@@ -13853,6 +21815,28 @@ mod tests {
         let list = read_u64(&image, 0x280);
         assert_ne!(list, 0);
         let list_vtable = read_u64(&image, list);
+        assert_eq!(
+            list_vtable,
+            list + COMMAND_LIST_CONSOLE_LAYOUT_BYTES,
+            "the token table follows the console-visible command-list header"
+        );
+        assert_eq!(
+            read_u64(&image, list + 0x08),
+            1_u64 << 32,
+            "the console header has zero device bits and one reference at +0x0c"
+        );
+        assert_eq!(
+            read_u64(&image, list + 0x10),
+            0,
+            "a DIRECT command list has kind 0 at +0x10"
+        );
+        for offset in [0x18_u64, 0x20, 0x28, 0x30, 0x38] {
+            assert_eq!(
+                read_u64(&image, list + offset),
+                0,
+                "the put pointer and write limits must stay zero for inline writes to fail"
+            );
+        }
         assert_eq!(read_u64(&image, list_vtable), d3d12_command_list_token(0));
         assert_eq!(
             read_u64(&image, list_vtable + 9 * 8),
@@ -13862,7 +21846,12 @@ mod tests {
         assert_eq!(
             read_u64(&image, list_vtable + 132 * 8),
             d3d12_command_list_token(132),
-            "the observed extension slot is present in the 133-entry table"
+            "the observed extension slot is present in the 160-entry table"
+        );
+        assert_eq!(
+            read_u64(&image, list_vtable + 139 * 8),
+            d3d12_command_list_token(139),
+            "slot 139 is ResetX"
         );
         image
             .write(0x250, &0xdead_beef_u64.to_le_bytes())
@@ -14062,6 +22051,23 @@ mod tests {
             gdk.call(
                 &mut image,
                 "d3d12_xs.dll",
+                "D3D12CommandListResetX",
+                &[list, allocator, 0, 0]
+            )
+            .expect("console ResetX on a closed list")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12CommandListClose", &[list])
+                .expect("close ResetX list")
+                .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
                 "D3D12CommandQueueExecuteCommandLists",
                 &[queue, 1, 0x300]
             )
@@ -14095,7 +22101,7 @@ mod tests {
             gdk.call(
                 &mut image,
                 "d3d12_xs.dll",
-                "D3D12CommandListSlot132",
+                "D3D12CommandListSlot133",
                 &[list]
             )
             .expect("unsupported command")
@@ -14547,8 +22553,8 @@ mod tests {
         assert_eq!(status.command_lists_live, 0);
         assert_eq!(status.command_list_release_calls, 6);
         assert_eq!(status.command_list_releases, 5);
-        assert_eq!(status.command_list_closes, 9);
-        assert_eq!(status.command_list_resets, 4);
+        assert_eq!(status.command_list_closes, 10);
+        assert_eq!(status.command_list_resets, 5);
         assert_eq!(status.command_list_calls, 2);
         assert_eq!(status.unsupported_command_calls, 2);
         assert!(status.last_unsupported_command.is_some());
@@ -14751,7 +22757,7 @@ mod tests {
             .d3d12_status()
             .last_queue_error
             .as_deref()
-            .is_some_and(|error| error.contains("PresentX plane is invalid")));
+            .is_some_and(|error| error.contains("PresentX plane 0 is invalid")));
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -15844,6 +23850,108 @@ mod tests {
     }
 
     #[test]
+    fn frame_sink_replaces_unconsumed_frames_and_counts_drops() {
+        let sink = XboxFrameSink::new();
+        assert!(sink.take_latest().is_none());
+        sink.publish(XboxPresentedFrame {
+            sequence: 1,
+            width: 2,
+            height: 2,
+            pixels: vec![1; 16],
+        });
+        sink.publish(XboxPresentedFrame {
+            sequence: 2,
+            width: 2,
+            height: 2,
+            pixels: vec![2; 16],
+        });
+        assert_eq!(sink.published(), 2);
+        assert_eq!(sink.dropped(), 1);
+        let latest = sink.take_latest().expect("latest frame");
+        assert_eq!(latest.sequence, 2);
+        assert_eq!(latest.pixels, vec![2; 16]);
+        assert!(sink.take_latest().is_none());
+        assert_eq!(sink.dropped(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_present_probe_publishes_the_latest_frame_to_the_window_sink() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping D3D12 present sink test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let sink = Arc::new(XboxFrameSink::new());
+        gdk.set_frame_sink(Arc::clone(&sink));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let report = gdk
+            .d3d12_present_probe(&mut image)
+            .expect("real Metal present probe");
+        assert!(report.contains("real Metal present pass PresentX frame=1"));
+        assert_eq!(sink.published(), 1);
+        assert_eq!(sink.dropped(), 0);
+        let frame = sink.take_latest().expect("presented frame in sink");
+        assert_eq!(frame.sequence, 1);
+        assert_eq!((frame.width, frame.height), (16, 16));
+        assert_eq!(frame.pixels.len(), 16 * 16 * 4);
+        for y in 0..16_u32 {
+            for x in 0..16_u32 {
+                let expected = match (x >= 8, y >= 8) {
+                    (false, false) => [255, 0, 0, 255],
+                    (true, false) => [0, 255, 0, 255],
+                    (false, true) => [0, 0, 255, 255],
+                    (true, true) => [255, 255, 255, 255],
+                };
+                let at = ((y * 16 + x) * 4) as usize;
+                assert_eq!(&frame.pixels[at..at + 4], &expected, "pixel ({x},{y})");
+            }
+        }
+        assert!(sink.take_latest().is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_two_plane_present_probe_blends_the_overlay_plane() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping D3D12 two-plane present test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x20_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let sink = Arc::new(XboxFrameSink::new());
+        gdk.set_frame_sink(Arc::clone(&sink));
+        let mut image = Image::new(0x800, 0x20_0000);
+        let report = gdk
+            .d3d12_two_plane_present_probe(&mut image)
+            .expect("real Metal two-plane present probe");
+        assert!(report.contains("planes=2"), "{report}");
+        assert_eq!(sink.published(), 1);
+        let frame = sink.take_latest().expect("two-plane frame");
+        assert_eq!((frame.width, frame.height), (16, 16));
+        for y in 0..16_u32 {
+            for x in 0..16_u32 {
+                let expected: [u8; 4] = match (x >= 8, y >= 8) {
+                    (false, false) => [255, 0, 0, 255],
+                    (true, false) => [128, 127, 0, 255],
+                    (false, true) => [128, 0, 127, 255],
+                    (true, true) => [255, 127, 127, 255],
+                };
+                let at = ((y * 16 + x) * 4) as usize;
+                for channel in 0..4 {
+                    let got = frame.pixels[at + channel];
+                    assert!(
+                        got.abs_diff(expected[channel]) <= 1,
+                        "pixel ({x},{y}) channel {channel}: got {got}, expected {}",
+                        expected[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn d3d12_present_probe_renders_and_traces_the_first_frame() {
         let Ok(metal) = MetalBackend::initialize() else {
@@ -16372,6 +24480,171 @@ mod tests {
             0
         );
         assert!(gdk.dstorage_files.is_empty());
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn dstorage_queue_serves_compressed_file_and_memory_requests() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "elvora-dstorage-queue-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("temp package");
+        let compressed_plain = b"hello from directstorage";
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(compressed_plain).expect("compress");
+        let compressed = encoder.finish().expect("finish stream");
+        std::fs::write(root.join("appdata0.rpf"), &compressed).expect("package file");
+        let mut gdk = gdk();
+        gdk.set_game_root(root.clone());
+        let mut image = Image::new(0x400, 0x4_0000);
+        image
+            .write(0x120, &DSTORAGE_FACTORY_ID)
+            .expect("factory iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "DStorageGetFactory",
+                &[0x120, 0x100]
+            )
+            .expect("factory")
+            .value,
+            0
+        );
+        let factory = read_u64(&image, 0x100);
+        for (index, unit) in "G:\\appdata0.rpf"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .enumerate()
+        {
+            image
+                .write(0x200 + index as u64 * 2, &unit.to_le_bytes())
+                .expect("path");
+        }
+        image.write(0x140, &DSTORAGE_FILE_ID).expect("file iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "OpenFile",
+                &[factory, 0x200, 0x140, 0x108]
+            )
+            .expect("open file")
+            .value,
+            0
+        );
+        let file = read_u64(&image, 0x108);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "CreateStatusArray",
+                &[factory, 1, 0, 0x140, 0x108]
+            )
+            .expect("status array")
+            .value,
+            0
+        );
+        let status = read_u64(&image, 0x108);
+        image.write(0x180, &0_u64.to_le_bytes()).expect("desc");
+        image.write(0x160, &0_u64.to_le_bytes()).expect("queue iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "CreateQueue",
+                &[factory, 0x180, 0x160, 0x108]
+            )
+            .expect("queue")
+            .value,
+            0
+        );
+        let queue = read_u64(&image, 0x108);
+        let mut request = [0_u8; 0x48];
+        request[0..8].copy_from_slice(&1_u64.to_le_bytes());
+        request[0x08..0x10].copy_from_slice(&0x3000_u64.to_le_bytes());
+        request[0x18..0x1c].copy_from_slice(&(compressed_plain.len() as u32).to_le_bytes());
+        request[0x20..0x28].copy_from_slice(&file.to_le_bytes());
+        request[0x30..0x34].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        image.write(0x2000, &request).expect("request");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "DStorageQueueEnqueueRequest",
+                &[queue, 0x2000]
+            )
+            .expect("file request")
+            .value,
+            0
+        );
+        assert_eq!(
+            &image.0[0x3000..0x3000 + compressed_plain.len()],
+            compressed_plain
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "DStorageQueueEnqueueStatus",
+                &[queue, status, 0]
+            )
+            .expect("status")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "DStorageStatusIsComplete",
+                &[status, 0]
+            )
+            .expect("complete")
+            .value,
+            1
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "DStorageStatusGetHResult",
+                &[status, 0]
+            )
+            .expect("result")
+            .value,
+            0
+        );
+        let plain = b"plain memory source";
+        let plain_at = 0x2400_u64;
+        image.write(plain_at, plain).expect("source bytes");
+        request[0..8].copy_from_slice(&0x0040_0000_u64.to_le_bytes());
+        request[0x08..0x10].copy_from_slice(&0x3100_u64.to_le_bytes());
+        request[0x18..0x1c].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+        request[0x20..0x28].copy_from_slice(&plain_at.to_le_bytes());
+        request[0x28..0x30].copy_from_slice(&0_u64.to_le_bytes());
+        request[0x30..0x34].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+        image.write(0x2000, &request).expect("memory request");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "DStorageQueueEnqueueRequest",
+                &[queue, 0x2000]
+            )
+            .expect("memory request")
+            .value,
+            0
+        );
+        assert_eq!(&image.0[0x3100..0x3100 + plain.len()], plain);
+        assert_eq!(gdk.dstorage_request_count, 2);
+        assert_eq!(gdk.dstorage_request_failures, 0);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -17843,6 +26116,67 @@ mod tests {
     }
 
     #[test]
+    fn rtl_pc_to_file_header_finds_the_owning_image_and_writes_the_base() {
+        const RTL_MODULE: &str = "api-ms-win-core-rtlsupport-l1-1-0.dll";
+        assert!(resolve_export(RTL_MODULE, "RtlPcToFileHeader").is_ok());
+        let mut gdk = gdk();
+        gdk.set_image_base(0x1_4000_0000);
+        gdk.set_image_ranges(0x1_4000_0000, 0x0800_0000, [(0xd_5000_0000, 0x0010_0000)]);
+        let mut image = Image::new(0x100, 0x4_0000);
+
+        // A code address in the main image returns the main base and stores it.
+        let main = gdk
+            .call(
+                &mut image,
+                RTL_MODULE,
+                "RtlPcToFileHeader",
+                &[0x1_423c_ef51, 0x20],
+            )
+            .expect("main image lookup");
+        assert_eq!(main.status, GdkStatus::Success);
+        assert_eq!(main.value, 0x1_4000_0000);
+        let mut stored = [0_u8; 8];
+        image.read(0x20, &mut stored).expect("stored main base");
+        assert_eq!(u64::from_le_bytes(stored), 0x1_4000_0000);
+
+        // A code address in a support DLL returns that DLL's mapped base.
+        let support = gdk
+            .call(
+                &mut image,
+                RTL_MODULE,
+                "RtlPcToFileHeader",
+                &[0xd_5000_1234, 0x28],
+            )
+            .expect("support image lookup");
+        assert_eq!(support.value, 0xd_5000_0000);
+        image.read(0x28, &mut stored).expect("stored support base");
+        assert_eq!(u64::from_le_bytes(stored), 0xd_5000_0000);
+
+        // A null output pointer still returns the base without a store.
+        let no_store = gdk
+            .call(
+                &mut image,
+                RTL_MODULE,
+                "RtlPcToFileHeader",
+                &[0x1_423c_ef51, 0],
+            )
+            .expect("null output lookup");
+        assert_eq!(no_store.value, 0x1_4000_0000);
+
+        // The end of a range and an address outside every image return NULL and store NULL.
+        for pc in [0x1_4800_0000, 0xd_5010_0000, 0] {
+            image.write(0x30, &[0xAA_u8; 8]).expect("sentinel");
+            let missing = gdk
+                .call(&mut image, RTL_MODULE, "RtlPcToFileHeader", &[pc, 0x30])
+                .expect("missing image lookup");
+            assert_eq!(missing.status, GdkStatus::Success);
+            assert_eq!(missing.value, 0, "pc 0x{pc:x}");
+            image.read(0x30, &mut stored).expect("stored null base");
+            assert_eq!(u64::from_le_bytes(stored), 0, "pc 0x{pc:x}");
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn d3d12_command_lists_execute_barriers_and_batched_metal_buffer_copies() {
         fn create_buffer(
@@ -18754,6 +27088,1836 @@ mod tests {
         assert_eq!(status.frame_statistics_calls, 3);
         assert_eq!(status.frames_flipped, 1);
         assert_eq!(status.unsupported_slots, Vec::<usize>::new());
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
+                .expect("device release")
+                .value,
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_compute_pipeline_state_x_records_the_descriptor_and_references() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping compute PSO test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+
+        // Create one guest root signature from a DXBC blob.
+        image.write(0x200, b"DXBC").expect("root blob");
+        image
+            .write(0x140, &crate::d3d12::ID3D12_ROOT_SIGNATURE)
+            .expect("root iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRootSignature",
+                &[device, 1, 0x200, 4, 0x140, 0x150]
+            )
+            .expect("root signature")
+            .value,
+            0
+        );
+        let root = read_u64(&image, 0x150);
+        assert!(gdk.d3d12.root_signatures.contains_key(&root));
+
+        // Slot 62 takes (this, compute desc, 0, 0, IID_ID3D12PipelineState, out).
+        image
+            .write(0x380, b"DXBC\x01\x00\x00\x00")
+            .expect("shader bytes");
+        let mut desc = [0_u8; 0x38];
+        desc[0..8].copy_from_slice(&root.to_le_bytes());
+        desc[8..16].copy_from_slice(&0x380_u64.to_le_bytes());
+        desc[16..24].copy_from_slice(&8_u64.to_le_bytes());
+        image.write(0x300, &desc).expect("compute desc");
+        image
+            .write(0x160, &crate::d3d12::ID3D12_PIPELINE_STATE)
+            .expect("pipeline iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateComputePipelineStateX",
+                &[device, 0x300, 0, 0, 0x160, 0x3f0]
+            )
+            .expect("compute pipeline")
+            .value,
+            0
+        );
+        let pso = read_u64(&image, 0x3f0);
+        assert_ne!(pso, 0);
+        let status = gdk.d3d12_status();
+        assert_eq!(status.pipeline_states_created, 1);
+        assert_eq!(status.compute_pipeline_states_created, 1);
+        assert_eq!(status.pipeline_states_live, 1);
+        let record = gdk
+            .d3d12
+            .pipeline_states
+            .get(&pso)
+            .expect("pipeline state record");
+        assert_eq!(record.root_signature, root);
+        assert_eq!(record.shader_pointer, 0x380);
+        assert_eq!(record.shader_size, 8);
+        assert_eq!(&record.shader_magic, b"DXBC");
+        assert_eq!(gdk.d3d12.root_signatures.get(&root).expect("root").refs, 2);
+
+        // A non-zero reserved word is refused without publishing an object.
+        image
+            .write(0x3f0, &u64::MAX.to_le_bytes())
+            .expect("sentinel");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateComputePipelineStateX",
+                &[device, 0x300, 1, 0, 0x160, 0x3f0]
+            )
+            .expect("reserved word")
+            .value,
+            E_INVALIDARG
+        );
+        assert_eq!(read_u64(&image, 0x3f0), 0);
+        assert_eq!(gdk.d3d12_status().pipeline_states_live, 1);
+
+        // The COM object answers QueryInterface, AddRef and Release, and its final release
+        // drops the root-signature reference it held.
+        image
+            .write(0x170, &crate::d3d12::ID3D12_PIPELINE_STATE)
+            .expect("query iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12PipelineStateQueryInterface",
+                &[pso, 0x170, 0x3f8]
+            )
+            .expect("query interface")
+            .value,
+            0
+        );
+        assert_eq!(read_u64(&image, 0x3f8), pso);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12PipelineStateRelease",
+                &[pso]
+            )
+            .expect("first release")
+            .value,
+            1
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12PipelineStateRelease",
+                &[pso]
+            )
+            .expect("final release")
+            .value,
+            0
+        );
+        assert!(!gdk.d3d12.pipeline_states.contains_key(&pso));
+        assert_eq!(gdk.d3d12.root_signatures.get(&root).expect("root").refs, 1);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12RootSignatureRelease",
+                &[root]
+            )
+            .expect("root release")
+            .value,
+            0
+        );
+        assert!(!gdk.d3d12.root_signatures.contains_key(&root));
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
+                .expect("device release")
+                .value,
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_command_list_lowering_records_state_executes_a_metal_clear_and_value_ops() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping command-list lowering test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+
+        // One default-heap descriptor that both committed resources use.
+        image
+            .write(
+                0x200,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            )
+            .expect("default heap");
+        image
+            .write(0x260, &crate::d3d12::ID3D12_RESOURCE)
+            .expect("resource iid");
+
+        // An 8x8 RGBA8 render-target texture in the RENDER_TARGET state.
+        let mut texture_desc = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+        texture_desc[0..4].copy_from_slice(&3_u32.to_le_bytes());
+        texture_desc[16..24].copy_from_slice(&8_u64.to_le_bytes());
+        texture_desc[24..28].copy_from_slice(&8_u32.to_le_bytes());
+        texture_desc[28..30].copy_from_slice(&1_u16.to_le_bytes());
+        texture_desc[30..32].copy_from_slice(&1_u16.to_le_bytes());
+        texture_desc[32..36].copy_from_slice(&28_u32.to_le_bytes());
+        texture_desc[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        texture_desc[48..52].copy_from_slice(&1_u32.to_le_bytes());
+        image.write(0x220, &texture_desc).expect("texture desc");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommittedResource",
+                &[device, 0x200, 0, 0x220, 0x4, 0, 0x260, 0x280]
+            )
+            .expect("committed render target")
+            .value,
+            0
+        );
+        let rtv_texture = read_u64(&image, 0x280);
+        assert_ne!(rtv_texture, 0);
+
+        // A 64-byte default-heap buffer for the index and vertex buffer views.
+        let mut buffer_desc = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+        buffer_desc[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        buffer_desc[16..24].copy_from_slice(&64_u64.to_le_bytes());
+        buffer_desc[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        buffer_desc[28..30].copy_from_slice(&1_u16.to_le_bytes());
+        buffer_desc[30..32].copy_from_slice(&1_u16.to_le_bytes());
+        buffer_desc[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        image.write(0x220, &buffer_desc).expect("buffer desc");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommittedResource",
+                &[device, 0x200, 0, 0x220, 0, 0, 0x260, 0x280]
+            )
+            .expect("committed buffer")
+            .value,
+            0
+        );
+        let buffer = read_u64(&image, 0x280);
+        assert_ne!(buffer, 0);
+        let buffer_va = {
+            let record = gdk.d3d12.resource(buffer).expect("buffer record");
+            record
+                .placed_va
+                .unwrap_or_else(|| record.buffer().expect("Metal buffer").gpu_address())
+        };
+
+        let rtv_heap = HEAP_GUEST_BASE + 0x23_000;
+        gdk.d3d12.descriptor_heaps.insert(
+            0x618,
+            crate::d3d12::DescriptorHeapRecord {
+                refs: 1,
+                heap_type: 2,
+                num_descriptors: 16,
+                flags: 0,
+                node_mask: 1,
+                cpu_handle: rtv_heap,
+                gpu_handle: 0,
+                owned_memory: None,
+            },
+        );
+        gdk.d3d12.descriptor_heaps.insert(
+            0x619,
+            crate::d3d12::DescriptorHeapRecord {
+                refs: 1,
+                heap_type: 0,
+                num_descriptors: 64,
+                flags: 0,
+                node_mask: 1,
+                cpu_handle: HEAP_GUEST_BASE + 0x20_000,
+                gpu_handle: HEAP_GUEST_BASE + 0x20_000,
+                owned_memory: None,
+            },
+        );
+
+        // One live root signature and one slot-62 compute pipeline state.
+        image.write(0x2a0, b"DXBC").expect("root blob");
+        image
+            .write(0x140, &crate::d3d12::ID3D12_ROOT_SIGNATURE)
+            .expect("root iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRootSignature",
+                &[device, 1, 0x2a0, 4, 0x140, 0x150]
+            )
+            .expect("root signature")
+            .value,
+            0
+        );
+        let root = read_u64(&image, 0x150);
+        assert!(gdk.d3d12.root_signatures.contains_key(&root));
+
+        image
+            .write(0x300, &[0_u8; crate::d3d12::QUEUE_DESC_BYTES])
+            .expect("queue descriptor");
+        image
+            .write(0x320, &crate::d3d12::ID3D12_COMMAND_QUEUE)
+            .expect("queue iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandQueue",
+                &[device, 0x300, 0x320, 0x340]
+            )
+            .expect("queue")
+            .value,
+            0
+        );
+        let queue = read_u64(&image, 0x340);
+        image
+            .write(0x360, &crate::d3d12::ID3D12_COMMAND_ALLOCATOR)
+            .expect("allocator iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandAllocator",
+                &[device, 0, 0x360, 0x380]
+            )
+            .expect("allocator")
+            .value,
+            0
+        );
+        let allocator = read_u64(&image, 0x380);
+        let mut list_desc = [0_u8; crate::d3d12::CONSOLE_COMMAND_LIST_DESC_BYTES];
+        list_desc[0..4].copy_from_slice(&0_u32.to_le_bytes());
+        list_desc[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        image.write(0x3a0, &list_desc).expect("list descriptor");
+        image
+            .write(0x3c0, &crate::d3d12::ID3D12_COMMAND_LIST_X)
+            .expect("list iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandListX",
+                &[device, 0x3a0, allocator, 0, 0x3c0, 0x3e0]
+            )
+            .expect("command list")
+            .value,
+            0
+        );
+        let list = read_u64(&image, 0x3e0);
+
+        image
+            .write(0x380, b"DXBC\x01\x00\x00\x00")
+            .expect("shader bytes");
+        let mut compute_desc = [0_u8; 0x38];
+        compute_desc[0..8].copy_from_slice(&root.to_le_bytes());
+        compute_desc[8..16].copy_from_slice(&0x380_u64.to_le_bytes());
+        compute_desc[16..24].copy_from_slice(&8_u64.to_le_bytes());
+        image.write(0x300, &compute_desc).expect("compute desc");
+        image
+            .write(0x160, &crate::d3d12::ID3D12_PIPELINE_STATE)
+            .expect("pipeline iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateComputePipelineStateX",
+                &[device, 0x300, 0, 0, 0x160, 0x3f0]
+            )
+            .expect("compute pipeline")
+            .value,
+            0
+        );
+        let pso = read_u64(&image, 0x3f0);
+        assert_ne!(pso, 0);
+
+        // A third committed buffer as the copy destination of the mixed copy+clear list.
+        image.write(0x220, &buffer_desc).expect("copy dest desc");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommittedResource",
+                &[device, 0x200, 0, 0x220, 0, 0, 0x260, 0x280]
+            )
+            .expect("committed copy destination")
+            .value,
+            0
+        );
+        let copy_dest = read_u64(&image, 0x280);
+        assert_ne!(copy_dest, 0);
+
+        // An RGBA8_UINT render-target texture: a valid D3D12 render target whose format has no
+        // Metal render-pass clear lowering, refused when the clear is recorded.
+        let mut uint_desc = texture_desc;
+        uint_desc[32..36].copy_from_slice(&30_u32.to_le_bytes());
+        image.write(0x220, &uint_desc).expect("uint texture desc");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommittedResource",
+                &[device, 0x200, 0, 0x220, 0x4, 0, 0x260, 0x280]
+            )
+            .expect("committed uint render target")
+            .value,
+            0
+        );
+        let uint_texture = read_u64(&image, 0x280);
+        assert_ne!(uint_texture, 0);
+
+        // Three RTVs: the real render target at the heap start, a buffer view one descriptor on,
+        // and the integer render target two descriptors on.
+        let rtv_description = 0x4e0_u64;
+        let rtv_words: Vec<u8> = [28_u32, 4, 0, 1, 0, 0]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        image.write(rtv_description, &rtv_words).expect("rtv words");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRenderTargetView",
+                &[device, rtv_texture, rtv_description, rtv_heap]
+            )
+            .expect("rtv")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRenderTargetView",
+                &[device, buffer, rtv_description, rtv_heap + 112]
+            )
+            .expect("buffer rtv")
+            .value,
+            0
+        );
+
+        let uint_rtv_description = 0x4f0_u64;
+        let uint_rtv_words: Vec<u8> = [30_u32, 4, 0, 1, 0, 0]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        image
+            .write(uint_rtv_description, &uint_rtv_words)
+            .expect("uint rtv words");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRenderTargetView",
+                &[device, uint_texture, uint_rtv_description, rtv_heap + 224]
+            )
+            .expect("uint rtv")
+            .value,
+            0
+        );
+        let viewport: Vec<u8> = [0.0_f32, 0.0, 8.0, 8.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        image.write(0x500, &viewport).expect("viewport");
+        let scissor: Vec<u8> = [0_i32, 0, 8, 8]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        image.write(0x520, &scissor).expect("scissor");
+        let blend: Vec<u8> = [0.5_f32, 0.25, 0.75, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        image.write(0x540, &blend).expect("blend factor");
+        let mut group = [0_u8; 16];
+        group[0..4].copy_from_slice(&0_u32.to_le_bytes());
+        image.write(0x560, &group).expect("barrier group");
+        let mut index_view = [0_u8; 16];
+        index_view[0..8].copy_from_slice(&buffer_va.to_le_bytes());
+        index_view[8..12].copy_from_slice(&16_u32.to_le_bytes());
+        index_view[12..16].copy_from_slice(&42_u32.to_le_bytes());
+        image.write(0x580, &index_view).expect("index view");
+        let mut vertex_view = [0_u8; 16];
+        vertex_view[0..8].copy_from_slice(&buffer_va.to_le_bytes());
+        vertex_view[8..12].copy_from_slice(&64_u32.to_le_bytes());
+        vertex_view[12..16].copy_from_slice(&16_u32.to_le_bytes());
+        image.write(0x5a0, &vertex_view).expect("vertex view");
+        image
+            .write(0x410, &0x619_u64.to_le_bytes())
+            .expect("heap array");
+        image
+            .write(0x420, &0_u64.to_le_bytes())
+            .expect("null depth handle");
+        image
+            .write(0x5c0, &rtv_heap.to_le_bytes())
+            .expect("rtv handle array");
+        let clear_color: Vec<u8> = [0.0_f32, 1.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        image.write(0x5e0, &clear_color).expect("clear colour");
+
+        macro_rules! call {
+            ($function:expr, $arguments:expr) => {
+                gdk.call(&mut image, "d3d12_xs.dll", $function, $arguments)
+                    .expect($function)
+                    .value
+            };
+        }
+
+        assert_eq!(
+            call!("D3D12CommandListIASetPrimitiveTopology", &[list, 0x11]),
+            0
+        );
+        assert_eq!(
+            call!("D3D12CommandListRSSetViewports", &[list, 1, 0x500]),
+            0
+        );
+        assert_eq!(
+            call!("D3D12CommandListRSSetViewports", &[list, 17, 0x500]),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            call!("D3D12CommandListRSSetScissorRects", &[list, 1, 0x520]),
+            0
+        );
+        assert_eq!(call!("D3D12CommandListOMSetBlendFactor", &[list, 0x540]), 0);
+        assert_eq!(call!("D3D12CommandListOMSetBlendFactor", &[list, 0]), 0);
+        assert_eq!(call!("D3D12CommandListOMSetBlendFactor", &[list, 0x540]), 0);
+        assert_eq!(call!("D3D12CommandListOMSetStencilRef", &[list, 5]), 0);
+        assert_eq!(
+            call!("D3D12CommandListOMSetSampleMaskX", &[list, 0x00ff_00ff]),
+            0
+        );
+        assert_eq!(call!("D3D12CommandListShadingRate", &[list, 4]), 0);
+        assert_eq!(call!("D3D12CommandListDepthOrder", &[list, 1, 2]), 0);
+        assert_eq!(call!("D3D12CommandListBarrierGroups", &[list, 1, 0x560]), 0);
+        assert_eq!(call!("D3D12CommandListSyncTop", &[list, 0, 0, 0, 0]), 0);
+        assert_eq!(call!("D3D12CommandListSyncBottom", &[list, 0, 0, 0, 0]), 0);
+        assert_eq!(call!("D3D12CommandListDepthBounds", &[list, 0, 0]), 0);
+        assert_eq!(call!("D3D12CommandListSetPipelineState", &[list, pso]), 0);
+        assert_eq!(
+            call!("D3D12CommandListSetPipelineState", &[list, 0xdead_beef]),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            call!("D3D12CommandListSetDescriptorHeaps", &[list, 1, 0x410]),
+            0
+        );
+        assert_eq!(
+            call!("D3D12CommandListSetGraphicsRootSignature", &[list, root]),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListSetGraphicsRootDescriptorTable",
+                &[list, 3, 0x1122_3344]
+            ),
+            0
+        );
+        assert_eq!(call!("D3D12CommandListIASetIndexBuffer", &[list, 0x580]), 0);
+        assert_eq!(
+            call!("D3D12CommandListIASetVertexBuffers", &[list, 0, 1, 0x5a0]),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListOMSetRenderTargets",
+                &[list, 1, 0x5c0, 1, 0x420]
+            ),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListOMSetRenderTargets",
+                &[list, 9, 0x5c0, 1, 0x420]
+            ),
+            E_INVALIDARG
+        );
+        // A rectangle-scoped clear stays a recorded refusal, and a view on a buffer is not a
+        // 2D render-target texture.
+        assert_eq!(
+            call!(
+                "D3D12CommandListClearRenderTargetView",
+                &[list, rtv_heap, 0x5e0, 1, 0x520]
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListClearRenderTargetView",
+                &[list, rtv_heap + 112, 0x5e0, 0, 0]
+            ),
+            E_INVALIDARG
+        );
+        // An integer render-target format has no Metal render-pass clear lowering.
+        assert_eq!(
+            call!(
+                "D3D12CommandListClearRenderTargetView",
+                &[list, rtv_heap + 224, 0x5e0, 0, 0]
+            ),
+            E_INVALIDARG
+        );
+        assert!(gdk
+            .d3d12_status()
+            .last_command_list_error
+            .as_deref()
+            .is_some_and(|error| error.contains("render-pass clear")));
+        {
+            let record = gdk.d3d12.command_list(list).expect("command list record");
+            let state = &record.state;
+            assert_eq!(state.topology, Some(0x11));
+            assert_eq!(state.viewports.len(), 1);
+            assert_eq!(state.viewports[0].width, 8.0);
+            assert_eq!(
+                state.scissor_rects,
+                vec![crate::d3d12::ScissorRectRecord {
+                    left: 0,
+                    top: 0,
+                    right: 8,
+                    bottom: 8,
+                }]
+            );
+            assert_eq!(state.blend_factor, [0.5, 0.25, 0.75, 1.0]);
+            assert_eq!(state.stencil_ref, 5);
+            assert_eq!(state.sample_mask, 0x00ff_00ff);
+            assert_eq!(state.depth_order, Some((1, 2)));
+            assert_eq!(state.shading_rate, Some(4));
+            assert_eq!(state.pipeline_state, pso);
+            assert_eq!(state.descriptor_heaps, vec![0x619]);
+            assert_eq!(state.graphics_root_signature, root);
+            assert_eq!(state.root_tables, vec![(3, 0x1122_3344)]);
+            assert_eq!(
+                state.index_buffer,
+                Some(crate::d3d12::IndexBufferViewRecord {
+                    buffer_location: buffer_va,
+                    size_bytes: 16,
+                    format: 42,
+                })
+            );
+            assert_eq!(
+                state.vertex_buffers,
+                vec![(
+                    0,
+                    crate::d3d12::VertexBufferViewRecord {
+                        buffer_location: buffer_va,
+                        size_bytes: 64,
+                        stride_in_bytes: 16,
+                    }
+                )]
+            );
+            assert_eq!(state.render_targets, vec![rtv_texture]);
+            assert_eq!(state.depth_target, 0);
+            assert_eq!(
+                record.operations.len(),
+                1,
+                "only the accepted barrier group is queued as work"
+            );
+        }
+        assert_eq!(
+            gdk.d3d12.clear_commands_recorded, 0,
+            "no clear was accepted yet"
+        );
+
+        // Reset requires a closed list, then clears all recorded state and the refused
+        // rectangle-scoped clear.
+        assert_eq!(
+            call!("D3D12CommandListReset", &[list, allocator, 0]),
+            E_FAIL
+        );
+        assert_eq!(call!("D3D12CommandListClose", &[list]), 0);
+        assert_eq!(call!("D3D12CommandListReset", &[list, allocator, 0]), 0);
+        {
+            let record = gdk.d3d12.command_list(list).expect("command list record");
+            assert_eq!(record.state, crate::d3d12::CommandListState::default());
+            assert!(record.operations.is_empty());
+            assert!(record.commands.is_empty());
+        }
+        assert_eq!(call!("D3D12CommandListClearState", &[list]), 0);
+        assert_eq!(
+            call!(
+                "D3D12CommandListCopyBufferRegion",
+                &[list, copy_dest, 0, buffer, 0, 16]
+            ),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListClearRenderTargetView",
+                &[list, rtv_heap, 0x5e0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListClearRenderTargetView",
+                &[list, rtv_heap, 0, 0, 0]
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListWrite64BitValueBottomOfPipeX",
+                &[list, 0x900, 0x1234, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListWrite64BitValueBottomOfPipeX",
+                &[list, 0x910, 0x1234_5678_9abc, 0, 1]
+            ),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListWrite32BitValueBottomOfPipeX",
+                &[list, 0x930, 0xdead_beef, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListWait64BitValueX",
+                &[list, 0x900, 7, 0x1234, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call!(
+                "D3D12CommandListWait64BitValueX",
+                &[list, 0x920, 3, 0x55, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call!("D3D12CommandListWait64BitValueX", &[list, 0, 7, 0, 0]),
+            E_INVALIDARG
+        );
+        assert_eq!(call!("D3D12CommandListClose", &[list]), 0);
+        assert_eq!(
+            call!("D3D12CommandListIASetPrimitiveTopology", &[list, 0x11]),
+            E_FAIL,
+            "a closed list refuses state changes"
+        );
+        image
+            .write(0x700, &list.to_le_bytes())
+            .expect("list handle array");
+        let before_timestamp = crate::windows::qpc();
+        assert_eq!(
+            call!("D3D12CommandQueueExecuteCommandLists", &[queue, 1, 0x700]),
+            0
+        );
+        let after_timestamp = crate::windows::qpc();
+        assert_eq!(gdk.d3d12.clear_commands_recorded, 1);
+        assert_eq!(gdk.d3d12.clear_commands_executed, 1);
+        assert_eq!(gdk.d3d12.clear_batches_submitted, 1);
+        assert_eq!(gdk.d3d12.copy_commands_executed, 1);
+        assert_eq!(gdk.d3d12.copy_batches_submitted, 1);
+        assert_eq!(gdk.d3d12.value_writes_executed, 3);
+        assert_eq!(gdk.d3d12.value_waits_satisfied, 1);
+        assert_eq!(gdk.d3d12.value_waits_deferred, 1);
+        assert_eq!(
+            gdk.d3d12.queue(queue).expect("queue").submissions,
+            2,
+            "the copy batch and the clear batch are two committed submissions"
+        );
+        assert_eq!(gdk.d3d12.queue_submissions, 2);
+        assert_eq!(
+            gdk.d3d12.last_queue_submission.as_deref(),
+            Some("MetalClearBatch")
+        );
+        assert_eq!(read_u64(&image, 0x900), 0x1234);
+        assert_eq!(read_u64(&image, 0x930), 0xdead_beef);
+        let stamp = read_u64(&image, 0x910);
+        assert_ne!(
+            stamp, 0x1234_5678_9abc,
+            "a GPU-timestamp write replaces the literal value with the host clock"
+        );
+        assert!(
+            (before_timestamp..=after_timestamp).contains(&stamp),
+            "the timestamp write {stamp:#x} must hold the host clock read around execution"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while gdk
+            .d3d12
+            .queue(queue)
+            .expect("queue")
+            .native
+            .pending_submissions()
+            != 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            gdk.d3d12
+                .queue(queue)
+                .expect("queue")
+                .native
+                .pending_submissions(),
+            0,
+            "the Metal clear command buffer must complete"
+        );
+        let frame = {
+            let backend = gdk.d3d12.metal.clone().expect("Metal backend");
+            let queue_record = gdk.d3d12.queue(queue).expect("queue");
+            let texture = match &gdk.d3d12.resource(rtv_texture).expect("rtv texture").native {
+                crate::d3d12::NativeResource::Texture(texture) => texture,
+                _ => panic!("clear target is not a native texture"),
+            };
+            backend
+                .present_texture_offscreen(&queue_record.native, texture)
+                .expect("present the cleared target")
+        };
+        assert_eq!(frame.width, 8);
+        assert_eq!(frame.height, 8);
+        assert_eq!(frame.first_pixel, [0, 255, 0, 255]);
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [0, 255, 0, 255]),
+            "every pixel must hold the Metal clear colour"
+        );
+        assert_eq!(call!("D3D12PipelineStateRelease", &[pso]), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_pipeline_state_parses_console_subobject_streams() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping pipeline stream test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+
+        image.write(0x2a0, b"DXBC").expect("root blob");
+        image
+            .write(0x140, &crate::d3d12::ID3D12_ROOT_SIGNATURE)
+            .expect("root iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRootSignature",
+                &[device, 1, 0x2a0, 4, 0x140, 0x150]
+            )
+            .expect("root signature")
+            .value,
+            0
+        );
+        let root = read_u64(&image, 0x150);
+        image
+            .write(0x160, &crate::d3d12::ID3D12_PIPELINE_STATE)
+            .expect("pipeline iid");
+        image
+            .write(0x380, b"DXBC\x01\x00\x00\x00")
+            .expect("compute shader");
+        image
+            .write(0x3a0, b"DXBC\x02\x00\x00\x00")
+            .expect("vertex shader");
+        image
+            .write(0x3c0, b"DXBC\x03\x00\x00\x00")
+            .expect("pixel shader");
+
+        // Compute stream: root signature (kind 0, 16 bytes), then compute shader (kind 6).
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&0_u32.to_le_bytes());
+        stream.extend_from_slice(&0_u32.to_le_bytes());
+        stream.extend_from_slice(&root.to_le_bytes());
+        stream.extend_from_slice(&6_u32.to_le_bytes());
+        stream.extend_from_slice(&0_u32.to_le_bytes());
+        stream.extend_from_slice(&0x380_u64.to_le_bytes());
+        stream.extend_from_slice(&8_u64.to_le_bytes());
+        assert_eq!(stream.len(), 40);
+        image.write(0x400, &stream).expect("compute stream");
+        image
+            .write(0x300, &(stream.len() as u64).to_le_bytes())
+            .expect("stream size");
+        image
+            .write(0x308, &0x400_u64.to_le_bytes())
+            .expect("stream pointer");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("compute stream")
+            .value,
+            0
+        );
+        let compute_pso = read_u64(&image, 0x3f0);
+        assert_ne!(compute_pso, 0);
+        {
+            let record = gdk
+                .d3d12
+                .pipeline_states
+                .get(&compute_pso)
+                .expect("compute record");
+            assert!(record.compute);
+            assert_eq!(record.root_signature, root);
+            assert_eq!(record.shader_pointer, 0x380);
+            assert_eq!(record.shader_size, 8);
+            assert_eq!(&record.shader_magic, b"DXBC");
+            assert_eq!(record.stages.len(), 1);
+            assert_eq!(record.stages[0].stage, 6);
+            assert_eq!(record.stages[0].code, 0x380);
+            assert_eq!(record.stages[0].size, 8);
+            assert_eq!(&record.stages[0].magic, b"DXBC");
+        }
+        assert_eq!(gdk.d3d12.pipeline_state_creates, 1);
+        assert_eq!(gdk.d3d12.compute_pipeline_state_creates, 1);
+        assert_eq!(gdk.d3d12.graphics_pipeline_state_creates, 0);
+        assert_eq!(gdk.d3d12.root_signatures.get(&root).expect("root").refs, 2);
+
+        // Graphics stream: vertex (kind 1), pixel (kind 2) and an unused domain stage (kind 3
+        // with a null pointer and zero size), no root signature.
+        let mut graphics = Vec::new();
+        for (kind, code) in [(1_u32, 0x3a0_u64), (2, 0x3c0), (3, 0)] {
+            graphics.extend_from_slice(&kind.to_le_bytes());
+            graphics.extend_from_slice(&0_u32.to_le_bytes());
+            graphics.extend_from_slice(&code.to_le_bytes());
+            graphics.extend_from_slice(&(if code == 0 { 0_u64 } else { 8 }).to_le_bytes());
+        }
+        image.write(0x440, &graphics).expect("graphics stream");
+        image
+            .write(0x300, &(graphics.len() as u64).to_le_bytes())
+            .expect("graphics size");
+        image
+            .write(0x308, &0x440_u64.to_le_bytes())
+            .expect("graphics pointer");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("graphics stream")
+            .value,
+            0
+        );
+        let graphics_pso = read_u64(&image, 0x3f0);
+        assert_ne!(graphics_pso, 0);
+        assert_eq!(
+            graphics_pso,
+            compute_pso + 208,
+            "pipeline-state objects are packed in one guest-heap page"
+        );
+        {
+            let record = gdk
+                .d3d12
+                .pipeline_states
+                .get(&graphics_pso)
+                .expect("graphics record");
+            assert!(!record.compute);
+            assert_eq!(record.root_signature, 0);
+            assert_eq!(
+                record
+                    .stages
+                    .iter()
+                    .map(|stage| stage.stage)
+                    .collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            assert_eq!(record.stages[1].code, 0x3c0);
+        }
+        assert_eq!(gdk.d3d12.graphics_pipeline_state_creates, 1);
+        assert_eq!(gdk.d3d12.pipeline_state_creates, 2);
+        assert_eq!(gdk.d3d12.root_signatures.get(&root).expect("root").refs, 2);
+
+        // Unknown subobject kind, mixed compute and graphics, and a truncated stream are refused
+        // without publishing an object.
+        let mut bad_kind = graphics.clone();
+        bad_kind[0..4].copy_from_slice(&25_u32.to_le_bytes());
+        image.write(0x4c0, &bad_kind).expect("unknown kind stream");
+        image
+            .write(0x300, &(bad_kind.len() as u64).to_le_bytes())
+            .expect("size");
+        image
+            .write(0x308, &0x4c0_u64.to_le_bytes())
+            .expect("pointer");
+        image
+            .write(0x3f0, &u64::MAX.to_le_bytes())
+            .expect("sentinel");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("unknown kind")
+            .value,
+            E_INVALIDARG
+        );
+        assert_eq!(read_u64(&image, 0x3f0), 0);
+        let mut mixed = Vec::new();
+        for (kind, code) in [(6_u32, 0x380_u64), (1, 0x3a0)] {
+            mixed.extend_from_slice(&kind.to_le_bytes());
+            mixed.extend_from_slice(&0_u32.to_le_bytes());
+            mixed.extend_from_slice(&code.to_le_bytes());
+            mixed.extend_from_slice(&8_u64.to_le_bytes());
+        }
+        image.write(0x500, &mixed).expect("mixed stream");
+        image
+            .write(0x300, &(mixed.len() as u64).to_le_bytes())
+            .expect("size");
+        image
+            .write(0x308, &0x500_u64.to_le_bytes())
+            .expect("pointer");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("mixed")
+            .value,
+            E_INVALIDARG
+        );
+        image
+            .write(0x300, &16_u64.to_le_bytes())
+            .expect("short size");
+        image
+            .write(0x308, &0x440_u64.to_le_bytes())
+            .expect("pointer");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("truncated")
+            .value,
+            E_INVALIDARG
+        );
+        assert_eq!(gdk.d3d12.pipeline_states.len(), 2);
+
+        // Release the graphics PSO and its rootless record; the compute PSO still holds the root.
+        for pso in [graphics_pso, compute_pso] {
+            assert_eq!(
+                gdk.call(
+                    &mut image,
+                    "d3d12_xs.dll",
+                    "D3D12PipelineStateRelease",
+                    &[pso]
+                )
+                .expect("pso release")
+                .value,
+                0
+            );
+        }
+        assert_eq!(gdk.d3d12.root_signatures.get(&root).expect("root").refs, 1);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12RootSignatureRelease",
+                &[root]
+            )
+            .expect("root release")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
+                .expect("device release")
+                .value,
+            0
+        );
+    }
+
+    #[test]
+    fn d3d12_create_pipeline_state_decodes_native_shader_programs() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping native shader test: this Mac has no Metal device");
+            return;
+        };
+        use crate::native_shader::test_blob::{native_container, Shape};
+        use crate::native_shader::NativeStageKind;
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+        image.write(0x2a0, b"DXBC").expect("root blob");
+        image
+            .write(0x140, &crate::d3d12::ID3D12_ROOT_SIGNATURE)
+            .expect("root iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRootSignature",
+                &[device, 1, 0x2a0, 4, 0x140, 0x150]
+            )
+            .expect("root signature")
+            .value,
+            0
+        );
+        let root = read_u64(&image, 0x150);
+        image
+            .write(0x160, &crate::d3d12::ID3D12_PIPELINE_STATE)
+            .expect("pipeline iid");
+        let vertex = native_container(Shape::Vertex, &[0x7e04_0281, 0xbf81_0000, 0xbf9f_0000]);
+        let pixel = native_container(
+            Shape::Pixel,
+            &[0x7e04_0281, 0x7e06_0281, 0xbf81_0000, 0xbf9f_0000, 0],
+        );
+        image.write(0x600, &vertex).expect("vertex container");
+        image.write(0x900, &pixel).expect("pixel container");
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&0_u32.to_le_bytes());
+        stream.extend_from_slice(&0_u32.to_le_bytes());
+        stream.extend_from_slice(&root.to_le_bytes());
+        for (kind, code, size) in [
+            (1_u32, 0x600_u64, vertex.len() as u64),
+            (2, 0x900, pixel.len() as u64),
+        ] {
+            stream.extend_from_slice(&kind.to_le_bytes());
+            stream.extend_from_slice(&0_u32.to_le_bytes());
+            stream.extend_from_slice(&code.to_le_bytes());
+            stream.extend_from_slice(&size.to_le_bytes());
+        }
+        image.write(0x400, &stream).expect("native stream");
+        image
+            .write(0x300, &(stream.len() as u64).to_le_bytes())
+            .expect("stream size");
+        image
+            .write(0x308, &0x400_u64.to_le_bytes())
+            .expect("stream pointer");
+
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("native pipeline")
+            .value,
+            0
+        );
+        let first = read_u64(&image, 0x3f0);
+        let record = gdk
+            .d3d12
+            .pipeline_states
+            .get(&first)
+            .expect("native pipeline record");
+        let native = record.native.clone().expect("decoded native program");
+        assert_eq!(
+            native
+                .stages
+                .iter()
+                .map(|stage| stage.stage)
+                .collect::<Vec<_>>(),
+            vec![NativeStageKind::Vs, NativeStageKind::Ps]
+        );
+        assert_eq!(
+            native.stages[0].code,
+            [0x7e04_0281, 0xbf81_0000, 0xbf9f_0000]
+        );
+        assert_eq!(native.stages[0].endpgm_word, Some(1));
+        assert!(native.stages[0].wave32);
+        assert_eq!(native.stages[0].vgprs, 8);
+        assert_eq!(native.stages[0].sgprs, 12);
+        assert_eq!(native.stages[0].root_params.len(), 1);
+        assert_eq!(native.stages[0].used_resources.len(), 1);
+        assert_eq!(native.stages[0].inputs, 1);
+        assert_eq!(native.stages[0].outputs, 1);
+        assert_eq!(native.stages[1].stage, NativeStageKind::Ps);
+        assert_eq!(native.stages[1].endpgm_word, Some(2));
+        assert_eq!(native.stages[1].inputs, 1);
+        assert_eq!(native.stages[1].export_patches, 1);
+        assert_eq!(gdk.d3d12.native_shader_decodes, 2);
+        assert_eq!(gdk.d3d12.native_shader_stages, 2);
+        assert_eq!(gdk.d3d12.native_shader_decode_failures, 0);
+        assert!(gdk.d3d12.last_native_shader_error.is_none());
+
+        // A second pipeline state with the same shader bytes shares the decoded program.
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("second native pipeline")
+            .value,
+            0
+        );
+        let second = read_u64(&image, 0x3f0);
+        assert_ne!(second, first);
+        let second_native = gdk
+            .d3d12
+            .pipeline_states
+            .get(&second)
+            .expect("second record")
+            .native
+            .clone()
+            .expect("second native program");
+        assert!(Arc::ptr_eq(&native, &second_native));
+        assert_eq!(gdk.d3d12.native_programs.len(), 1);
+        assert_eq!(gdk.d3d12.native_shader_decodes, 4);
+        assert_eq!(gdk.d3d12.native_shader_stages, 4);
+
+        // A malformed shader container never fails the pipeline-state create; it is counted,
+        // its reason is stored, and the state carries no native program.
+        let mut corrupt = vec![0_u8; vertex.len()];
+        corrupt[..8].copy_from_slice(b"DXBC\x01\x00\x00\x01");
+        image
+            .write(0x600, &corrupt)
+            .expect("corrupt vertex container");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePipelineState",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("corrupt native pipeline")
+            .value,
+            0
+        );
+        let broken = read_u64(&image, 0x3f0);
+        let broken_record = gdk
+            .d3d12
+            .pipeline_states
+            .get(&broken)
+            .expect("broken record");
+        assert!(broken_record.native.is_none());
+        assert_eq!(gdk.d3d12.native_shader_decode_failures, 1);
+        assert_eq!(gdk.d3d12.native_shader_decodes, 6);
+        assert_eq!(gdk.d3d12.native_shader_stages, 5);
+        assert!(gdk
+            .d3d12
+            .last_native_shader_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("shader stage 1:")
+                && error.contains("chunk table is out of bounds")));
+    }
+    #[test]
+    fn d3d12_query_heap_tokens_do_not_overlap_other_families() {
+        for index in 0..crate::d3d12::QUERY_HEAP_SLOT_COUNT {
+            let token = d3d12_query_heap_token(index);
+            for other in 0..DSTORAGE_EXTRA_SLOT_COUNT {
+                assert_ne!(token, dstorage_queue_token(other));
+                assert_ne!(token, dstorage_status_token(other));
+            }
+            for other in 0..crate::d3d12::DEVICE_SLOT_COUNT {
+                assert_ne!(token, d3d12_token(other));
+            }
+            for other in 0..crate::d3d12::RESOURCE_SLOT_COUNT {
+                assert_ne!(token, d3d12_resource_token(other));
+            }
+            for other in 0..crate::d3d12::ROOT_SIGNATURE_SLOT_COUNT {
+                assert_ne!(token, d3d12_root_signature_token(other));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_committed_buffer_accepts_console_layout_one() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping committed buffer layout test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+        // Heap type 1 (default) with the title's five-dword heap properties.
+        image
+            .write(
+                0x1e0,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            )
+            .expect("heap");
+        let mut buffer = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+        buffer[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        buffer[16..24].copy_from_slice(&0x1000_u64.to_le_bytes());
+        buffer[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        buffer[28..30].copy_from_slice(&1_u16.to_le_bytes());
+        buffer[30..32].copy_from_slice(&1_u16.to_le_bytes());
+        buffer[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        buffer[44..48].copy_from_slice(&1_u32.to_le_bytes());
+        image.write(0x200, &buffer).expect("buffer desc");
+        image
+            .write(0x260, &crate::d3d12::ID3D12_RESOURCE)
+            .expect("resource iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommittedResource",
+                &[device, 0x1e0, 0, 0x200, 0x400, 0, 0x260, 0x280]
+            )
+            .expect("committed buffer")
+            .value,
+            0
+        );
+        let buffer = read_u64(&image, 0x280);
+        assert_ne!(buffer, 0);
+        assert_eq!(gdk.d3d12_status().resources_created, 1);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12ResourceRelease",
+                &[buffer]
+            )
+            .expect("buffer release")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
+                .expect("device release")
+                .value,
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_query_heap_slot_39_creates_a_com_object_and_releases_it() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping query heap test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+
+        // Slot 39 takes (this, {kind, count, nodes}, IID_ID3D12QueryHeap, out).
+        let mut desc = [0_u8; 12];
+        desc[0..4].copy_from_slice(&0_u32.to_le_bytes());
+        desc[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        desc[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        image.write(0x300, &desc).expect("query heap desc");
+        image
+            .write(0x160, &crate::d3d12::ID3D12_QUERY_HEAP)
+            .expect("query heap iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateQueryHeap",
+                &[device, 0x300, 0x160, 0x3f0]
+            )
+            .expect("query heap")
+            .value,
+            0
+        );
+        let heap = read_u64(&image, 0x3f0);
+        assert_ne!(heap, 0);
+        assert_eq!(gdk.d3d12.query_heaps.get(&heap).expect("record").refs, 1);
+        assert_eq!(gdk.d3d12_status().query_heaps_created, 1);
+        let vtable = read_u64(&image, heap);
+        assert_eq!(read_u64(&image, vtable + 2 * 8), d3d12_query_heap_token(2));
+
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12QueryHeapQueryInterface",
+                &[heap, 0x160, 0x3f8]
+            )
+            .expect("query interface")
+            .value,
+            0
+        );
+        assert_eq!(read_u64(&image, 0x3f8), heap);
+        assert_eq!(gdk.d3d12.query_heaps.get(&heap).expect("record").refs, 2);
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12QueryHeapRelease", &[heap])
+                .expect("first release")
+                .value,
+            1
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12QueryHeapRelease", &[heap])
+                .expect("final release")
+                .value,
+            0
+        );
+        assert!(!gdk.d3d12.query_heaps.contains_key(&heap));
+        assert_eq!(gdk.d3d12_status().query_heaps_live, 0);
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
+                .expect("device release")
+                .value,
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_view_handlers_record_views_copy_descriptors_and_accept_placed_views() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping view handler test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("device")
+            .value,
+            0
+        );
+        let device = read_u64(&image, 0x100);
+        image
+            .write(
+                0x1e0,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            )
+            .expect("heap");
+        let mut buffer = [0_u8; crate::d3d12::RESOURCE_DESC_BYTES];
+        buffer[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        buffer[16..24].copy_from_slice(&0x1000_u64.to_le_bytes());
+        buffer[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        buffer[28..30].copy_from_slice(&1_u16.to_le_bytes());
+        buffer[30..32].copy_from_slice(&1_u16.to_le_bytes());
+        buffer[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        buffer[44..48].copy_from_slice(&1_u32.to_le_bytes());
+        image.write(0x200, &buffer).expect("buffer desc");
+        image
+            .write(0x260, &crate::d3d12::ID3D12_RESOURCE)
+            .expect("resource iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommittedResource",
+                &[device, 0x1e0, 0, 0x200, 0x400, 0, 0x260, 0x280]
+            )
+            .expect("committed buffer")
+            .value,
+            0
+        );
+        let buffer = read_u64(&image, 0x280);
+        assert_ne!(buffer, 0);
+
+        let view_heap = HEAP_GUEST_BASE + 0x20_000;
+        let sampler_src = HEAP_GUEST_BASE + 0x21_000;
+        let sampler_dst = HEAP_GUEST_BASE + 0x22_000;
+        let rtv_heap = HEAP_GUEST_BASE + 0x23_000;
+        let dsv_heap = HEAP_GUEST_BASE + 0x24_000;
+        for (storage, heap_type, cpu, gpu, flags) in [
+            (0x600_u64, 0_u32, view_heap, 0_u64, 0_u32),
+            (0x608, 1, sampler_src, 0, 0),
+            (0x610, 1, sampler_dst, sampler_dst, 1),
+            (0x618, 2, rtv_heap, 0, 0),
+            (0x620, 3, dsv_heap, 0, 0),
+        ] {
+            gdk.d3d12.descriptor_heaps.insert(
+                storage,
+                crate::d3d12::DescriptorHeapRecord {
+                    refs: 1,
+                    heap_type,
+                    num_descriptors: 16,
+                    flags,
+                    node_mask: 1,
+                    cpu_handle: cpu,
+                    gpu_handle: gpu,
+                    owned_memory: None,
+                },
+            );
+        }
+        let put_words = |image: &mut Image, address: u64, words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            image.write(address, &bytes).expect("descriptor words");
+        };
+        let read_record = |image: &Image, address: u64, length: usize| {
+            let mut record = vec![0_u8; length];
+            image.read(address, &mut record).expect("view record");
+            record
+        };
+
+        // Slot 17: CBV stores the full four-word descriptor after the tag.
+        put_words(&mut image, 0x300, &[0x1234_5678, 0x9a, 0x100, 0]);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateConstantBufferView",
+                &[device, 0x300, view_heap + 0x40]
+            )
+            .expect("cbv")
+            .value,
+            0
+        );
+        let record = read_record(&image, view_heap + 0x40, 32);
+        assert_eq!(&record[0..4], b"CBV1");
+        assert_eq!(&record[8..12], &0x1234_5678_u32.to_le_bytes());
+        assert_eq!(&record[16..20], &0x100_u32.to_le_bytes());
+
+        // Slot 18: a non-null SRV records resource and leading view words; a null SRV clears
+        // the slot to the hardware null record.
+        put_words(&mut image, 0x320, &[42, 4, 0x1688, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateShaderResourceView",
+                &[device, buffer, 0x320, view_heap + 0x80]
+            )
+            .expect("srv")
+            .value,
+            0
+        );
+        let record = read_record(&image, view_heap + 0x80, 32);
+        assert_eq!(&record[0..4], b"SRV1");
+        assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), 42);
+        assert_eq!(
+            u64::from_le_bytes(record[8..16].try_into().unwrap()),
+            buffer
+        );
+        assert_eq!(u32::from_le_bytes(record[16..20].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_le_bytes(record[20..24].try_into().unwrap()),
+            0x1688
+        );
+        image
+            .write(view_heap + 0xa0, &[0xff_u8; 32])
+            .expect("dirty slot");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateShaderResourceView",
+                &[device, 0, 0x320, view_heap + 0xa0]
+            )
+            .expect("null srv")
+            .value,
+            0
+        );
+        assert_eq!(read_record(&image, view_heap + 0xa0, 32), [0_u8; 32]);
+
+        // Slot 19: UAV has the extra counter argument and records its resource.
+        put_words(&mut image, 0x340, &[42, 4, 0x1688, 1, 2]);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateUnorderedAccessView",
+                &[device, buffer, 0, 0x340, view_heap + 0xc0]
+            )
+            .expect("uav")
+            .value,
+            0
+        );
+        let record = read_record(&image, view_heap + 0xc0, 32);
+        assert_eq!(&record[0..4], b"UAV1");
+        assert_eq!(
+            u64::from_le_bytes(record[8..16].try_into().unwrap()),
+            buffer
+        );
+
+        // Slots 20/21: RTV and DSV records have a described flag and six descriptor words.
+        put_words(&mut image, 0x360, &[28, 4, 0, 1, 0, 0]);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRenderTargetView",
+                &[device, buffer, 0x360, rtv_heap + 0x70]
+            )
+            .expect("rtv")
+            .value,
+            0
+        );
+        let record = read_record(&image, rtv_heap + 0x70, 112);
+        assert_eq!(&record[0..4], b"RTV1");
+        assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), 1);
+        assert_eq!(
+            u64::from_le_bytes(record[8..16].try_into().unwrap()),
+            buffer
+        );
+        assert_eq!(u32::from_le_bytes(record[16..20].try_into().unwrap()), 28);
+        assert_eq!(record[40..112], [0_u8; 72]);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateDepthStencilView",
+                &[device, buffer, 0, dsv_heap + 0x80]
+            )
+            .expect("dsv")
+            .value,
+            0
+        );
+        let record = read_record(&image, dsv_heap + 0x80, 128);
+        assert_eq!(&record[0..4], b"DSV1");
+        assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(record[8..16].try_into().unwrap()),
+            buffer
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateRenderTargetView",
+                &[device, buffer, 0, dsv_heap + 0x100]
+            )
+            .expect("wrong heap")
+            .value,
+            E_INVALIDARG
+        );
+
+        // Slot 61 creates a 16-byte sampler record; slot 24 copies it to the GPU heap.
+        let mut sampler = [0_u32; 27];
+        sampler[0] = 0x203;
+        sampler[1] = 3;
+        sampler[2] = 2;
+        sampler[3] = 1;
+        sampler[5] = 2;
+        put_words(&mut image, 0x400, &sampler);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateSamplerX",
+                &[device, 0x400, sampler_src + 0x10]
+            )
+            .expect("sampler")
+            .value,
+            0
+        );
+        let record = read_record(&image, sampler_src + 0x10, 16);
+        assert_eq!(&record[0..4], b"SMP1");
+        assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), 0x203);
+        assert_eq!(u32::from_le_bytes(record[8..12].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(record[12..16].try_into().unwrap()), 2);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CopyDescriptorsSimple",
+                &[device, 1, sampler_dst + 0x10, sampler_src + 0x10, 1]
+            )
+            .expect("copy descriptors")
+            .value,
+            0
+        );
+        assert_eq!(
+            read_record(&image, sampler_dst + 0x10, 16),
+            record,
+            "copied sampler descriptor matches source"
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CopyDescriptorsSimple",
+                &[device, 1, sampler_dst + 0x10, sampler_src + 0x10, 0]
+            )
+            .expect("copy kind mismatch")
+            .value,
+            E_INVALIDARG
+        );
+
+        // Slots 70/71: placed views store the GPU address from view words 10..11.
+        image.write(0x500, &[0x5a_u8; 56]).expect("resource desc");
+        let mut placed = [0_u32; 16];
+        placed[0] = 42;
+        placed[1] = 4;
+        placed[2] = 0x1688;
+        placed[3] = 1;
+        placed[4] = 2;
+        placed[10] = 0x5678;
+        placed[11] = 0x9a;
+        put_words(&mut image, 0x540, &placed);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePlacedShaderResourceView",
+                &[device, 0x500, 0x540, view_heap + 0x100]
+            )
+            .expect("placed srv")
+            .value,
+            0
+        );
+        let record = read_record(&image, view_heap + 0x100, 32);
+        assert_eq!(&record[0..4], b"SPV1");
+        assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), 42);
+        assert_eq!(
+            u64::from_le_bytes(record[8..16].try_into().unwrap()),
+            0x9a_0000_5678
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreatePlacedUnorderedAccessView",
+                &[device, 0x500, 0x540, view_heap + 0x120]
+            )
+            .expect("placed uav")
+            .value,
+            0
+        );
+        let record = read_record(&image, view_heap + 0x120, 32);
+        assert_eq!(&record[0..4], b"UPV1");
+
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12ResourceRelease",
+                &[buffer]
+            )
+            .expect("buffer release")
+            .value,
+            0
+        );
         assert_eq!(
             gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[device])
                 .expect("device release")

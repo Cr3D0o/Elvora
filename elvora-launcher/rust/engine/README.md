@@ -17,11 +17,11 @@ fault or guest crash cannot take down the SwiftUI app; that is isolation, not a 
 > pad state. SELF/fSELF containers are unwrapped in-tree before the ELF loader runs, and the
 > session verifies the image SHA-256 the launcher supplied. The current bring-up interpreter
 > executes the instruction subset needed to exercise that spine. A real title still stops at the
-> first unsupported instruction or unbound library. The reusable Metal window presenter and
-> `arcane gpu-present` / `arcane run --present` software frame path exist; the full module graph,
-> commercial HLE coverage, AGC/PM4, RDNA shaders, guest frames reaching the presenter, CoreAudio,
-> HID and the native JIT are the remaining implementation phases. Nothing below claims those are
-> complete.
+> first unsupported instruction or unbound library. The reusable Metal window presenter exists
+> for `arcane gpu-present`, `arcane run --present` software frames and Xbox `xbox-start --window`
+> `PresentX` frames; the full module graph, commercial HLE coverage, AGC/PM4, general RDNA shaders,
+> general guest-rendered frames, CoreAudio, HID and the native JIT are the remaining implementation
+> phases. Nothing below claims those are complete.
 
 ## What "the whole engine" means here
 
@@ -65,13 +65,15 @@ printf '%s\n' '{"protocol_version":1,"session_id":"s","nonce":"n","game_root":"/
 `selftest` builds a tiny ELF in memory and runs it through the real runtime; it is expected to
 print `rax = 42`. `inspect` on the real GTA V image reports 14 program headers, 52 `DT_NEEDED`
 libraries, 55 SCE import libraries, 1,411 NID imports and its relocation table. `run` registers
-clean-room PS5 CRT/libc and pthread mutex lock/unlock handlers and gives every remaining import
-an explicit diagnostic trap by default: the real image enters guest code and stops at the first
-called unsupported import with its exact identity and arguments. The `__stack_chk_guard` data
-export points at a dedicated read-only guest page holding the 8-byte canary; it never aliases
-the image entry bytes. Traps are never counted as providers. `--strict-imports` restores the
-fail-fast unbound-import error, and `--execute <n>` sets the instruction budget. The runtime
-never installs a silent zero for a missing host implementation.
+clean-room PS5 CRT/libc, pthread mutex lock/unlock and pthread attribute init, detach-state and
+inheritsched handlers and gives every remaining import an explicit diagnostic trap by default:
+the real image enters guest code, calls `scePthreadAttrInit`, `scePthreadAttrSetdetachstate` and
+`scePthreadAttrSetinheritsched`, and stops at the next unsupported import (`4+h9EzwKF4I#A#B`,
+the public NID of `scePthreadAttrSetschedpolicy`) with its exact identity and arguments. The
+`__stack_chk_guard` data export points at a dedicated read-only guest page holding the 8-byte
+canary; it never aliases the image entry bytes. Traps are never counted as providers. `--strict-imports` restores the fail-fast unbound-import error, and
+`--execute <n>` sets the instruction budget. The runtime never installs a silent zero for a
+missing host implementation.
 
 ## Runtime contract
 
@@ -108,8 +110,8 @@ EOF will become a shutdown signal when the fd transport lands.
    threads and exception/unwind boundaries; keep the interpreter as the oracle.
 3. **HLE**: implement boot-critical `libkernel`/`libc`, then filesystem, time, sync, threads and
    service libraries in coverage order. Every export gets a contract test.
-4. **Graphics**: connect guest frames to the existing Metal presenter (add wgpu if needed), AGC/PM4
-   command processing, RDNA shader IR → SPIR-V/Metal, pipeline/resource caches.
+4. **Graphics**: extend guest frame delivery beyond Xbox `PresentX` into the Metal presenter, add
+   AGC/PM4 command processing, RDNA shader IR → SPIR-V/Metal, pipeline/resource caches.
 5. **Audio/input**: CoreAudio callback and DualSense/HID backends behind the existing traits.
 6. **Launcher switch**: make the unlock path launch the bundled engine, pass fds, verify
    image/module hashes, and make toolkit downloads data-only. Only then is the external toolkit

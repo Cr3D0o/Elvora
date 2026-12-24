@@ -387,6 +387,22 @@ impl ExportIndex {
         self.modules.is_empty()
     }
 
+    /// Resolves a named export in the image mapped at `image_base`, if that image publishes
+    /// it. Used for data exports of the title itself, whose module name is not known to the
+    /// runtime.
+    pub fn lookup_in_image(&self, image_base: u64, name: &str) -> Option<u64> {
+        for image in &self.modules {
+            if image.image_base != image_base {
+                continue;
+            }
+            let index = *image.by_name.get(name)?;
+            if let ExportTarget::Rva(rva) = &image.entries[index].target {
+                return image.image_base.checked_add(u64::from(*rva));
+            }
+        }
+        None
+    }
+
     /// Resolves a symbol, following forwarded exports through loaded images.
     pub fn lookup(&self, module: &str, symbol: SymbolRef<'_>) -> Lookup {
         let mut visited: Vec<String> = Vec::new();

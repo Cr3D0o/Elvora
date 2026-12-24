@@ -16,7 +16,8 @@ pub(crate) use arcane_platform::gpu::{
 use arcane_platform::memory_pressure::MemoryPressureEvent;
 use arcane_platform::memory_pressure::MemoryPressureMonitor;
 use arcane_platform::residency::{
-    Kept, KeptCache, ResidencyManager, ResidencyPolicy, ResidencyStats, IDLE_TIMEOUT,
+    commit_give_back_enabled, CommitRecovery, Kept, KeptCache, ResidencyManager, ResidencyPolicy,
+    ResidencyStats, IDLE_TIMEOUT,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -52,13 +53,278 @@ pub(crate) const ID3D12_COMMAND_QUEUE: [u8; 16] = [
     0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed,
 ];
 
+/// `ID3D12RootSignature`, the interface the title passes to device slot 16 when the PRIV
+/// root-signature helper calls `CreateRootSignature`.
+pub(crate) const ID3D12_ROOT_SIGNATURE: [u8; 16] = [
+    0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e, 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14,
+];
+
+/// `ID3D12PipelineState`, the interface slot 62 returns to `XboxBvhBuilder.dll`.
+pub(crate) const ID3D12_PIPELINE_STATE: [u8; 16] = [
+    0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c, 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45,
+];
+
+/// The canonical `ID3DBlob` table returned by the root-signature serializer and the PRIV
+/// expander: IUnknown followed by `GetBufferPointer` and `GetBufferSize`.
+pub(crate) const BLOB_SLOT_COUNT: usize = 5;
+pub(crate) const BLOB_METHODS: [&str; BLOB_SLOT_COUNT] = [
+    "D3D12BlobQueryInterface",
+    "D3D12BlobAddRef",
+    "D3D12BlobRelease",
+    "D3D12BlobGetBufferPointer",
+    "D3D12BlobGetBufferSize",
+];
+
+pub(crate) fn blob_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12BlobQueryInterface" => 3,
+        "D3D12BlobAddRef"
+        | "D3D12BlobRelease"
+        | "D3D12BlobGetBufferPointer"
+        | "D3D12BlobGetBufferSize" => 1,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_blob_method(function: &str) -> bool {
+    BLOB_METHODS.contains(&function)
+}
+
+/// The `ID3D12RootSignature` table: IUnknown, the four `ID3D12Object` methods, then
+/// `ID3D12DeviceChild::GetDevice`. The signature carries no methods of its own.
+pub(crate) const ROOT_SIGNATURE_SLOT_COUNT: usize = 24;
+pub(crate) const ROOT_SIGNATURE_METHODS: [&str; ROOT_SIGNATURE_SLOT_COUNT] = [
+    "D3D12RootSignatureQueryInterface",
+    "D3D12RootSignatureAddRef",
+    "D3D12RootSignatureRelease",
+    "D3D12RootSignatureGetPrivateData",
+    "D3D12RootSignatureSetPrivateData",
+    "D3D12RootSignatureSetPrivateDataInterface",
+    "D3D12RootSignatureSetName",
+    "D3D12RootSignatureGetDevice",
+    "D3D12RootSignatureSlot8",
+    "D3D12RootSignatureSlot9",
+    "D3D12RootSignatureSlot10",
+    "D3D12RootSignatureSlot11",
+    "D3D12RootSignatureSlot12",
+    "D3D12RootSignatureSlot13",
+    "D3D12RootSignatureSlot14",
+    "D3D12RootSignatureSlot15",
+    "D3D12RootSignatureSlot16",
+    "D3D12RootSignatureSlot17",
+    "D3D12RootSignatureSlot18",
+    "D3D12RootSignatureSlot19",
+    "D3D12RootSignatureSlot20",
+    "D3D12RootSignatureSlot21",
+    "D3D12RootSignatureSlot22",
+    "D3D12RootSignatureSlot23",
+];
+
+pub(crate) fn root_signature_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12RootSignatureQueryInterface" => 3,
+        "D3D12RootSignatureAddRef" | "D3D12RootSignatureRelease" => 1,
+        "D3D12RootSignatureGetPrivateData" | "D3D12RootSignatureSetPrivateData" => 4,
+        "D3D12RootSignatureSetPrivateDataInterface" | "D3D12RootSignatureGetDevice" => 3,
+        "D3D12RootSignatureSetName" => 2,
+        function if function.starts_with("D3D12RootSignatureSlot") => 8,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_root_signature_method(function: &str) -> bool {
+    ROOT_SIGNATURE_METHODS.contains(&function)
+}
+
+/// `ID3D12QueryHeap`, the interface device slot 39 creates for the title's job objects.
+pub(crate) const ID3D12_QUERY_HEAP: [u8; 16] = [
+    0xae, 0x58, 0x96, 0x0d, 0x45, 0xed, 0x9e, 0x46, 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4,
+];
+/// The console pageable variants PengVIn accepts alongside `ID3D12QueryHeap` (plain
+/// `ID3D12Pageable` and two console pageable interfaces).
+pub(crate) const ID3D12_PAGEABLE: [u8; 16] = [
+    0xfb, 0x58, 0xee, 0x63, 0x68, 0x12, 0x35, 0x48, 0x86, 0xda, 0xf0, 0x08, 0xce, 0x62, 0xf0, 0xd6,
+];
+pub(crate) const ID3D12_CONSOLE_PAGEABLE_1: [u8; 16] = [
+    0x4b, 0xb9, 0x5d, 0x90, 0x0c, 0xa0, 0x40, 0x41, 0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57,
+];
+pub(crate) const ID3D12_CONSOLE_PAGEABLE_2: [u8; 16] = [
+    0x8f, 0xc2, 0xfe, 0xc4, 0x66, 0x79, 0x95, 0x4e, 0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8,
+];
+
+/// The `ID3D12QueryHeap` table. The title only creates these objects as opaque job resources,
+/// so IUnknown, GetDevice and SetName are implemented and the remaining slots stay explicit
+/// refusals.
+pub(crate) const QUERY_HEAP_SLOT_COUNT: usize = 24;
+pub(crate) const QUERY_HEAP_METHODS: [&str; QUERY_HEAP_SLOT_COUNT] = [
+    "D3D12QueryHeapQueryInterface",
+    "D3D12QueryHeapAddRef",
+    "D3D12QueryHeapRelease",
+    "D3D12QueryHeapGetPrivateData",
+    "D3D12QueryHeapSetPrivateData",
+    "D3D12QueryHeapSetPrivateDataInterface",
+    "D3D12QueryHeapSetName",
+    "D3D12QueryHeapGetDevice",
+    "D3D12QueryHeapSlot8",
+    "D3D12QueryHeapSlot9",
+    "D3D12QueryHeapSlot10",
+    "D3D12QueryHeapSlot11",
+    "D3D12QueryHeapSlot12",
+    "D3D12QueryHeapSlot13",
+    "D3D12QueryHeapSlot14",
+    "D3D12QueryHeapSlot15",
+    "D3D12QueryHeapSlot16",
+    "D3D12QueryHeapSlot17",
+    "D3D12QueryHeapSlot18",
+    "D3D12QueryHeapSlot19",
+    "D3D12QueryHeapSlot20",
+    "D3D12QueryHeapSlot21",
+    "D3D12QueryHeapSlot22",
+    "D3D12QueryHeapSlot23",
+];
+
+pub(crate) fn query_heap_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12QueryHeapQueryInterface" => 3,
+        "D3D12QueryHeapAddRef" | "D3D12QueryHeapRelease" => 1,
+        "D3D12QueryHeapGetPrivateData" | "D3D12QueryHeapSetPrivateData" => 4,
+        "D3D12QueryHeapSetPrivateDataInterface" | "D3D12QueryHeapGetDevice" => 3,
+        "D3D12QueryHeapSetName" => 2,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_query_heap_method(function: &str) -> bool {
+    QUERY_HEAP_METHODS.contains(&function)
+}
+
+/// The `ID3D12PipelineState` table: IUnknown, the four `ID3D12Object` methods, `GetDevice`,
+/// and `GetCachedBlob`. The console compute pipeline is recorded from its descriptor; its
+/// shader bytecode is not lowered to Metal yet.
+pub(crate) const PIPELINE_STATE_SLOT_COUNT: usize = 24;
+pub(crate) const PIPELINE_STATE_METHODS: [&str; PIPELINE_STATE_SLOT_COUNT] = [
+    "D3D12PipelineStateQueryInterface",
+    "D3D12PipelineStateAddRef",
+    "D3D12PipelineStateRelease",
+    "D3D12PipelineStateGetPrivateData",
+    "D3D12PipelineStateSetPrivateData",
+    "D3D12PipelineStateSetPrivateDataInterface",
+    "D3D12PipelineStateSetName",
+    "D3D12PipelineStateGetDevice",
+    "D3D12PipelineStateGetCachedBlob",
+    "D3D12PipelineStateSlot9",
+    "D3D12PipelineStateSlot10",
+    "D3D12PipelineStateSlot11",
+    "D3D12PipelineStateSlot12",
+    "D3D12PipelineStateSlot13",
+    "D3D12PipelineStateSlot14",
+    "D3D12PipelineStateSlot15",
+    "D3D12PipelineStateSlot16",
+    "D3D12PipelineStateSlot17",
+    "D3D12PipelineStateSlot18",
+    "D3D12PipelineStateSlot19",
+    "D3D12PipelineStateSlot20",
+    "D3D12PipelineStateSlot21",
+    "D3D12PipelineStateSlot22",
+    "D3D12PipelineStateSlot23",
+];
+
+pub(crate) fn pipeline_state_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12PipelineStateQueryInterface" => 3,
+        "D3D12PipelineStateAddRef" | "D3D12PipelineStateRelease" => 1,
+        "D3D12PipelineStateGetPrivateData" | "D3D12PipelineStateSetPrivateData" => 4,
+        "D3D12PipelineStateSetPrivateDataInterface" | "D3D12PipelineStateGetDevice" => 3,
+        "D3D12PipelineStateSetName" | "D3D12PipelineStateGetCachedBlob" => 2,
+        function if function.starts_with("D3D12PipelineStateSlot") => 8,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_pipeline_state_method(function: &str) -> bool {
+    PIPELINE_STATE_METHODS.contains(&function)
+}
+
+/// `ID3D12CommandSignature`, returned by device slot 41 `CreateCommandSignature`.
+pub(crate) const ID3D12_COMMAND_SIGNATURE: [u8; 16] = [
+    0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1,
+];
+/// `ID3D12CommandSignature` derives from `ID3D12Pageable`, so its table is IUnknown, the four
+/// `ID3D12Object` methods and `ID3D12DeviceChild::GetDevice`.
+pub(crate) const COMMAND_SIGNATURE_SLOT_COUNT: usize = 8;
+pub(crate) const COMMAND_SIGNATURE_METHODS: [&str; COMMAND_SIGNATURE_SLOT_COUNT] = [
+    "D3D12CommandSignatureQueryInterface",
+    "D3D12CommandSignatureAddRef",
+    "D3D12CommandSignatureRelease",
+    "D3D12CommandSignatureGetPrivateData",
+    "D3D12CommandSignatureSetPrivateData",
+    "D3D12CommandSignatureSetPrivateDataInterface",
+    "D3D12CommandSignatureSetName",
+    "D3D12CommandSignatureGetDevice",
+];
+
+pub(crate) fn command_signature_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12CommandSignatureQueryInterface" => 3,
+        "D3D12CommandSignatureAddRef" | "D3D12CommandSignatureRelease" => 1,
+        "D3D12CommandSignatureGetPrivateData" | "D3D12CommandSignatureSetPrivateData" => 4,
+        "D3D12CommandSignatureSetPrivateDataInterface" | "D3D12CommandSignatureGetDevice" => 3,
+        "D3D12CommandSignatureSetName" => 2,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_command_signature_method(function: &str) -> bool {
+    COMMAND_SIGNATURE_METHODS.contains(&function)
+}
+
+/// Console `XGTextureComputer` object returned by `xg_xs.dll!XGCreateTextureComputer`.
+/// The observed vtable has eleven entries; slots 0 and 1 are `IUnknown`, slot 8 copies a
+/// linear subresource into the target resource, and slot 9 copies it back out.
+pub(crate) const XG_TEXTURE_COMPUTER_SLOT_COUNT: usize = 11;
+pub(crate) const XG_TEXTURE_COMPUTER_METHODS: [&str; XG_TEXTURE_COMPUTER_SLOT_COUNT] = [
+    "XGTextureComputerAddRef",
+    "XGTextureComputerRelease",
+    "XGTextureComputerGetResourceLayout",
+    "XGTextureComputerGetResourceSizeBytes",
+    "XGTextureComputerGetResourceBaseAlignmentBytes",
+    "XGTextureComputerGetMipLevelOffsetBytes",
+    "XGTextureComputerGetTexelElementOffsetBytes",
+    "XGTextureComputerGetTexelCoordinate",
+    "XGTextureComputerCopyIntoSubresource",
+    "XGTextureComputerCopyFromSubresource",
+    "XGTextureComputerGetResourceTiling",
+];
+
+pub(crate) fn is_texture_computer_method(function: &str) -> bool {
+    XG_TEXTURE_COMPUTER_METHODS.contains(&function)
+}
+
+pub(crate) fn texture_computer_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "XGTextureComputerAddRef"
+        | "XGTextureComputerRelease"
+        | "XGTextureComputerGetResourceSizeBytes"
+        | "XGTextureComputerGetResourceBaseAlignmentBytes" => 1,
+        "XGTextureComputerGetResourceLayout" => 2,
+        "XGTextureComputerGetMipLevelOffsetBytes" => 3,
+        "XGTextureComputerGetTexelElementOffsetBytes" | "XGTextureComputerGetTexelCoordinate" => 8,
+        "XGTextureComputerCopyIntoSubresource" => 7,
+        "XGTextureComputerCopyFromSubresource" => 8,
+        "XGTextureComputerGetResourceTiling" => 7,
+        _ => return None,
+    })
+}
+
 /// `ID3D12Fence`, the base fence interface GTA VI requests after device creation.
 pub(crate) const ID3D12_FENCE: [u8; 16] = [
     0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76,
 ];
 /// The base `ID3D12Fence` table has eleven entries: IUnknown, four object methods, then
-/// `GetCompletedValue`, `SetEventOnCompletion` and `Signal`.
-pub(crate) const FENCE_SLOT_COUNT: usize = 11;
+/// `GetCompletedValue`, `SetEventOnCompletion` and `Signal`. Console fence slot 12 returns a
+/// pointer to the CPU-visible cell that holds the completed value; the title polls that cell
+/// directly, so the base eleven entries are kept and slot 12 is named for that method.
+pub(crate) const FENCE_SLOT_COUNT: usize = 24;
 pub(crate) const FENCE_METHODS: [&str; FENCE_SLOT_COUNT] = [
     "D3D12FenceQueryInterface",
     "D3D12FenceAddRef",
@@ -71,6 +337,19 @@ pub(crate) const FENCE_METHODS: [&str; FENCE_SLOT_COUNT] = [
     "D3D12FenceGetCompletedValue",
     "D3D12FenceSetEventOnCompletion",
     "D3D12FenceSignal",
+    "D3D12FenceSlot11",
+    "D3D12FenceCompletedValueAddress",
+    "D3D12FenceSlot13",
+    "D3D12FenceSlot14",
+    "D3D12FenceSlot15",
+    "D3D12FenceSlot16",
+    "D3D12FenceSlot17",
+    "D3D12FenceSlot18",
+    "D3D12FenceSlot19",
+    "D3D12FenceSlot20",
+    "D3D12FenceSlot21",
+    "D3D12FenceSlot22",
+    "D3D12FenceSlot23",
 ];
 
 pub(crate) fn fence_argument_count(function: &str) -> Option<usize> {
@@ -82,6 +361,8 @@ pub(crate) fn fence_argument_count(function: &str) -> Option<usize> {
         "D3D12FenceSetName" | "D3D12FenceSignal" => 2,
         "D3D12FenceGetDevice" => 3,
         "D3D12FenceSetEventOnCompletion" => 3,
+        "D3D12FenceCompletedValueAddress" => 4,
+        function if function.starts_with("D3D12FenceSlot") => 8,
         _ => return None,
     })
 }
@@ -254,6 +535,27 @@ pub(crate) fn resource_state_is_valid(state: u32) -> bool {
     state & !RESOURCE_STATE_KNOWN_MASK == 0
 }
 
+/// Maps a published `D3D12_BARRIER_LAYOUT` value to the legacy state mask tracked for the
+/// resource record. Direct-queue and compute-queue variants map to their common equivalents.
+pub(crate) fn barrier_layout_to_state(layout: u32) -> Option<u32> {
+    Some(match layout {
+        0 => RESOURCE_STATE_COMMON,
+        1 | 6 | 19 | 21 | 25 | 27 => {
+            RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        }
+        2 => RESOURCE_STATE_RENDER_TARGET,
+        3 | 20 | 26 => RESOURCE_STATE_UNORDERED_ACCESS,
+        4 => RESOURCE_STATE_DEPTH_WRITE,
+        5 => RESOURCE_STATE_DEPTH_READ,
+        7 | 22 | 28 => RESOURCE_STATE_COPY_SOURCE,
+        8 | 23 | 29 => RESOURCE_STATE_COPY_DEST,
+        9 => RESOURCE_STATE_RESOLVE_SOURCE,
+        10 => RESOURCE_STATE_RESOLVE_DEST,
+        11 => RESOURCE_STATE_SHADING_RATE_SOURCE,
+        _ => return None,
+    })
+}
+
 /// Buffers cannot be render targets, depth targets or resolve targets.
 pub(crate) fn buffer_state_is_valid(state: u32) -> bool {
     resource_state_is_valid(state)
@@ -356,7 +658,7 @@ impl ResourceBarrier {
 
 /// One validated command-list operation that can execute on the Metal queue. Commands that
 /// need an unmodeled pipeline or descriptor binding stay in the unsupported diagnostic list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum CommandOp {
     Barrier(ResourceBarrier),
     CopyBufferRegion {
@@ -370,6 +672,28 @@ pub(crate) enum CommandOp {
         destination: u64,
         source: u64,
     },
+    /// Full-view `ClearRenderTargetView`: the live render-target resource and its RGBA clear
+    /// colour. It executes as a real Metal render pass that clears the target texture.
+    ClearRenderTargetView {
+        resource: u64,
+        color: [f32; 4],
+    },
+    /// Bottom-of-pipe 32/64-bit GPU value write performed when the list executes. `flags` 1
+    /// stores the GPU timestamp and 2 the system timestamp instead of `value`.
+    WriteValue {
+        address: u64,
+        value: u64,
+        bytes: u8,
+        flags: u32,
+    },
+    /// GPU-side wait on a guest memory value (`D3D12_COMPARISON_FUNC` 1..=8).
+    WaitValue {
+        address: u64,
+        bytes: u8,
+        comparison: u32,
+        reference: u64,
+        mask: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -382,7 +706,7 @@ struct GpuRange {
 /// The canonical `ID3D12CommandAllocator` table. The inherited object methods use the
 /// DirectX-Headers order: `GetPrivateData`, `SetPrivateData`, `SetPrivateDataInterface`,
 /// `SetName`, then `GetDevice` and `Reset`.
-pub(crate) const ALLOCATOR_SLOT_COUNT: usize = 9;
+pub(crate) const ALLOCATOR_SLOT_COUNT: usize = 16;
 pub(crate) const ALLOCATOR_METHODS: [&str; ALLOCATOR_SLOT_COUNT] = [
     "D3D12CommandAllocatorQueryInterface",
     "D3D12CommandAllocatorAddRef",
@@ -393,6 +717,15 @@ pub(crate) const ALLOCATOR_METHODS: [&str; ALLOCATOR_SLOT_COUNT] = [
     "D3D12CommandAllocatorSetName",
     "D3D12CommandAllocatorGetDevice",
     "D3D12CommandAllocatorReset",
+    // Console allocator slot 9 is the memory callback registration; the remaining table
+    // entries are filled with explicit refusal methods so no vtable slot is a null pointer.
+    "D3D12CommandAllocatorMemoryCallback",
+    "D3D12CommandAllocatorSlot10",
+    "D3D12CommandAllocatorSlot11",
+    "D3D12CommandAllocatorSlot12",
+    "D3D12CommandAllocatorSlot13",
+    "D3D12CommandAllocatorSlot14",
+    "D3D12CommandAllocatorSlot15",
 ];
 
 pub(crate) fn allocator_argument_count(function: &str) -> Option<usize> {
@@ -405,6 +738,13 @@ pub(crate) fn allocator_argument_count(function: &str) -> Option<usize> {
         "D3D12CommandAllocatorSetPrivateDataInterface" => 3,
         "D3D12CommandAllocatorSetName" => 2,
         "D3D12CommandAllocatorGetDevice" => 3,
+        "D3D12CommandAllocatorMemoryCallback" => 3,
+        "D3D12CommandAllocatorSlot10"
+        | "D3D12CommandAllocatorSlot11"
+        | "D3D12CommandAllocatorSlot12"
+        | "D3D12CommandAllocatorSlot13"
+        | "D3D12CommandAllocatorSlot14"
+        | "D3D12CommandAllocatorSlot15" => 8,
         _ => return None,
     })
 }
@@ -413,10 +753,15 @@ pub(crate) fn is_allocator_method(function: &str) -> bool {
     ALLOCATOR_METHODS.contains(&function)
 }
 
-/// The console command-list table observed in the title. It has at least the two ignored calls
-/// at 131 and 132, so the guest vtable must have 133 entries. Only methods whose meaning is
-/// evidenced are named; every other slot is an explicit unsupported result.
-pub(crate) const COMMAND_LIST_SLOT_COUNT: usize = 133;
+/// The console command-list table observed in the title. Slots 0..59 follow the desktop
+/// `ID3D12GraphicsCommandList` order; the console inserts two extra methods before
+/// `ExecuteIndirect`, so every desktop slot from 59 on is two higher (clean-room reference:
+/// `winmac-gpu/src/list.rs` `newer_slot` and `NEWER_METHODS`). The observed frame list calls
+/// slots 20..52 for render state, 52 for render-target clears, 70..75 for GPU value writes and
+/// waits, 126 for shading rate, 142 for the sample mask and 146 for enhanced barrier groups.
+/// Only methods whose meaning is evidenced are named; every other slot is an explicit
+/// unsupported result.
+pub(crate) const COMMAND_LIST_SLOT_COUNT: usize = 160;
 pub(crate) const COMMAND_LIST_METHODS: [&str; COMMAND_LIST_SLOT_COUNT] = {
     let mut methods = ["D3D12CommandListUnsupported"; COMMAND_LIST_SLOT_COUNT];
     methods[0] = "D3D12CommandListQueryInterface";
@@ -435,9 +780,60 @@ pub(crate) const COMMAND_LIST_METHODS: [&str; COMMAND_LIST_SLOT_COUNT] = {
     methods[11] = "D3D12CommandListClearState";
     methods[15] = "D3D12CommandListCopyBufferRegion";
     methods[17] = "D3D12CommandListCopyResource";
+    methods[20] = "D3D12CommandListIASetPrimitiveTopology";
+    methods[21] = "D3D12CommandListRSSetViewports";
+    methods[22] = "D3D12CommandListRSSetScissorRects";
+    methods[23] = "D3D12CommandListOMSetBlendFactor";
+    methods[24] = "D3D12CommandListOMSetStencilRef";
+    methods[25] = "D3D12CommandListSetPipelineState";
     methods[26] = "D3D12CommandListResourceBarrier";
-    methods[131] = "D3D12CommandListSlot131";
-    methods[132] = "D3D12CommandListSlot132";
+    methods[32] = "D3D12CommandListSetDescriptorHeaps";
+    methods[34] = "D3D12CommandListSetGraphicsRootSignature";
+    methods[36] = "D3D12CommandListSetGraphicsRootDescriptorTable";
+    methods[47] = "D3D12CommandListIASetIndexBuffer";
+    methods[48] = "D3D12CommandListIASetVertexBuffers";
+    methods[50] = "D3D12CommandListOMSetRenderTargets";
+    methods[52] = "D3D12CommandListClearRenderTargetView";
+    // Console GPU-side value writes and waits (newer console slots 0x460..0x4b0). The writes
+    // run at the bottom of the pipe when the list executes; a list waits on a value another
+    // queue's list writes at its end.
+    methods[70] = "D3D12CommandListDepthBounds";
+    methods[71] = "D3D12CommandListWrite32BitValueBottomOfPipeX";
+    methods[72] = "D3D12CommandListWrite64BitValueBottomOfPipeX";
+    methods[74] = "D3D12CommandListWait64BitValueX";
+    methods[75] = "D3D12CommandListDepthOrder";
+    methods[126] = "D3D12CommandListShadingRate";
+    methods[131] = "D3D12CommandListSyncTop";
+    methods[132] = "D3D12CommandListSyncBottom";
+    methods[133] = "D3D12CommandListSlot133";
+    methods[134] = "D3D12CommandListSlot134";
+    methods[135] = "D3D12CommandListSlot135";
+    methods[136] = "D3D12CommandListSlot136";
+    methods[137] = "D3D12CommandListSlot137";
+    methods[138] = "D3D12CommandListSlot138";
+    // Console ResetX takes (this, allocator, initial pipeline state, flags); observed after
+    // the title's first command-list passes.
+    methods[139] = "D3D12CommandListResetX";
+    methods[140] = "D3D12CommandListSlot140";
+    methods[141] = "D3D12CommandListSlot141";
+    methods[142] = "D3D12CommandListOMSetSampleMaskX";
+    methods[143] = "D3D12CommandListSlot143";
+    methods[144] = "D3D12CommandListSlot144";
+    methods[145] = "D3D12CommandListSlot145";
+    methods[146] = "D3D12CommandListBarrierGroups";
+    methods[147] = "D3D12CommandListSlot147";
+    methods[148] = "D3D12CommandListSlot148";
+    methods[149] = "D3D12CommandListSlot149";
+    methods[150] = "D3D12CommandListSlot150";
+    methods[151] = "D3D12CommandListSlot151";
+    methods[152] = "D3D12CommandListSlot152";
+    methods[153] = "D3D12CommandListSlot153";
+    methods[154] = "D3D12CommandListSlot154";
+    methods[155] = "D3D12CommandListSlot155";
+    methods[156] = "D3D12CommandListSlot156";
+    methods[157] = "D3D12CommandListSlot157";
+    methods[158] = "D3D12CommandListSlot158";
+    methods[159] = "D3D12CommandListSlot159";
     methods
 };
 
@@ -451,15 +847,36 @@ pub(crate) fn command_list_argument_count(function: &str) -> Option<usize> {
         | "D3D12CommandListClearState" => 1,
         "D3D12CommandListCopyResource" | "D3D12CommandListResourceBarrier" => 3,
         "D3D12CommandListCopyBufferRegion" => 6,
+        "D3D12CommandListIASetPrimitiveTopology"
+        | "D3D12CommandListOMSetBlendFactor"
+        | "D3D12CommandListOMSetStencilRef"
+        | "D3D12CommandListSetPipelineState"
+        | "D3D12CommandListSetGraphicsRootSignature"
+        | "D3D12CommandListIASetIndexBuffer"
+        | "D3D12CommandListShadingRate"
+        | "D3D12CommandListOMSetSampleMaskX" => 2,
+        "D3D12CommandListRSSetViewports"
+        | "D3D12CommandListRSSetScissorRects"
+        | "D3D12CommandListSetDescriptorHeaps"
+        | "D3D12CommandListSetGraphicsRootDescriptorTable"
+        | "D3D12CommandListDepthBounds"
+        | "D3D12CommandListDepthOrder"
+        | "D3D12CommandListBarrierGroups" => 3,
+        "D3D12CommandListIASetVertexBuffers" => 4,
+        "D3D12CommandListOMSetRenderTargets"
+        | "D3D12CommandListClearRenderTargetView"
+        | "D3D12CommandListWrite32BitValueBottomOfPipeX"
+        | "D3D12CommandListWrite64BitValueBottomOfPipeX"
+        | "D3D12CommandListWait64BitValueX"
+        | "D3D12CommandListSyncTop"
+        | "D3D12CommandListSyncBottom" => 5,
         "D3D12CommandListGetPrivateData" | "D3D12CommandListSetPrivateData" => 4,
         "D3D12CommandListSetPrivateDataInterface" => 3,
         "D3D12CommandListSetName" => 2,
         "D3D12CommandListGetDevice" => 3,
         "D3D12CommandListReset" => 3,
-        // The two observed console extensions receive five integer/stack positions. Retaining all
-        // eight Win64 positions makes the refusal diagnostic and prevents a later signature from
-        // shifting arguments; no output is written.
-        "D3D12CommandListSlot131" | "D3D12CommandListSlot132" => 8,
+        "D3D12CommandListResetX" => 4,
+        function if function.starts_with("D3D12CommandListSlot") => 8,
         "D3D12CommandListUnsupported" => 8,
         _ => return None,
     })
@@ -557,7 +974,7 @@ impl QueueDesc {
 
 /// The resource object table. The desktop `ID3D12Resource` table has fifteen entries through
 /// `GetHeapProperties`; the console object keeps the same prefix.
-pub(crate) const RESOURCE_SLOT_COUNT: usize = 15;
+pub(crate) const RESOURCE_SLOT_COUNT: usize = 32;
 pub(crate) const RESOURCE_METHODS: [&str; RESOURCE_SLOT_COUNT] = [
     "D3D12ResourceQueryInterface",
     "D3D12ResourceAddRef",
@@ -574,6 +991,23 @@ pub(crate) const RESOURCE_METHODS: [&str; RESOURCE_SLOT_COUNT] = [
     "D3D12ResourceWriteToSubresource",
     "D3D12ResourceReadFromSubresource",
     "D3D12ResourceGetHeapProperties",
+    "D3D12ResourceSlot15",
+    "D3D12ResourceSlot16",
+    "D3D12ResourceSlot17",
+    "D3D12ResourceSlot18",
+    "D3D12ResourceSlot19",
+    "D3D12ResourceSlot20",
+    "D3D12ResourceSlot21",
+    "D3D12ResourceSlot22",
+    "D3D12ResourceSlot23",
+    "D3D12ResourceSlot24",
+    "D3D12ResourceSlot25",
+    "D3D12ResourceSlot26",
+    "D3D12ResourceSlot27",
+    "D3D12ResourceSlot28",
+    "D3D12ResourceSlot29",
+    "D3D12ResourceSlot30",
+    "D3D12ResourceSlot31",
 ];
 
 pub(crate) fn resource_argument_count(function: &str) -> Option<usize> {
@@ -587,12 +1021,68 @@ pub(crate) fn resource_argument_count(function: &str) -> Option<usize> {
         "D3D12ResourceWriteToSubresource" | "D3D12ResourceReadFromSubresource" => 6,
         "D3D12ResourceGetHeapProperties" => 3,
         "D3D12ResourceUnsupported" => 8,
+        function if function.starts_with("D3D12ResourceSlot") => 8,
         _ => return None,
     })
 }
 
 pub(crate) fn is_resource_method(function: &str) -> bool {
     RESOURCE_METHODS.contains(&function)
+}
+
+/// `ID3D12DescriptorHeap` (`8efb471d-616c-4f49-90f7-127bb763fa51`).
+pub(crate) const ID3D12_DESCRIPTOR_HEAP: [u8; 16] = [
+    0x1d, 0x47, 0xfb, 0x8e, 0x6c, 0x61, 0x49, 0x4f, 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51,
+];
+/// The `ID3D12DescriptorHeap` table: IUnknown, object private data/name, GetDevice, GetDesc and
+/// the two start-handle getters. On the console the handle getters return the 8-byte handle in
+/// RAX directly instead of through a desktop hidden return buffer.
+pub(crate) const DESCRIPTOR_HEAP_SLOT_COUNT: usize = 24;
+pub(crate) const DESCRIPTOR_HEAP_METHODS: [&str; DESCRIPTOR_HEAP_SLOT_COUNT] = [
+    "D3D12DescriptorHeapQueryInterface",
+    "D3D12DescriptorHeapAddRef",
+    "D3D12DescriptorHeapRelease",
+    "D3D12DescriptorHeapGetPrivateData",
+    "D3D12DescriptorHeapSetPrivateData",
+    "D3D12DescriptorHeapSetPrivateDataInterface",
+    "D3D12DescriptorHeapSetName",
+    "D3D12DescriptorHeapGetDevice",
+    "D3D12DescriptorHeapGetDesc",
+    "D3D12DescriptorHeapGetCPUDescriptorHandleForHeapStart",
+    "D3D12DescriptorHeapGetGPUDescriptorHandleForHeapStart",
+    "D3D12DescriptorHeapSlot11",
+    "D3D12DescriptorHeapSlot12",
+    "D3D12DescriptorHeapSlot13",
+    "D3D12DescriptorHeapSlot14",
+    "D3D12DescriptorHeapSlot15",
+    "D3D12DescriptorHeapSlot16",
+    "D3D12DescriptorHeapSlot17",
+    "D3D12DescriptorHeapSlot18",
+    "D3D12DescriptorHeapSlot19",
+    "D3D12DescriptorHeapSlot20",
+    "D3D12DescriptorHeapSlot21",
+    "D3D12DescriptorHeapSlot22",
+    "D3D12DescriptorHeapSlot23",
+];
+
+pub(crate) fn descriptor_heap_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12DescriptorHeapQueryInterface" => 3,
+        "D3D12DescriptorHeapAddRef"
+        | "D3D12DescriptorHeapRelease"
+        | "D3D12DescriptorHeapGetCPUDescriptorHandleForHeapStart"
+        | "D3D12DescriptorHeapGetGPUDescriptorHandleForHeapStart" => 1,
+        "D3D12DescriptorHeapGetPrivateData" | "D3D12DescriptorHeapSetPrivateData" => 4,
+        "D3D12DescriptorHeapSetPrivateDataInterface" => 3,
+        "D3D12DescriptorHeapSetName" | "D3D12DescriptorHeapGetDesc" => 2,
+        "D3D12DescriptorHeapGetDevice" => 3,
+        function if function.starts_with("D3D12DescriptorHeapSlot") => 8,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_descriptor_heap_method(function: &str) -> bool {
+    DESCRIPTOR_HEAP_METHODS.contains(&function)
 }
 
 pub(crate) const RESOURCE_DESC_BYTES: usize = 56;
@@ -710,6 +1200,60 @@ impl ResourceDesc {
         Ok(())
     }
 
+    /// Console whole-tile size for a 2D render target (`SW_64KB_D`, 64 KiB tiles). The tile
+    /// pixel shape depends on the texel size: 1 BPP 256x256, 2 BPP 256x128, 4 BPP 128x128,
+    /// 8 BPP 128x64 and 16 BPP 64x64. Only single-sample, single-mip, single-slice
+    /// uncompressed render targets use the tiled footprint here.
+    pub(crate) fn console_render_target_size(self) -> Option<u64> {
+        if self.dimension != 3
+            || self.width == 0
+            || self.height == 0
+            || self.depth_or_array != 1
+            || self.mip_levels != 1
+            || self.sample_count != 1
+            || self.flags & (RESOURCE_FLAG_ALLOW_RENDER_TARGET | RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                == 0
+        {
+            return None;
+        }
+        let (block_bytes, block_width, block_height) = format_blocks(self.format)?;
+        if block_width != 1 || block_height != 1 {
+            return None;
+        }
+        let (tile_width, tile_height): (u64, u64) = match block_bytes {
+            1 => (256, 256),
+            2 => (256, 128),
+            4 => (128, 128),
+            8 => (128, 64),
+            16 => (64, 64),
+            _ => return None,
+        };
+        let tiles = self.width.div_ceil(tile_width) * u64::from(self.height).div_ceil(tile_height);
+        tiles.checked_mul(64 * 1024)
+    }
+
+    /// Conservative footprint for allocation queries over a format the Metal path does not
+    /// map. The console still returns a non-zero aligned size for every valid resource
+    /// description, so an unknown format falls back to four bytes per texel per slice, sample
+    /// and mip instead of failing the query.
+    pub(crate) fn fallback_allocation_bytes(self) -> u64 {
+        if self.is_buffer() {
+            return self.width;
+        }
+        let texels = self
+            .width
+            .max(1)
+            .saturating_mul(u64::from(self.height.max(1)));
+        let slices = u64::from(self.depth_or_array.max(1));
+        let samples = u64::from(self.sample_count.max(1));
+        let mips = u64::from(self.mip_levels.max(1));
+        texels
+            .saturating_mul(slices)
+            .saturating_mul(samples)
+            .saturating_mul(mips)
+            .saturating_mul(4)
+    }
+
     /// Approximate native footprint for diagnostics and bounded-accounting. The actual Metal
     /// buffer length is read back from Metal; this estimate covers textures, which have no
     /// public `length` accessor.
@@ -802,6 +1346,13 @@ pub(crate) struct ResourceRecord {
     pub desc: ResourceDesc,
     pub heap: HeapProperties,
     pub mapped: Option<u64>,
+    /// Guest GPU virtual address of a placed resource. Its native storage aliases the guest
+    /// mapping at this address, so it must never enter the committed-resource reuse cache.
+    pub placed_va: Option<u64>,
+    /// Byte offset of the resource data inside the native Metal buffer. Zero for ordinary
+    /// buffers; a tightly placed buffer that shares a host-page-aligned no-copy cover stores
+    /// its offset from that page boundary here.
+    pub buffer_offset: u64,
     pub native: NativeResource,
     pub bytes: u64,
     /// Guest-visible `D3D12_RESOURCE_STATES` mask tracked through resource barriers.
@@ -868,6 +1419,184 @@ pub(crate) struct FenceRecord {
     pub refs: u32,
     pub flags: u32,
     pub native: Arc<MetalFence>,
+    /// Guest address of the 8-byte completed-value cell that console fence slot 12 returns.
+    pub value_cell: u64,
+}
+
+/// One guest-visible `ID3D12DescriptorHeap`. Its CPU/GPU handles name the descriptor memory,
+/// which is either title memory supplied through `__XMemAllocationHooks__` or a guest heap block.
+pub(crate) struct DescriptorHeapRecord {
+    pub refs: u32,
+    pub heap_type: u32,
+    pub num_descriptors: u32,
+    pub flags: u32,
+    pub node_mask: u32,
+    pub cpu_handle: u64,
+    pub gpu_handle: u64,
+    /// Guest heap block owned by the runtime, released with the heap. Title-supplied memory is
+    /// never freed here because the title owns its lifetime.
+    pub owned_memory: Option<u64>,
+}
+
+/// One guest-visible `ID3DBlob`. The buffer lives in the same guest page as the object header
+/// and vtable, so a released blob reuses its fixed-size page.
+pub(crate) struct BlobRecord {
+    pub refs: u32,
+    pub buffer: u64,
+    pub size: u64,
+}
+
+/// One guest-visible `ID3D12RootSignature`. The descriptor's serialized blob is not lowered
+/// until draw/PSO translation needs its layout, but the COM object is real and reference
+/// counted so the title's root-signature cache can retain and release it.
+pub(crate) struct RootSignatureRecord {
+    pub refs: u32,
+}
+
+/// One guest-visible `ID3D12QueryHeap`. The title's job objects create these as opaque COM
+/// children paired with a readback buffer; query recording itself stays in the command stream.
+pub(crate) struct QueryHeapRecord {
+    pub refs: u32,
+}
+
+/// One guest-visible `ID3D12CommandSignature`. Its layout is validated and recorded so the
+/// console object has a real COM lifetime; indirect command execution is not lowered to Metal.
+pub(crate) struct CommandSignatureRecord {
+    pub refs: u32,
+    pub root_signature: u64,
+}
+
+/// One mip level of the linear layout used by a guest texture computer. Rows are tightly
+/// packed and each depth slice is stored contiguously.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextureComputerLevel {
+    pub offset: u64,
+    pub row_bytes: u64,
+    pub row_pitch: u64,
+    pub rows: u64,
+    pub depth: u64,
+}
+
+/// One guest-visible `XGTextureComputer`. The layout is derived from the resource
+/// description so size, offset and copy methods agree with one another. It is a CPU-side
+/// linear layout only; it does not claim a swizzled GPU layout.
+#[derive(Clone, Debug)]
+pub(crate) struct TextureComputerRecord {
+    pub desc: ResourceDesc,
+    pub refs: u32,
+    pub mip_count: u32,
+    pub slice_count: u32,
+    pub slice_stride: u64,
+    pub size_bytes: u64,
+    pub alignment: u64,
+    pub levels: Vec<TextureComputerLevel>,
+}
+
+impl TextureComputerRecord {
+    pub(crate) fn from_desc(desc: ResourceDesc) -> Self {
+        let (block_bytes, block_width, block_height) =
+            format_blocks(desc.format).unwrap_or((4, 1, 1));
+        let mip_count = u32::from(desc.mip_levels.max(1));
+        let is_volume = desc.dimension == 4;
+        let slice_count = if is_volume {
+            1
+        } else {
+            u32::from(desc.depth_or_array.max(1))
+        };
+        let mut width = desc.width.max(1);
+        let mut height = u64::from(desc.height.max(1));
+        let mut depth = if is_volume {
+            u64::from(desc.depth_or_array.max(1))
+        } else {
+            1
+        };
+        let mut levels = Vec::with_capacity(mip_count as usize);
+        let mut offset = 0_u64;
+        for _ in 0..mip_count {
+            let blocks_x = width.div_ceil(block_width).max(1);
+            let blocks_y = height.div_ceil(block_height).max(1);
+            let row_bytes = blocks_x.saturating_mul(block_bytes);
+            let rows = blocks_y;
+            let level_bytes = row_bytes.saturating_mul(rows).saturating_mul(depth);
+            levels.push(TextureComputerLevel {
+                offset,
+                row_bytes,
+                row_pitch: row_bytes,
+                rows,
+                depth,
+            });
+            offset = offset.saturating_add(level_bytes);
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+            depth = (depth / 2).max(1);
+        }
+        let slice_stride = offset;
+        Self {
+            desc,
+            refs: 1,
+            mip_count,
+            slice_count,
+            slice_stride,
+            size_bytes: slice_stride.saturating_mul(u64::from(slice_count)),
+            alignment: if desc.alignment != 0 {
+                desc.alignment
+            } else {
+                4096
+            },
+            levels,
+        }
+    }
+
+    pub(crate) fn level(&self, mip: u32) -> Option<&TextureComputerLevel> {
+        self.levels.get(usize::try_from(mip).ok()?)
+    }
+
+    pub(crate) fn destination_offset(&self, subresource: u32, mip: u32) -> Option<u64> {
+        let slice = subresource / self.mip_count.max(1);
+        if slice >= self.slice_count {
+            return None;
+        }
+        Some(
+            u64::from(slice)
+                .saturating_mul(self.slice_stride)
+                .saturating_add(self.level(mip)?.offset),
+        )
+    }
+}
+
+/// One shader stage of a pipeline state: the console subobject stage number (6 is compute,
+/// 1..=5 and 23/24 are graphics stages), the guest bytecode pointer, its size and the first
+/// four bytecode bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineShaderStage {
+    pub stage: u32,
+    pub code: u64,
+    pub size: u64,
+    pub magic: [u8; 4],
+}
+
+/// One guest-visible `ID3D12PipelineState`-shaped object. Slot 62 records one compute stage;
+/// device slot 86 (`CreatePipelineState`) parses the pipeline stream and records every shader
+/// stage it names. Device slot 86 also decodes the native GFX10 stages (`XBCH`/`FSSM`) that
+/// each stage container carries and keeps them in `native`. The shader code is still not
+/// translated to Metal, so this is not yet a working GPU pipeline; the stage list and the
+/// decoded native program are the input a later lowering needs.
+#[allow(dead_code)]
+pub(crate) struct PipelineStateRecord {
+    pub refs: u32,
+    pub root_signature: u64,
+    pub shader_pointer: u64,
+    pub shader_size: u64,
+    pub shader_magic: [u8; 4],
+    pub node_mask: u32,
+    pub flags: u32,
+    /// Shader stages named by the pipeline description.
+    pub stages: Vec<PipelineShaderStage>,
+    /// True for a compute pipeline (a compute stage and no graphics stages).
+    pub compute: bool,
+    /// Decoded native GFX10 stages shared with every pipeline state that carries the same
+    /// program bytes. None when a stage container has no native program or failed to decode.
+    pub native: Option<Arc<crate::native_shader::NativeProgram>>,
 }
 
 /// One guest-visible `ID3D12CommandAllocator`. The guest object is backed by a bounded guest
@@ -896,6 +1625,119 @@ pub(crate) struct RecordedCommand {
     pub arguments: Vec<u64>,
 }
 
+/// One `D3D12_VIEWPORT` recorded by `RSSetViewports` (24 bytes on x64).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ViewportRecord {
+    pub top_left_x: f32,
+    pub top_left_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+/// One `D3D12_RECT` scissor rectangle (16 bytes on x64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScissorRectRecord {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// One `D3D12_INDEX_BUFFER_VIEW` (16 bytes on x64). `format` is the DXGI format: 42 is
+/// `R32_UINT` and 57 is `R16_UINT`, the two D3D12 index formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexBufferViewRecord {
+    pub buffer_location: u64,
+    pub size_bytes: u32,
+    pub format: u32,
+}
+
+/// One `D3D12_VERTEX_BUFFER_VIEW` (16 bytes on x64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VertexBufferViewRecord {
+    pub buffer_location: u64,
+    pub size_bytes: u32,
+    pub stride_in_bytes: u32,
+}
+
+/// Render state recorded on an open console command list by the observed setters. Every setter
+/// validates its input before it changes this state, `Reset` and `ClearState` clear it, and a
+/// later draw or dispatch lowering reads it. No field here creates GPU work on its own.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommandListState {
+    pub topology: Option<u32>,
+    pub viewports: Vec<ViewportRecord>,
+    pub scissor_rects: Vec<ScissorRectRecord>,
+    pub blend_factor: [f32; 4],
+    pub stencil_ref: u32,
+    pub sample_mask: u64,
+    pub depth_order: Option<(u64, u64)>,
+    pub shading_rate: Option<u32>,
+    pub pipeline_state: u64,
+    pub descriptor_heaps: Vec<u64>,
+    pub graphics_root_signature: u64,
+    pub root_tables: Vec<(u32, u64)>,
+    pub index_buffer: Option<IndexBufferViewRecord>,
+    pub vertex_buffers: Vec<(u32, VertexBufferViewRecord)>,
+    pub render_targets: Vec<u64>,
+    pub depth_target: u64,
+}
+
+impl Default for CommandListState {
+    fn default() -> Self {
+        Self {
+            topology: None,
+            viewports: Vec::new(),
+            scissor_rects: Vec::new(),
+            blend_factor: [1.0, 1.0, 1.0, 1.0],
+            stencil_ref: 0,
+            sample_mask: u64::MAX,
+            depth_order: None,
+            shading_rate: None,
+            pipeline_state: 0,
+            descriptor_heaps: Vec::new(),
+            graphics_root_signature: 0,
+            root_tables: Vec::new(),
+            index_buffer: None,
+            vertex_buffers: Vec::new(),
+            render_targets: Vec::new(),
+            depth_target: 0,
+        }
+    }
+}
+
+impl CommandListState {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn set_root_table(&mut self, root_index: u32, handle: u64) {
+        if let Some(entry) = self
+            .root_tables
+            .iter_mut()
+            .find(|(index, _)| *index == root_index)
+        {
+            entry.1 = handle;
+        } else {
+            self.root_tables.push((root_index, handle));
+        }
+    }
+
+    pub(crate) fn set_vertex_buffer(&mut self, slot: u32, view: VertexBufferViewRecord) {
+        if let Some(entry) = self
+            .vertex_buffers
+            .iter_mut()
+            .find(|(index, _)| *index == slot)
+        {
+            entry.1 = view;
+        } else {
+            self.vertex_buffers.push((slot, view));
+        }
+    }
+}
+
 /// One guest-visible console command list. Its allocator association is a live guest handle and
 /// a reference on the allocator record; the list never owns a second Metal device or queue.
 pub(crate) struct CommandListRecord {
@@ -910,6 +1752,8 @@ pub(crate) struct CommandListRecord {
     /// Validated operations that execute in order when the list is submitted.
     pub operations: Vec<CommandOp>,
     pub dropped_commands: u64,
+    /// Validated render state set by the observed command-list setters.
+    pub state: CommandListState,
 }
 
 /// The observed console command-list descriptor is sixteen bytes. The call site proves type at
@@ -977,15 +1821,17 @@ pub(crate) fn format_blocks(format: u32) -> Option<(u64, u64, u64)> {
     Some(match format {
         // One texel per block.
         2..=4 => (16, 1, 1),
-        10 | 11 | 16 | 17 => (8, 1, 1),
-        24 | 25 | 28 | 29 | 30 | 31 | 41 | 42 | 43 | 87 | 91 => (4, 1, 1),
-        49 | 50 | 54 | 55 | 56 => (2, 1, 1),
-        61 | 62 => (1, 1, 1),
-        // Depth formats.
-        40 | 45 => (4, 1, 1),
-        // BC formats are four-by-four blocks.
-        71 | 72 | 74 | 75 | 77 | 78 | 80 | 81 | 83 | 84 => (8, 4, 4),
-        95 | 96 | 98 | 99 => (16, 4, 4),
+        10..=14 | 16..=22 => (8, 1, 1),
+        24..=26 | 28..=31 | 34..=38 | 41..=43 | 87 | 91 => (4, 1, 1),
+        49..=52 | 54..=58 | 85 | 86 => (2, 1, 1),
+        61..=65 => (1, 1, 1),
+        // 96-bit colour formats (12 bytes per texel).
+        6..=8 => (12, 1, 1),
+        // Depth formats: D32_FLOAT and D24_UNORM_S8_UINT are four bytes per texel.
+        40 | 44..=47 => (4, 1, 1),
+        // BC formats are four-by-four blocks, including their typeless variants.
+        70..=72 | 79..=81 => (8, 4, 4),
+        73..=78 | 82..=84 | 95..=99 => (16, 4, 4),
         _ => return None,
     })
 }
@@ -996,15 +1842,60 @@ pub(crate) const RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
 pub(crate) const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
 pub(crate) const RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
 pub(crate) const RESOURCE_FLAGS_KNOWN_MASK: u32 = 0x7;
+/// Xbox resource flags above the PC bits. They request a buffer usage preference and do not
+/// change the backing memory.
+pub(crate) const RESOURCE_FLAG_XBOX_PREFER_INDEX_BUFFER: u32 = 0x1_0000;
+pub(crate) const RESOURCE_FLAG_XBOX_PREFER_INDIRECT_BUFFER: u32 = 0x2_0000;
+pub(crate) const RESOURCE_FLAG_XBOX_PREFER_PREDICATION_BUFFER: u32 = 0x4_0000;
+pub(crate) const RESOURCE_FLAG_XBOX_PREFER_STREAM_OUTPUT: u32 = 0x8_0000;
+pub(crate) const RESOURCE_FLAGS_PLACED_BUFFER_KNOWN_MASK: u32 = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    | RESOURCE_FLAG_XBOX_PREFER_INDEX_BUFFER
+    | RESOURCE_FLAG_XBOX_PREFER_INDIRECT_BUFFER
+    | RESOURCE_FLAG_XBOX_PREFER_PREDICATION_BUFFER
+    | RESOURCE_FLAG_XBOX_PREFER_STREAM_OUTPUT;
 
-/// Colour formats that Metal can use as a render-target attachment and that the presentation
-/// shader can sample.
+/// Colour formats the console accepts on a render-target resource: every uncompressed colour
+/// format the runtime maps to a Metal pixel format. The title creates 256x256 targets in
+/// `R11G11B10_FLOAT` (26), `R16G16_FLOAT` (34) and other formats, so the set is the mapped
+/// colour formats rather than a per-run list. Compressed and depth formats are excluded.
+/// `A8_UNORM` (65) is a console render-target format used by the title, but Metal's `A8Unorm` is
+/// filter-only on Apple GPUs, so its native texture is allocated without the Metal render-target
+/// usage bit.
 pub(crate) fn render_target_format_supported(format: u32) -> bool {
-    matches!(format, 2 | 10 | 11 | 24 | 28 | 29 | 87 | 91)
+    matches!(
+        format,
+        2..=4
+            | 10..=11
+            | 16..=17
+            | 24
+            | 26
+            | 28..=30
+            | 34..=35
+            | 41..=43
+            | 49
+            | 54
+            | 56
+            | 61..=62
+            | 65
+            | 87
+            | 91
+    )
+}
+
+/// Formats a full-view `ClearRenderTargetView` can lower to a Metal render pass: the
+/// render-target formats whose Metal pixel format the native clear pass accepts (2, 10, 16, 24,
+/// 28, 29, 34, 41, 54, 61, 87, 91). Integer formats, the 16-bit and 8-bit unorm formats,
+/// RG11B10Float and A8 are refused at record time instead of failing at submission. The list
+/// must match `MetalTexture::supports_clear` in `arcane-platform`.
+pub(crate) fn clear_format_supported(format: u32) -> bool {
+    matches!(
+        format,
+        2 | 10 | 16 | 24 | 28 | 29 | 34 | 41 | 54 | 61 | 87 | 91
+    )
 }
 
 pub(crate) fn depth_stencil_format_supported(format: u32) -> bool {
-    matches!(format, 40 | 45 | 55)
+    matches!(format, 19..=22 | 40 | 44 | 45 | 55)
 }
 
 /// Formats accepted on a `PresentX` plane: linear 8-bit RGBA/BGRA, 10-bit RGB and 16-bit float
@@ -1018,14 +1909,31 @@ pub(crate) fn present_format_supported(format: u32) -> bool {
 pub fn format_name(format: u32) -> &'static str {
     match format {
         2 => "RGBA32Float",
+        3 => "RGBA32Uint",
+        4 => "RGBA32Sint",
         10 => "RGBA16Float",
         11 => "RGBA16Unorm",
+        16 => "RG32Float",
+        17 => "RG32Uint",
         24 => "RGB10A2Unorm",
+        26 => "R11G11B10Float",
         28 => "RGBA8Unorm",
         29 => "RGBA8Unorm_sRGB",
+        30 => "RGBA8Uint",
+        34 => "RG16Float",
+        35 => "RG16Unorm",
         40 => "Depth32Float",
+        41 => "R32Float",
+        42 => "R32Uint",
+        43 => "R32Sint",
         45 => "Depth32Float_Stencil8",
+        49 => "RG8Unorm",
+        54 => "R16Float",
         55 => "Depth16Unorm",
+        56 => "R16Unorm",
+        61 => "R8Unorm",
+        62 => "R8Uint",
+        65 => "A8Unorm",
         87 => "BGRA8Unorm",
         91 => "BGRA8Unorm_sRGB",
         _ => "Unknown",
@@ -1057,7 +1965,11 @@ pub(crate) fn format_pixel_format(format: u32) -> Option<metal::MTLPixelFormat> 
         55 => M::Depth16Unorm,
         56 => M::R16Unorm,
         61 => M::R8Unorm,
+        62 => M::R8Uint,
+        65 => M::A8Unorm,
+        19..=22 => M::Depth32Float_Stencil8,
         40 => M::Depth32Float,
+        44 => M::Depth24Unorm_Stencil8,
         45 => M::Depth32Float_Stencil8,
         87 => M::BGRA8Unorm,
         91 => M::BGRA8Unorm_sRGB,
@@ -1091,16 +2003,53 @@ pub(crate) const DEVICE_METHODS: [&str; DEVICE_SLOT_COUNT] = {
     methods[8] = "D3D12CreateCommandQueue";
     methods[9] = "D3D12CreateCommandAllocator";
     methods[13] = "D3D12CheckFeatureSupport";
+    methods[14] = "D3D12CreateDescriptorHeap";
+    // Public sibling evidence (sammwyy/xvalkyrie docs/research/d3d12x.md and
+    // src/runtime/modules/d3d12x/device.cpp) identifies the console descriptor increments as
+    // 32/16/112/128 bytes for CBV/SRV/UAV, sampler, RTV and DSV heaps; the title queries slot
+    // 15 before allocating.
+    methods[15] = "D3D12GetDescriptorHandleIncrementSize";
+    // The title's root-signature helper expands a PRIV compact stream and calls desktop slot
+    // 16 (`vtable+0x80`) with the serialized blob and `IID_ID3D12RootSignature`.
+    methods[16] = "D3D12CreateRootSignature";
+    // Desktop-compatible view slot numbering is used for the observed console view calls.
+    methods[17] = "D3D12CreateConstantBufferView";
+    methods[18] = "D3D12CreateShaderResourceView";
+    methods[19] = "D3D12CreateUnorderedAccessView";
+    methods[20] = "D3D12CreateRenderTargetView";
+    methods[21] = "D3D12CreateDepthStencilView";
+    methods[24] = "D3D12CopyDescriptorsSimple";
     methods[26] = "D3D12GetCustomHeapProperties";
+    methods[25] = "D3D12GetResourceAllocationInfo";
     methods[27] = "D3D12CreateCommittedResource";
+    // Console slot 108 is `GetResourceAllocationInfo2`/`GetResourceAllocationInfo1`: a
+    // hidden-return aggregate query with the result buffer first and the device second.
+    methods[108] = "D3D12GetResourceAllocationInfo2";
     methods[36] = "D3D12CreateFence";
     methods[37] = "D3D12GetDeviceRemovedReason";
+    // Console slot 39 creates the job objects' query heap; the observed call passes
+    // (this, {kind, count, nodes}, IID_ID3D12QueryHeap, out).
+    methods[39] = "D3D12CreateQueryHeap";
+    // Desktop-compatible slot 41 creates an indirect command signature.
+    methods[41] = "D3D12CreateCommandSignature";
     methods[48] = "D3D12CreateCommandQueueX";
     methods[49] = "D3D12DeviceSlot49";
+    methods[61] = "D3D12CreateSamplerX";
+    // XboxBvhBuilder.dll calls slot 62 (vtable+0x1f0) with a compute pipeline descriptor,
+    // two zero words, IID_ID3D12PipelineState and an out pointer. Sibling evidence names this
+    // console `CreateComputePipelineStateX`.
+    methods[62] = "D3D12CreateComputePipelineStateX";
     // The real title's next call after allocator success is the console list creation at slot
     // 73 (0x248), not the desktop slot 12. Its observed signature has six arguments including
     // `this`: a 16-byte descriptor, allocator, initial PSO, RIID and output pointer.
     methods[73] = "D3D12CreateCommandListX";
+    methods[70] = "D3D12CreatePlacedShaderResourceView";
+    methods[71] = "D3D12CreatePlacedUnorderedAccessView";
+    // Console page pools register physical-page ranges so later GPU page-table operations can
+    // refer to them by handle. The title registers the large mapped GPU reservation with
+    // (address, page count, out handle) and later unregisters by handle.
+    methods[74] = "D3D12RegisterPagePoolX";
+    methods[75] = "D3D12UnregisterPagePoolX";
     // Public sibling evidence identifies slots 78..=81 as the console frame-pacing clock. The
     // naming and ABI are external evidence, not a measured local contract; only the argument
     // shapes observed on the title (33,333 us, period 3, null output/handle blocks) are exercised.
@@ -1108,6 +2057,18 @@ pub(crate) const DEVICE_METHODS: [&str; DEVICE_SLOT_COUNT] = {
     methods[79] = "D3D12ScheduleFrameEventX";
     methods[80] = "D3D12WaitFrameEventX";
     methods[81] = "D3D12GetFrameStatisticsX";
+    // Console slot 86 (0x2b0) creates a pipeline from a stream: the reference
+    // `winmac-gpu/src/device.rs` binds `f[86]` to `pipeline::create_stream`, whose 16-byte
+    // descriptor is `{ size, stream }` of `(kind, data, padding to 8)` subobjects.
+    methods[86] = "D3D12CreatePipelineState";
+    // Scarlett slot 133 creates a resource at an explicit GPU virtual address with a barrier
+    // layout in place of the initial resource-state mask. Observed at the title's call site:
+    // (this, va, 56-byte desc, layout=0xffffffff, clear=null, IID_ID3D12Resource, out).
+    // Scarlett slot 127 is the enhanced-barrier committed-resource creation observed at
+    // 0x14193e1b4 (eleven arguments including `this`); slot 25 is the height/alignment query
+    // whose hidden return pointer is the first register argument.
+    methods[127] = "D3D12CreateCommittedResource3";
+    methods[133] = "D3D12CreatePlacedResourceX";
     methods
 };
 
@@ -1120,13 +2081,35 @@ pub(crate) fn argument_count(function: &str) -> Option<usize> {
         "D3D12AddRef" | "D3D12Release" => 1,
         "D3D12GetNodeCount" | "D3D12GetDeviceRemovedReason" => 1,
         "D3D12CheckFeatureSupport" => 4,
+        "D3D12CreateDescriptorHeap" => 4,
+        "D3D12GetDescriptorHandleIncrementSize" => 2,
+        "D3D12CreateRootSignature" => 6,
+        "D3D12CreateConstantBufferView" => 3,
+        "D3D12CreateShaderResourceView" => 4,
+        "D3D12CreateUnorderedAccessView" => 5,
+        "D3D12CreateRenderTargetView" => 4,
+        "D3D12CreateDepthStencilView" => 4,
+        "D3D12CopyDescriptorsSimple" => 5,
+        "D3D12CreateSamplerX" => 3,
+        "D3D12CreatePlacedShaderResourceView" => 4,
+        "D3D12CreatePlacedUnorderedAccessView" => 4,
         "D3D12GetCustomHeapProperties" => 4,
         "D3D12CreateCommandQueue" => 4,
         "D3D12CreateCommandQueueX" => 4,
         "D3D12CreateCommandAllocator" => 4,
         "D3D12CreateCommandListX" => 6,
+        "D3D12RegisterPagePoolX" => 4,
+        "D3D12UnregisterPagePoolX" => 2,
+        "D3D12GetResourceAllocationInfo" => 5,
+        "D3D12GetResourceAllocationInfo2" => 6,
         "D3D12CreateCommittedResource" => 8,
+        "D3D12CreateCommittedResource3" => 11,
+        "D3D12CreatePlacedResourceX" => 7,
+        "D3D12CreateComputePipelineStateX" => 6,
+        "D3D12CreatePipelineState" => 4,
+        "D3D12CreateCommandSignature" => 5,
         "D3D12CreateFence" => 5,
+        "D3D12CreateQueryHeap" => 4,
         "D3D12SetFrameIntervalX" => 5,
         "D3D12ScheduleFrameEventX" => 5,
         "D3D12WaitFrameEventX" => 6,
@@ -1141,6 +2124,19 @@ pub(crate) fn argument_count(function: &str) -> Option<usize> {
 /// prefixed export such as `D3D12XCreateDevice` must not be mistaken for an indirect method.
 pub(crate) fn is_device_method(function: &str) -> bool {
     DEVICE_METHODS.contains(&function)
+}
+
+/// The console descriptor increment for a `D3D12_DESCRIPTOR_HEAP_TYPE`, or `None` for an
+/// unknown type. The values come from public sibling research (`xvalkyrie`'s `d3d12x.md` stride
+/// table and `device.cpp` `console_stride`), not desktop D3D12's 32-byte increments.
+pub(crate) fn descriptor_increment(heap_type: u32) -> Option<u32> {
+    Some(match heap_type {
+        0 => 32,
+        1 => 16,
+        2 => 112,
+        3 => 128,
+        _ => return None,
+    })
 }
 
 /// Facts a creation call must carry. Only fields verified at the real call site are interpreted;
@@ -1295,6 +2291,8 @@ pub(crate) struct State {
     memory_pressure_monitor: Option<MemoryPressureMonitor>,
     last_pressure_error: Option<String>,
     pub(crate) residency: ResidencyManager,
+    commit: CommitRecovery,
+    commit_give_back: bool,
     pub(crate) free_resource_objects: Vec<u64>,
     pub(crate) resource_creates: u64,
     pub(crate) resource_failures: u64,
@@ -1310,6 +2308,54 @@ pub(crate) struct State {
     pub(crate) last_queue_type: Option<u32>,
     pub(crate) last_queue_submission: Option<String>,
     pub(crate) last_queue_error: Option<String>,
+    pub(crate) descriptor_heaps: HashMap<u64, DescriptorHeapRecord>,
+    pub(crate) free_descriptor_heap_objects: Vec<u64>,
+    pub(crate) descriptor_heap_creates: u64,
+    pub(crate) descriptor_heap_releases: u64,
+    pub(crate) last_descriptor_heap_error: Option<String>,
+    pub(crate) blobs: HashMap<u64, BlobRecord>,
+    pub(crate) free_blob_objects: Vec<u64>,
+    pub(crate) blob_creates: u64,
+    pub(crate) blob_releases: u64,
+    pub(crate) root_signatures: HashMap<u64, RootSignatureRecord>,
+    pub(crate) free_root_signature_objects: Vec<u64>,
+    pub(crate) root_signature_creates: u64,
+    pub(crate) root_signature_releases: u64,
+    pub(crate) query_heaps: HashMap<u64, QueryHeapRecord>,
+    pub(crate) free_query_heap_objects: Vec<u64>,
+    pub(crate) query_heap_creates: u64,
+    pub(crate) query_heap_releases: u64,
+    pub(crate) command_signatures: HashMap<u64, CommandSignatureRecord>,
+    pub(crate) free_command_signature_objects: Vec<u64>,
+    pub(crate) command_signature_creates: u64,
+    pub(crate) command_signature_releases: u64,
+    pub(crate) texture_computers: HashMap<u64, TextureComputerRecord>,
+    pub(crate) free_texture_computer_objects: Vec<u64>,
+    pub(crate) texture_computer_arena_next: u64,
+    pub(crate) texture_computer_arena_end: u64,
+    pub(crate) texture_computer_creates: u64,
+    pub(crate) texture_computer_releases: u64,
+    pub(crate) texture_computer_copies: u64,
+    pub(crate) texture_computer_copy_failures: u64,
+    /// Registered console page pools as `(gpu address, 64 KiB page count)`; the handle is the
+    /// registered address.
+    pub(crate) page_pools: Vec<(u64, u64)>,
+    pub(crate) pipeline_states: HashMap<u64, PipelineStateRecord>,
+    pub(crate) free_pipeline_state_objects: Vec<u64>,
+    /// Bump allocator cursor for pipeline-state object storage inside 64 KiB guest-heap pages.
+    pub(crate) pipeline_state_page_next: u64,
+    pub(crate) pipeline_state_page_end: u64,
+    pub(crate) pipeline_state_creates: u64,
+    pub(crate) compute_pipeline_state_creates: u64,
+    pub(crate) graphics_pipeline_state_creates: u64,
+    pub(crate) pipeline_state_releases: u64,
+    /// Shader containers decoded and native GFX10 stages found at pipeline-state creation.
+    pub(crate) native_shader_decodes: u64,
+    pub(crate) native_shader_stages: u64,
+    pub(crate) native_shader_decode_failures: u64,
+    pub(crate) last_native_shader_error: Option<String>,
+    /// Decoded native programs shared by pipeline states whose shader stages decode equal.
+    pub(crate) native_programs: HashMap<u64, Arc<crate::native_shader::NativeProgram>>,
     pub(crate) fences: HashMap<u64, FenceRecord>,
     pub(crate) free_fence_objects: Vec<u64>,
     pub(crate) fence_creates: u64,
@@ -1327,6 +2373,11 @@ pub(crate) struct State {
     pub(crate) fence_device_failure: Option<String>,
     pub(crate) allocators: HashMap<u64, AllocatorRecord>,
     pub(crate) free_allocator_objects: Vec<u64>,
+    /// Guest command-allocator objects are bump-allocated from 64 KiB arenas instead of one
+    /// guest page per small object. The title builds multi-dozen allocator pools at start-up;
+    /// a page per object exhausts the bounded guest heap before the pool is complete.
+    pub(crate) allocator_arena_next: u64,
+    pub(crate) allocator_arena_end: u64,
     pub(crate) allocator_creates: u64,
     /// Guest `Release` calls, including refused over-releases. A release normally only decrements
     /// the external count, so this is separate from object destruction.
@@ -1337,7 +2388,7 @@ pub(crate) struct State {
     pub(crate) free_command_list_objects: Vec<u64>,
     /// Guest-list objects are bump-allocated from 64 KiB arenas instead of one guest page per
     /// list. The title creates a large pool, and a page per 1 KiB object would exhaust the
-    /// bounded 8 MiB guest heap before the pool is complete.
+    /// bounded guest heap before the pool is complete.
     pub(crate) command_list_arena_next: u64,
     pub(crate) command_list_arena_end: u64,
     pub(crate) command_list_creates: u64,
@@ -1359,6 +2410,12 @@ pub(crate) struct State {
     pub(crate) copy_commands_recorded: u64,
     pub(crate) copy_commands_executed: u64,
     pub(crate) copy_batches_submitted: u64,
+    pub(crate) clear_commands_recorded: u64,
+    pub(crate) clear_commands_executed: u64,
+    pub(crate) clear_batches_submitted: u64,
+    pub(crate) value_writes_executed: u64,
+    pub(crate) value_waits_satisfied: u64,
+    pub(crate) value_waits_deferred: u64,
     pub(crate) present_attempts: u64,
     pub(crate) presents: u64,
     pub(crate) present_planes: u64,
@@ -1403,6 +2460,12 @@ impl State {
             memory_pressure_monitor: None,
             last_pressure_error: None,
             residency: ResidencyManager::new(ResidencyPolicy::disabled()),
+            commit: CommitRecovery::default(),
+            commit_give_back: commit_give_back_enabled(
+                std::env::var("ELVORA_ARCANE_COMMIT_GIVE_BACK")
+                    .ok()
+                    .as_deref(),
+            ),
             free_resource_objects: Vec::new(),
             resource_creates: 0,
             resource_failures: 0,
@@ -1418,6 +2481,49 @@ impl State {
             last_queue_type: None,
             last_queue_submission: None,
             last_queue_error: None,
+            descriptor_heaps: HashMap::new(),
+            free_descriptor_heap_objects: Vec::new(),
+            descriptor_heap_creates: 0,
+            descriptor_heap_releases: 0,
+            last_descriptor_heap_error: None,
+            blobs: HashMap::new(),
+            free_blob_objects: Vec::new(),
+            blob_creates: 0,
+            blob_releases: 0,
+            root_signatures: HashMap::new(),
+            free_root_signature_objects: Vec::new(),
+            root_signature_creates: 0,
+            root_signature_releases: 0,
+            query_heaps: HashMap::new(),
+            free_query_heap_objects: Vec::new(),
+            query_heap_creates: 0,
+            query_heap_releases: 0,
+            command_signatures: HashMap::new(),
+            free_command_signature_objects: Vec::new(),
+            command_signature_creates: 0,
+            command_signature_releases: 0,
+            texture_computers: HashMap::new(),
+            free_texture_computer_objects: Vec::new(),
+            texture_computer_arena_next: 0,
+            texture_computer_arena_end: 0,
+            texture_computer_creates: 0,
+            texture_computer_releases: 0,
+            texture_computer_copies: 0,
+            texture_computer_copy_failures: 0,
+            page_pools: Vec::new(),
+            pipeline_states: HashMap::new(),
+            free_pipeline_state_objects: Vec::new(),
+            pipeline_state_page_next: 0,
+            pipeline_state_page_end: 0,
+            pipeline_state_creates: 0,
+            compute_pipeline_state_creates: 0,
+            graphics_pipeline_state_creates: 0,
+            pipeline_state_releases: 0,
+            native_shader_decodes: 0,
+            native_shader_stages: 0,
+            native_shader_decode_failures: 0,
+            last_native_shader_error: None,
+            native_programs: HashMap::new(),
             fences: HashMap::new(),
             free_fence_objects: Vec::new(),
             fence_creates: 0,
@@ -1432,6 +2538,8 @@ impl State {
             fence_device_failure: None,
             allocators: HashMap::new(),
             free_allocator_objects: Vec::new(),
+            allocator_arena_next: 0,
+            allocator_arena_end: 0,
             allocator_creates: 0,
             allocator_release_calls: 0,
             allocator_releases: 0,
@@ -1459,6 +2567,12 @@ impl State {
             copy_commands_recorded: 0,
             copy_commands_executed: 0,
             copy_batches_submitted: 0,
+            clear_commands_recorded: 0,
+            clear_commands_executed: 0,
+            clear_batches_submitted: 0,
+            value_writes_executed: 0,
+            value_waits_satisfied: 0,
+            value_waits_deferred: 0,
             present_attempts: 0,
             presents: 0,
             present_planes: 0,
@@ -1589,6 +2703,8 @@ impl State {
     }
 
     fn issue_frame_token(&mut self, now_qpc: u64) -> u64 {
+        // One issued origin token is one frame sample for post-spill recovery.
+        self.refresh_residency_pressure(true);
         self.frame_sequence = self.frame_sequence.wrapping_add(1) & FRAME_TOKEN_MASK;
         if self.frame_sequence == 0 {
             self.frame_sequence = 1;
@@ -1678,11 +2794,58 @@ impl State {
     pub(crate) fn set_residency_policy(&mut self, policy: ResidencyPolicy) {
         self.expire_idle_resources();
         self.residency.set_policy(policy);
+        self.refresh_residency_pressure(false);
         let goal = self.residency.cache_room();
         let evicted = lock_resource_cache(&self.resource_cache)
             .entries
             .trim_to(goal);
         self.record_evictions(evicted);
+    }
+
+    /// Sample live plus idle cached bytes against the card-memory policy. Critical, Over and
+    /// post-spill recovery states return every idle allocation. Only issued origin frame
+    /// tokens advance the recovery calm counter; allocation-side refreshes pass `false`.
+    pub(crate) fn refresh_residency_pressure(&mut self, frame_sample: bool) {
+        let cached_bytes = lock_resource_cache(&self.resource_cache).entries.bytes();
+        let used = self.residency.live_bytes().saturating_add(cached_bytes);
+        if frame_sample {
+            self.residency.observe_usage(used);
+        } else {
+            self.residency.observe_tier(used);
+        }
+        if !self.residency.should_drop_cache() {
+            return;
+        }
+        let dropped = lock_resource_cache(&self.resource_cache).entries.clear();
+        self.record_evictions(dropped);
+    }
+
+    /// Reclaim every idle cached allocation for an allocation refusal. Returns the bytes freed.
+    fn reclaim_cached_resources_for_commit(&mut self) -> u64 {
+        let removed = lock_resource_cache(&self.resource_cache).entries.clear();
+        let (count, bytes) = removed_totals(&removed);
+        self.residency.record_evictions(count, bytes);
+        drop(removed);
+        bytes
+    }
+
+    /// Run a native allocation attempt. On an out-of-memory error, reclaim idle caches once and
+    /// retry the attempt exactly once; the retry cannot recurse on the same thread.
+    pub(crate) fn retry_resource_allocation<T, E>(
+        &mut self,
+        is_oom: impl Fn(&E) -> bool,
+        attempt: impl FnMut() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let enabled = self.commit_give_back;
+        let mut commit = self.commit;
+        let result = commit.retry_once(
+            enabled,
+            is_oom,
+            || self.reclaim_cached_resources_for_commit(),
+            attempt,
+        );
+        self.commit = commit;
+        result
     }
 
     /// Drop cached entries left idle past [`IDLE_TIMEOUT`]. This runs on resource operations;
@@ -1711,6 +2874,7 @@ impl State {
     /// Trim idle cached resources before a fresh allocation of `incoming_bytes`.
     pub(crate) fn trim_resources_for(&mut self, incoming_bytes: u64) {
         self.expire_idle_resources();
+        self.refresh_residency_pressure(false);
         let goal = self.residency.trim_goal_before(incoming_bytes);
         let evicted = lock_resource_cache(&self.resource_cache)
             .entries
@@ -1722,15 +2886,16 @@ impl State {
     /// room left by the current policy.
     pub(crate) fn keep_resource(&mut self, record: ResourceRecord) {
         self.expire_idle_resources();
+        self.refresh_residency_pressure(false);
         let ResourceRecord {
             key, native, bytes, ..
         } = record;
         let limit = self.residency.cache_room();
         let evicted = {
             let mut cache = lock_resource_cache(&self.resource_cache);
-            if cache.pressure_active {
-                // Under system memory pressure an idle native object is released immediately.
-                // This is neither an LRU eviction nor a pressure trim of existing cache entries.
+            if cache.pressure_active || limit == 0 {
+                // Under system memory pressure or a high pressure tier an idle native object
+                // is released immediately instead of being cached.
                 drop(native);
                 return;
             }
@@ -1739,6 +2904,7 @@ impl State {
         if let Some(evicted) = evicted {
             self.record_evictions(evicted);
         }
+        self.refresh_residency_pressure(false);
     }
 
     /// Drop every cached native object without counting the teardown as LRU eviction.
@@ -1849,15 +3015,15 @@ impl State {
         }
         self.residency.admit_live(record.bytes);
         self.resources.insert(storage, record);
+        self.refresh_residency_pressure(false);
     }
 
     pub(crate) fn take_resource(&mut self, storage: u64) -> Option<ResourceRecord> {
         let record = self.resources.remove(&storage)?;
-        if record.kind == ResourceKind::Buffer {
-            self.unregister_gpu_range(storage);
-        }
+        self.unregister_gpu_range(storage);
         self.resource_releases = self.resource_releases.saturating_add(1);
         self.residency.release_live(record.bytes);
+        self.refresh_residency_pressure(false);
         self.free_resource_objects.push(storage);
         Some(record)
     }
@@ -2045,12 +3211,17 @@ impl State {
                 cache.pressure_trimmed_bytes,
             )
         };
-        let residency = self.residency.stats(
+        let mut residency = self.residency.stats(
             cached_resources,
             cached_bytes,
             pressure_trims,
             pressure_trimmed_bytes,
         );
+        let commit = self.commit.stats();
+        residency.commit_refused = commit.refused;
+        residency.commit_recovered = commit.recovered;
+        residency.commit_refused_again = commit.refused_again;
+        residency.commit_reclaimed_bytes = commit.reclaimed_bytes;
         Status {
             create_calls: self.create_calls,
             created: self.refs > 0 && self.metal.is_some(),
@@ -2075,6 +3246,13 @@ impl State {
                 .filter(|record| record.kind == ResourceKind::Texture)
                 .count() as u64,
             live_native_bytes: self.residency.live_bytes(),
+            pipeline_states_created: self.pipeline_state_creates,
+            compute_pipeline_states_created: self.compute_pipeline_state_creates,
+            pipeline_states_live: self.pipeline_states.len() as u64,
+            pipeline_state_releases: self.pipeline_state_releases,
+            query_heaps_created: self.query_heap_creates,
+            query_heaps_live: self.query_heaps.len() as u64,
+            query_heap_releases: self.query_heap_releases,
             last_resource_error: self.last_resource_error.clone(),
             residency,
             last_pressure_error: self.last_pressure_error.clone(),
@@ -2345,12 +3523,14 @@ impl XboxPresentParameters {
     }
 }
 
-/// Trace record for one successful `PresentX` frame. It names the guest queue/resource, the
-/// source format and geometry, and the checksum of the real pixels drawn by the Metal present pass.
+/// Trace record for one successful `PresentX` frame. It names the guest queue/resource of the
+/// base plane, its source format and geometry, the number of planes the frame composed, and the
+/// checksum of the real pixels drawn by the Metal present pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentTrace {
     pub sequence: u64,
     pub frame_token: u64,
+    pub plane_count: u32,
     pub queue: u64,
     pub resource: u64,
     pub width: u32,
@@ -2365,11 +3545,12 @@ pub struct PresentTrace {
 impl PresentTrace {
     pub fn summary(&self) -> String {
         format!(
-            "PresentX frame={} token=0x{:x} queue=0x{:x} resource=0x{:x} {}x{} {} checksum=0x{:016x} first_pixel=({},{},{},{})",
+            "PresentX frame={} token=0x{:x} queue=0x{:x} resource=0x{:x} planes={} {}x{} {} checksum=0x{:016x} first_pixel=({},{},{},{})",
             self.sequence,
             self.frame_token,
             self.queue,
             self.resource,
+            self.plane_count,
             self.width,
             self.height,
             self.format_name,
@@ -2400,6 +3581,13 @@ pub struct Status {
     pub buffers_live: u64,
     pub textures_live: u64,
     pub live_native_bytes: u64,
+    pub pipeline_states_created: u64,
+    pub compute_pipeline_states_created: u64,
+    pub pipeline_states_live: u64,
+    pub pipeline_state_releases: u64,
+    pub query_heaps_created: u64,
+    pub query_heaps_live: u64,
+    pub query_heap_releases: u64,
     pub last_resource_error: Option<String>,
     pub residency: ResidencyStats,
     pub last_pressure_error: Option<String>,
@@ -2585,6 +3773,8 @@ mod tests {
                 desc: live_desc,
                 heap,
                 mapped: None,
+                placed_va: None,
+                buffer_offset: 0,
                 native: NativeResource::Buffer(live_buffer),
                 bytes: U,
                 state: RESOURCE_STATE_COMMON,
@@ -2604,6 +3794,8 @@ mod tests {
             desc: idle_desc,
             heap,
             mapped: None,
+            placed_va: None,
+            buffer_offset: 0,
             native: NativeResource::Buffer(idle_buffer),
             bytes: idle_bytes,
             state: RESOURCE_STATE_COMMON,
@@ -2660,6 +3852,8 @@ mod tests {
             desc: paused_desc,
             heap,
             mapped: None,
+            placed_va: None,
+            buffer_offset: 0,
             native: NativeResource::Buffer(paused_buffer),
             bytes: U,
             state: RESOURCE_STATE_COMMON,
@@ -2688,6 +3882,8 @@ mod tests {
             desc: later_desc,
             heap,
             mapped: None,
+            placed_va: None,
+            buffer_offset: 0,
             native: NativeResource::Buffer(later_buffer),
             bytes: U,
             state: RESOURCE_STATE_COMMON,
@@ -2802,15 +3998,38 @@ mod tests {
 
     #[test]
     fn allocator_and_list_vtables_keep_the_observed_lifecycle_slots() {
-        assert_eq!(ALLOCATOR_SLOT_COUNT, 9);
+        assert_eq!(ALLOCATOR_SLOT_COUNT, 16);
         assert_eq!(ALLOCATOR_METHODS[0], "D3D12CommandAllocatorQueryInterface");
         assert_eq!(ALLOCATOR_METHODS[8], "D3D12CommandAllocatorReset");
-        assert_eq!(COMMAND_LIST_SLOT_COUNT, 133);
+        assert_eq!(ALLOCATOR_METHODS[9], "D3D12CommandAllocatorMemoryCallback");
+        assert_eq!(
+            allocator_argument_count("D3D12CommandAllocatorMemoryCallback"),
+            Some(3)
+        );
+        assert_eq!(COMMAND_LIST_SLOT_COUNT, 160);
         assert_eq!(COMMAND_LIST_METHODS[0], "D3D12CommandListQueryInterface");
         assert_eq!(COMMAND_LIST_METHODS[9], "D3D12CommandListClose");
         assert_eq!(COMMAND_LIST_METHODS[10], "D3D12CommandListReset");
-        assert_eq!(COMMAND_LIST_METHODS[131], "D3D12CommandListSlot131");
-        assert_eq!(COMMAND_LIST_METHODS[132], "D3D12CommandListSlot132");
+        assert_eq!(COMMAND_LIST_METHODS[131], "D3D12CommandListSyncTop");
+        assert_eq!(COMMAND_LIST_METHODS[132], "D3D12CommandListSyncBottom");
+        assert_eq!(DEVICE_METHODS[86], "D3D12CreatePipelineState");
+        assert_eq!(argument_count("D3D12CreatePipelineState"), Some(4));
+        assert!(clear_format_supported(28));
+        assert!(clear_format_supported(10));
+        assert!(!clear_format_supported(30));
+        assert!(!clear_format_supported(65));
+        for format in 0..=100 {
+            if clear_format_supported(format) {
+                assert!(render_target_format_supported(format), "format {format}");
+                assert!(format_pixel_format(format).is_some(), "format {format}");
+            }
+        }
+        assert_eq!(COMMAND_LIST_METHODS[139], "D3D12CommandListResetX");
+        assert_eq!(COMMAND_LIST_METHODS[159], "D3D12CommandListSlot159");
+        assert_eq!(PIPELINE_STATE_SLOT_COUNT, 24);
+        assert_eq!(FENCE_SLOT_COUNT, 24);
+        assert_eq!(RESOURCE_SLOT_COUNT, 32);
+        assert_eq!(DESCRIPTOR_HEAP_SLOT_COUNT, 24);
         assert_eq!(
             allocator_argument_count("D3D12CommandAllocatorReset"),
             Some(1)
@@ -3080,6 +4299,74 @@ mod tests {
         assert!(texture_desc(24, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
             .validate_present_target()
             .is_ok());
+        // A8_UNORM is a console render-target format, but it is not a display format.
+        assert_eq!(
+            format_pixel_format(65),
+            Some(metal::MTLPixelFormat::A8Unorm)
+        );
+        assert!(texture_desc(65, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_usage()
+            .is_ok());
+        assert!(texture_desc(65, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_err());
+        // R8_UINT is created by the title as a render-target plus unordered-access texture.
+        assert_eq!(format_pixel_format(62), Some(metal::MTLPixelFormat::R8Uint));
+        assert_eq!(format_name(62), "R8Uint");
+        assert!(texture_desc(
+            62,
+            RESOURCE_FLAG_ALLOW_RENDER_TARGET | RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        )
+        .validate_usage()
+        .is_ok());
+        assert!(texture_desc(62, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_err());
+        // The title creates 256x256 targets in RGBA16F, R11G11B10F and RG16F among others.
+        assert_eq!(
+            format_pixel_format(26),
+            Some(metal::MTLPixelFormat::RG11B10Float)
+        );
+        assert_eq!(format_name(26), "R11G11B10Float");
+        assert_eq!(format_name(34), "RG16Float");
+        assert_eq!(
+            format_pixel_format(34),
+            Some(metal::MTLPixelFormat::RG16Float)
+        );
+        for format in [
+            2, 3, 4, 10, 11, 16, 17, 24, 26, 28, 29, 30, 34, 35, 41, 42, 43, 49, 54, 56, 61, 62,
+            65, 87, 91,
+        ] {
+            assert!(render_target_format_supported(format), "format {format}");
+            assert_ne!(format_name(format), "Unknown", "format {format}");
+            assert!(
+                texture_desc(format, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+                    .validate_usage()
+                    .is_ok(),
+                "format {format}"
+            );
+            assert!(texture_desc(
+                format,
+                RESOURCE_FLAG_ALLOW_RENDER_TARGET | RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            )
+            .validate_usage()
+            .is_ok());
+        }
+        assert!(texture_desc(26, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_err());
+        assert!(texture_desc(34, RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            .validate_present_target()
+            .is_err());
+        for compressed in [71, 98] {
+            assert!(!render_target_format_supported(compressed));
+            assert!(texture_desc(
+                compressed,
+                RESOURCE_FLAG_ALLOW_RENDER_TARGET | RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            )
+            .validate_usage()
+            .is_err());
+        }
         for srgb in [29, 91] {
             assert!(render_target_format_supported(srgb));
             assert!(!present_format_supported(srgb));
@@ -3176,6 +4463,7 @@ mod tests {
         let trace = PresentTrace {
             sequence: 1,
             frame_token: 0xabc,
+            plane_count: 2,
             queue: 0x100,
             resource: 0x200,
             width: 16,
@@ -3189,6 +4477,7 @@ mod tests {
         let summary = trace.summary();
         assert!(summary.contains("PresentX frame=1"));
         assert!(summary.contains("token=0xabc"));
+        assert!(summary.contains("planes=2"));
         assert!(summary.contains("queue=0x100"));
         assert!(summary.contains("resource=0x200"));
         assert!(summary.contains("16x8 RGBA8Unorm"));
@@ -3250,6 +4539,21 @@ mod tests {
         assert!(XboxPresentParameters::parse(&raw_views)
             .validate_supported()
             .is_err());
+    }
+
+    #[test]
+    fn descriptor_increment_slot_matches_the_console_strides() {
+        assert_eq!(DEVICE_METHODS[15], "D3D12GetDescriptorHandleIncrementSize");
+        assert!(is_device_method("D3D12GetDescriptorHandleIncrementSize"));
+        assert_eq!(
+            argument_count("D3D12GetDescriptorHandleIncrementSize"),
+            Some(2)
+        );
+        assert_eq!(descriptor_increment(0), Some(32));
+        assert_eq!(descriptor_increment(1), Some(16));
+        assert_eq!(descriptor_increment(2), Some(112));
+        assert_eq!(descriptor_increment(3), Some(128));
+        assert_eq!(descriptor_increment(4), None);
     }
 
     #[test]
@@ -3389,5 +4693,162 @@ mod tests {
         assert_eq!(state.schedule_frame_event(0, 0, false), FRAME_CLOCK_STARTED);
         assert_eq!(state.schedule_frame_event(0, 0, true), FRAME_CLOCK_S_FALSE);
         assert_eq!(state.wait_frame_event(0, 0, 300).0, FRAME_CLOCK_S_FALSE);
+    }
+
+    #[test]
+    fn state_commit_retry_reclaims_once_and_reports_its_counters() {
+        use arcane_platform::residency::HRESULT_E_OUTOFMEMORY;
+        let mut state = State::new();
+        state.commit_give_back = true;
+        let mut attempts = 0;
+        let got: Result<u32, u32> = state.retry_resource_allocation(
+            |code| *code == HRESULT_E_OUTOFMEMORY,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(HRESULT_E_OUTOFMEMORY)
+                } else {
+                    Ok(7)
+                }
+            },
+        );
+        assert_eq!((got, attempts), (Ok(7), 2));
+        let status = state.status();
+        assert_eq!(status.residency.commit_refused, 1);
+        assert_eq!(status.residency.commit_recovered, 1);
+        assert_eq!(status.residency.commit_refused_again, 0);
+
+        let mut attempts = 0;
+        let got: Result<u32, u32> = state.retry_resource_allocation(
+            |code| *code == HRESULT_E_OUTOFMEMORY,
+            || {
+                attempts += 1;
+                Err(0x8007_0057)
+            },
+        );
+        assert_eq!(got, Err(0x8007_0057));
+        assert_eq!(attempts, 1, "a non-OOM error is not retried");
+    }
+
+    #[test]
+    fn only_an_issued_origin_token_samples_recovery() {
+        use arcane_platform::residency::{ResidencyPolicy, RECOVERY_CALM_FRAMES};
+        let mut state = State::new();
+        let policy = ResidencyPolicy::new(1000, 100, 100);
+        state.residency.set_policy(policy);
+        state.residency.admit_live(1001);
+        // An unscheduled wait issues no token and must not sample or enter recovery.
+        let (hresult, token) = state.wait_frame_event(0, 0, 1);
+        assert_eq!(hresult, FRAME_CLOCK_S_FALSE);
+        assert!(token.is_none());
+        assert!(!state.residency.recovering());
+
+        assert_eq!(state.set_frame_interval(33_333, 3), FRAME_CLOCK_S_FALSE);
+        assert_eq!(state.schedule_frame_event(0, 0, false), FRAME_CLOCK_STARTED);
+        assert_eq!(
+            state.schedule_frame_event(1, 1_000, false),
+            FRAME_CLOCK_S_FALSE
+        );
+        assert_eq!(state.wait_frame_event(1, 0, 10).0, 0);
+        assert!(
+            !state.residency.recovering(),
+            "a later event is not a frame"
+        );
+        let (hresult, token) = state.wait_frame_event(0, 0, 20);
+        assert_eq!(hresult, 0);
+        assert!(token.is_some());
+        assert!(state.residency.recovering());
+
+        // Under the recovery floor, only origin tokens count the calm window.
+        state.residency.release_live(1001);
+        for _ in 0..RECOVERY_CALM_FRAMES - 1 {
+            assert_eq!(state.wait_frame_event(1, 0, 30).0, 0);
+        }
+        assert!(state.residency.recovering());
+        for _ in 0..RECOVERY_CALM_FRAMES - 1 {
+            let (hresult, token) = state.wait_frame_event(0, 0, 40);
+            assert_eq!(hresult, 0);
+            assert!(token.is_some());
+        }
+        assert!(state.residency.recovering());
+        let (hresult, token) = state.wait_frame_event(0, 0, 50);
+        assert_eq!(hresult, 0);
+        assert!(token.is_some());
+        assert!(!state.residency.recovering());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn commit_retry_reclaims_a_populated_idle_cache() {
+        use arcane_platform::residency::{ResidencyPolicy, HRESULT_E_OUTOFMEMORY};
+        let Ok(metal) = MetalBackend::initialize_in_memory() else {
+            eprintln!("skipping populated-cache retry test: this Mac has no Metal device");
+            return;
+        };
+        let mut state = State::new();
+        state.set_metal(Arc::new(metal));
+        state.set_residency_policy(ResidencyPolicy::from_budget(8 << 30));
+        let backend = state.metal.clone().expect("metal backend");
+        let buffer = backend
+            .allocate_buffer(64 << 10, MetalResourceStorage::Shared)
+            .expect("small Metal buffer");
+        let bytes = buffer.len();
+        let desc = ResourceDesc {
+            dimension: 1,
+            alignment: 0,
+            width: bytes,
+            height: 1,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let key = ResourceCacheKey::new(desc, heap, MetalResourceStorage::Shared);
+        state.keep_resource(ResourceRecord {
+            refs: 0,
+            kind: ResourceKind::Buffer,
+            key,
+            desc,
+            heap,
+            mapped: None,
+            placed_va: None,
+            buffer_offset: 0,
+            native: NativeResource::Buffer(buffer),
+            bytes,
+            state: 0,
+        });
+        let before = state.status();
+        assert_eq!(before.residency.cached_resources, 1);
+        assert_eq!(before.residency.cached_bytes, bytes);
+
+        let mut attempts = 0;
+        let got: Result<u32, u32> = state.retry_resource_allocation(
+            |code| *code == HRESULT_E_OUTOFMEMORY,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(HRESULT_E_OUTOFMEMORY)
+                } else {
+                    Ok(11)
+                }
+            },
+        );
+        assert_eq!((got, attempts), (Ok(11), 2));
+        let after = state.status();
+        assert_eq!(after.residency.cached_resources, 0);
+        assert_eq!(after.residency.cached_bytes, 0);
+        assert_eq!(after.residency.commit_reclaimed_bytes, bytes);
+        assert_eq!(after.residency.commit_recovered, 1);
+        assert!(after.residency.evictions >= 1);
     }
 }

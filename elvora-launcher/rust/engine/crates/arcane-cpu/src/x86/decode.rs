@@ -2472,18 +2472,47 @@ fn decode_two_byte(
             })
         }
         0xae => {
+            reject_repeat_prefix(reader, prefixes, OpcodeMap::TwoByte, opcode, "0F AE group")?;
+            let modrm = read_modrm(reader, prefixes, ext, Width::Byte)?;
             if prefixes.operand_override {
+                let Rm::Memory(mut memory) = modrm.rm else {
+                    return Err(unsupported(
+                        reader,
+                        OpcodeMap::TwoByte,
+                        opcode,
+                        "0F AE group",
+                        "only CLWB with a memory operand is supported with the operand-size prefix",
+                    ));
+                };
+                if modrm.group != 6 {
+                    return Err(unsupported(
+                        reader,
+                        OpcodeMap::TwoByte,
+                        opcode,
+                        "0F AE group",
+                        "only CLWB is supported with the operand-size prefix",
+                    ));
+                }
+                // CLWB is a cache-maintenance hint; its effective address is not accessed.
+                memory.access = MemoryAccess::None;
+                return Ok(Parts {
+                    operation: Operation::Nop,
+                    operands: ops(&[Operand::Memory(memory)]),
+                    flags: FlagEffects::none(),
+                    control: ControlFlow::Next,
+                    stack: StackEffect::None,
+                });
+            }
+            let Rm::Register(index) = modrm.rm else {
                 return Err(unsupported(
                     reader,
                     OpcodeMap::TwoByte,
                     opcode,
                     "0F AE group",
-                    "the operand-size prefix is not valid",
+                    "only LFENCE, MFENCE and SFENCE are supported",
                 ));
-            }
-            reject_repeat_prefix(reader, prefixes, OpcodeMap::TwoByte, opcode, "0F AE group")?;
-            let modrm = reader.byte()?;
-            if modrm >> 6 != 3 || modrm & 7 != 0 {
+            };
+            if index != 0 || !(5..=7).contains(&modrm.group) {
                 return Err(unsupported(
                     reader,
                     OpcodeMap::TwoByte,
@@ -2492,19 +2521,11 @@ fn decode_two_byte(
                     "only LFENCE, MFENCE and SFENCE are supported",
                 ));
             }
-            let fence = match (modrm >> 3) & 7 {
+            let fence = match modrm.group {
                 5 => FenceKind::Load,
                 6 => FenceKind::Full,
                 7 => FenceKind::Store,
-                _ => {
-                    return Err(unsupported(
-                        reader,
-                        OpcodeMap::TwoByte,
-                        opcode,
-                        "0F AE group",
-                        "only LFENCE, MFENCE and SFENCE are supported",
-                    ));
-                }
+                _ => unreachable!(),
             };
             Ok(Parts {
                 operation: Operation::Fence(fence),

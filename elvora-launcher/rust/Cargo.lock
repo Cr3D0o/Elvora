@@ -132,6 +132,7 @@ dependencies = [
  "arcane-mem",
  "arcane-platform",
  "binary-reader",
+ "flate2",
  "metal",
  "xbox-detect",
 ]

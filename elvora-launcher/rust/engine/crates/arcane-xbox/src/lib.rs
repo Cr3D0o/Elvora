@@ -19,6 +19,7 @@ pub mod graphics;
 pub mod imports;
 pub mod loader;
 pub mod mapper;
+pub(crate) mod native_shader;
 pub(crate) mod pe_view;
 pub mod rdna_opt;
 pub mod relocations;

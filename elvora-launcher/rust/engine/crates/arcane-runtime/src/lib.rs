@@ -513,6 +513,20 @@ mod tests {
         bytes
     }
 
+    /// The import fixture, changed to import `__stack_chk_guard` as a `GLOB_DAT` data symbol.
+    /// The guest loads the bound address, reads the canary value from it, and stops with that
+    /// value in RAX.
+    fn canary_fixture() -> Vec<u8> {
+        let mut bytes = import_fixture();
+        put(&mut bytes, 0x1aa, b"f7uOxY9mM1U#A#B\0");
+        // mov rax, [rip+0x79] (GOT 0x1080); mov rax, [rax]; hlt.
+        let code = [0x48, 0x8b, 0x05, 0x79, 0, 0, 0, 0x48, 0x8b, 0x00, 0xf4];
+        put(&mut bytes, 0x100, &code);
+        // Relocation at 0x12c0: GOT 0x1080, symbol 1, GLOB_DAT.
+        put(&mut bytes, 0x3c8, &(1_u64 << 32 | 6).to_le_bytes());
+        bytes
+    }
+
     fn fixture() -> (EngineConfig, PathBuf) {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -553,6 +567,58 @@ mod tests {
         assert_eq!(run.memory.reserved_bytes, engine.image().arena.len());
         assert!(run.memory.committed_bytes > 0);
         assert!(run.memory.writable_bytes > 0);
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn guest_reads_stack_chk_guard_from_a_separate_read_only_page() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "arcane-runtime-canary-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(folder.join("game")).expect("game root");
+        let image = folder.join("game/eboot.elf");
+        std::fs::write(&image, canary_fixture()).expect("image");
+        let mut engine = Engine::open(EngineConfig {
+            max_frames: 1,
+            ..EngineConfig::new(&image, folder.join("game"))
+        })
+        .expect("open");
+
+        let value = arcane_hle::ps5::STACK_CHK_GUARD_VALUE;
+        let before = engine.memory_stats();
+        let address = engine.map_stack_chk_guard(value).expect("map canary");
+        let after = engine.memory_stats();
+        let page = engine.image().arena.page_size();
+        let offset = usize::try_from(address).expect("canary offset");
+        assert_ne!(address, engine.image().entry);
+        assert_eq!(offset % page, 0);
+        assert_eq!(after.committed_bytes, before.committed_bytes + page);
+        assert_eq!(
+            after.writable_bytes, before.writable_bytes,
+            "the canary page is committed read-only"
+        );
+        assert_eq!(
+            engine.image().arena.read(offset, 8).expect("canary"),
+            value.to_le_bytes().as_slice()
+        );
+
+        let mut hle = Hle::new();
+        assert_eq!(
+            arcane_hle::ps5::register_data_builtins(&mut hle, address),
+            1
+        );
+        let run = engine.run(&mut hle).expect("run");
+        assert_eq!(run.bound_imports, 1);
+        assert_eq!(
+            run.result.state.rax(),
+            value,
+            "guest code loads the canary value through the bound GOT slot, not the entry bytes"
+        );
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
 

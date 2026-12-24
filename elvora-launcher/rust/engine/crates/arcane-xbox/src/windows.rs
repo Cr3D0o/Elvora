@@ -160,6 +160,8 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "RegisterClassExW"
                 | "CreateWindowExA"
                 | "CreateWindowExW"
+                | "PeekMessageA"
+                | "PeekMessageW"
                 | "ShowWindow"
                 | "GetClientRect"
                 | "GetWindowTextA"
@@ -248,6 +250,19 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "CreateMutexW"
                 | "CreateMutexA"
                 | "ReleaseMutex"
+                // Condition variables are executed by the dispatch layer, which owns the guest
+                // thread runtime and the condition table; the name is listed here so a static
+                // import binds to a host stub instead of staying an unresolved probe.
+                | "InitializeConditionVariable"
+                | "SleepConditionVariableCS"
+                | "WakeConditionVariable"
+                | "WakeAllConditionVariable"
+                // Vectored exception registration and software exception raising are executed by
+                // the dispatch layer, which owns the guest thread runtime; listed here so static
+                // imports (Bink2Scarlett.dll) bind to host stubs instead of unresolved probes.
+                | "AddVectoredExceptionHandler"
+                | "RemoveVectoredExceptionHandler"
+                | "RaiseException"
                 | "CreateSemaphoreExW"
                 | "CreateSemaphoreW"
                 | "ReleaseSemaphore"
@@ -259,6 +274,17 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "memcmp"
                 | "strlen"
                 | "atoi"
+                | "atol"
+                | "atoll"
+                | "atof"
+                | "strtod"
+                | "strtof"
+                | "strtol"
+                | "strtoll"
+                | "strtoul"
+                | "strtoull"
+                | "_strtoi64"
+                | "_strtoui64"
                 | "strcpy"
                 | "MultiByteToWideChar"
                 | "WideCharToMultiByte"
@@ -309,6 +335,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "IsProcessorFeaturePresent"
                 | "RtlCaptureContext"
                 | "RtlLookupFunctionEntry"
+                | "RtlPcToFileHeader"
                 | "UnhandledExceptionFilter"
                 | "RegisterAppStateChangeNotification"
                 | "UnregisterAppStateChangeNotification"
@@ -368,6 +395,11 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "CreateEventW" | "CreateEventA" => 4,
         "CreateMutexW" | "CreateMutexA" => 3,
         "ReleaseMutex" => 1,
+        "InitializeConditionVariable" | "WakeConditionVariable" | "WakeAllConditionVariable" => 1,
+        "SleepConditionVariableCS" => 3,
+        "AddVectoredExceptionHandler" => 2,
+        "RemoveVectoredExceptionHandler" => 1,
+        "RaiseException" => 4,
         "CreateSemaphoreExW" => 6,
         "CreateSemaphoreW" => 4,
         "ReleaseSemaphore" => 3,
@@ -382,7 +414,9 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "SetFilePointerEx" => 4,
         "GetFileTime" => 4,
         "strlen" | "wcslen" => 1,
-        "atoi" => 1,
+        "atoi" | "atol" | "atoll" | "atof" => 1,
+        "strtod" | "strtof" => 2,
+        "strtol" | "strtoll" | "strtoul" | "strtoull" | "_strtoi64" | "_strtoui64" => 3,
         "wcscmp" => 2,
         "strcpy" => 2,
         "strchr" => 2,
@@ -407,6 +441,7 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "IsProcessorFeaturePresent" => 1,
         "RtlCaptureContext" => 1,
         "RtlLookupFunctionEntry" => 3,
+        "RtlPcToFileHeader" => 2,
         "UnhandledExceptionFilter" => 1,
         "GetSystemTimeAsFileTime"
         | "GetSystemTimePreciseAsFileTime"
@@ -424,6 +459,7 @@ pub fn argument_count(function: &str) -> Option<usize> {
         // geometry all live in those eight; parent/menu/instance/parameter are not needed for a
         // virtual window.
         "CreateWindowExA" | "CreateWindowExW" => 8,
+        "PeekMessageA" | "PeekMessageW" => 5,
         "ShowWindow" => 2,
         "GetClientRect" => 2,
         "GetWindowTextA" | "GetWindowTextW" => 3,
@@ -512,6 +548,10 @@ pub fn call(
             GdkStatus::Success,
         ),
         "GetTickCount64" => (epoch().elapsed().as_millis() as u64, GdkStatus::Success),
+        // The virtual window layer does not post or queue window messages. An empty queue is the
+        // truthful result: PeekMessage returns FALSE and leaves the MSG buffer untouched, so the
+        // title's message pump exits instead of dispatching a fabricated message.
+        "PeekMessageA" | "PeekMessageW" => (0, GdkStatus::Success),
         "GetUserDefaultGeoName" => {
             write_wide_name(memory, argument(arguments, 0), argument(arguments, 1), "US")?
         }
@@ -601,6 +641,36 @@ pub fn call(
         )?,
         "strlen" => strlen(memory, argument(arguments, 0))?,
         "atoi" => atoi(memory, argument(arguments, 0))?,
+        "atol" => strto_integer(memory, argument(arguments, 0), 0, 10, IntegerKind::I32)?,
+        "atoll" => strto_integer(memory, argument(arguments, 0), 0, 10, IntegerKind::I64)?,
+        "strtol" => strto_integer(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            argument(arguments, 2) as u32,
+            IntegerKind::I32,
+        )?,
+        "strtoll" | "_strtoi64" => strto_integer(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            argument(arguments, 2) as u32,
+            IntegerKind::I64,
+        )?,
+        "strtoul" => strto_integer(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            argument(arguments, 2) as u32,
+            IntegerKind::U32,
+        )?,
+        "strtoull" | "_strtoui64" => strto_integer(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            argument(arguments, 2) as u32,
+            IntegerKind::U64,
+        )?,
         "strcpy" => strcpy(memory, argument(arguments, 0), argument(arguments, 1))?,
         "MultiByteToWideChar" => multi_byte_to_wide_char(
             memory,
@@ -2778,6 +2848,17 @@ fn read_guest_wide_units(
     Err(GdkError::GuestMemory(pointer, limit))
 }
 
+/// The number of logical processors this runtime reports to the guest: the host's logical CPUs,
+/// capped at one 64-bit affinity word. `GetLogicalProcessorInformation` and the thread affinity
+/// calls share this count so a processor number or mask bit the guest sees is the same one the
+/// affinity calls accept.
+pub(crate) fn logical_processor_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(64)
+}
+
 /// Fills SYSTEM_LOGICAL_PROCESSOR_INFORMATION entries for the host's logical processors.
 ///
 /// Each entry describes one processor core with a one-bit affinity mask; cache entries are not
@@ -2791,10 +2872,7 @@ fn get_logical_processor_information(
     if length_pointer == 0 {
         return Ok((0, GdkStatus::InvalidParameter));
     }
-    let processors = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(64);
+    let processors = logical_processor_count();
     let required = (processors * 32) as u32;
     if buffer == 0 {
         write_u32(memory, length_pointer, required)?;
@@ -3056,6 +3134,391 @@ fn atoi(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkError>
         magnitude.min(i64::from(i32::MAX) as u64) as i64
     };
     Ok((value as u64, GdkStatus::Success))
+}
+
+/// The four integer targets of the CRT string-to-integer exports: Windows `long` is 32 bits.
+#[derive(Clone, Copy)]
+enum IntegerKind {
+    I64,
+    I32,
+    U64,
+    U32,
+}
+
+fn is_c_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+fn digit_value(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some(u32::from(byte - b'0')),
+        b'a'..=b'z' => Some(u32::from(byte - b'a') + 10),
+        b'A'..=b'Z' => Some(u32::from(byte - b'A') + 10),
+        _ => None,
+    }
+}
+
+fn starts_with_ignore_case(text: &[u8], prefix: &[u8]) -> bool {
+    text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Scans a C floating-point subject sequence at the start of `text` (C locale). Returns the
+/// converted value and the number of bytes the subject sequence occupies, or `None` when no
+/// conversion can be performed. The longest valid prefix is taken: `"1e"` converts `1` and
+/// leaves `e` for the caller.
+fn scan_float(text: &[u8]) -> Option<(f64, usize)> {
+    let mut index = 0;
+    while index < text.len() && is_c_space(text[index]) {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < text.len() && (text[index] == b'+' || text[index] == b'-') {
+        negative = text[index] == b'-';
+        index += 1;
+    }
+    let sign = |value: f64| if negative { -value } else { value };
+    let rest = &text[index..];
+    if starts_with_ignore_case(rest, b"inf") {
+        let consumed = if starts_with_ignore_case(rest, b"infinity") {
+            8
+        } else {
+            3
+        };
+        return Some((sign(f64::INFINITY), index + consumed));
+    }
+    if starts_with_ignore_case(rest, b"nan") {
+        let mut consumed = 3;
+        if rest.get(3) == Some(&b'(') {
+            let mut cursor = 4;
+            while cursor < rest.len()
+                && (rest[cursor].is_ascii_alphanumeric() || rest[cursor] == b'_')
+            {
+                cursor += 1;
+            }
+            if rest.get(cursor) == Some(&b')') {
+                consumed = cursor + 1;
+            }
+        }
+        return Some((sign(f64::NAN), index + consumed));
+    }
+    if rest.len() >= 2 && rest[0] == b'0' && (rest[1] == b'x' || rest[1] == b'X') {
+        if let Some((value, consumed)) = scan_hex_float(&rest[2..]) {
+            return Some((sign(value), index + 2 + consumed));
+        }
+        // No hex mantissa: only the leading `0` is a valid subject sequence.
+        return Some((sign(0.0), index + 1));
+    }
+    let mut cursor = 0;
+    let mut integer_digits = 0;
+    while cursor < rest.len() && rest[cursor].is_ascii_digit() {
+        cursor += 1;
+        integer_digits += 1;
+    }
+    let mut fraction_digits = 0;
+    if cursor < rest.len() && rest[cursor] == b'.' {
+        cursor += 1;
+        while cursor < rest.len() && rest[cursor].is_ascii_digit() {
+            cursor += 1;
+            fraction_digits += 1;
+        }
+    }
+    if integer_digits == 0 && fraction_digits == 0 {
+        return None;
+    }
+    let mut end = cursor;
+    if cursor < rest.len() && (rest[cursor] == b'e' || rest[cursor] == b'E') {
+        let mut exponent = cursor + 1;
+        if exponent < rest.len() && (rest[exponent] == b'+' || rest[exponent] == b'-') {
+            exponent += 1;
+        }
+        let digits_start = exponent;
+        while exponent < rest.len() && rest[exponent].is_ascii_digit() {
+            exponent += 1;
+        }
+        if exponent > digits_start {
+            end = exponent;
+        }
+    }
+    // Normalise the accepted prefix so Rust's parser sees a plain decimal literal.
+    let mut literal = String::with_capacity(end + 4);
+    if negative {
+        literal.push('-');
+    }
+    if integer_digits > 0 {
+        literal.push_str(std::str::from_utf8(&rest[..integer_digits]).ok()?);
+    } else {
+        literal.push('0');
+    }
+    if fraction_digits > 0 {
+        let fraction_start = integer_digits + 1;
+        literal.push('.');
+        literal.push_str(
+            std::str::from_utf8(&rest[fraction_start..fraction_start + fraction_digits]).ok()?,
+        );
+    }
+    if end > cursor {
+        literal.extend(rest[cursor..end].iter().map(|&byte| char::from(byte)));
+    }
+    let value = literal.parse::<f64>().ok()?;
+    Some((value, index + end))
+}
+
+/// Scans the hex mantissa and optional binary exponent after `0x`. Returns the value and the
+/// consumed byte count, or `None` when there is no hex digit at all (the leading `0` is then
+/// the whole subject sequence).
+fn scan_hex_float(rest: &[u8]) -> Option<(f64, usize)> {
+    let mut cursor = 0;
+    let mut value = 0.0_f64;
+    let mut integer_digits = 0;
+    while cursor < rest.len() && rest[cursor].is_ascii_hexdigit() {
+        value = value * 16.0 + f64::from(digit_value(rest[cursor]).expect("hex digit"));
+        cursor += 1;
+        integer_digits += 1;
+    }
+    let mut fraction_scale = 1.0_f64;
+    let mut fraction_digits = 0;
+    if cursor < rest.len() && rest[cursor] == b'.' {
+        let mut look = cursor + 1;
+        while look < rest.len() && rest[look].is_ascii_hexdigit() {
+            fraction_scale /= 16.0;
+            value += f64::from(digit_value(rest[look]).expect("hex digit")) * fraction_scale;
+            look += 1;
+            fraction_digits += 1;
+        }
+        if integer_digits > 0 || fraction_digits > 0 {
+            cursor = look;
+        }
+    }
+    if integer_digits == 0 && fraction_digits == 0 {
+        return None;
+    }
+    let mut end = cursor;
+    let mut exponent = 0_i64;
+    if cursor < rest.len() && (rest[cursor] == b'p' || rest[cursor] == b'P') {
+        let mut look = cursor + 1;
+        let mut negative_exponent = false;
+        if look < rest.len() && (rest[look] == b'+' || rest[look] == b'-') {
+            negative_exponent = rest[look] == b'-';
+            look += 1;
+        }
+        let digits_start = look;
+        let mut magnitude = 0_i64;
+        while look < rest.len() && rest[look].is_ascii_digit() {
+            magnitude = (magnitude * 10 + i64::from(rest[look] - b'0')).min(1_000_000);
+            look += 1;
+        }
+        if look > digits_start {
+            exponent = if negative_exponent {
+                -magnitude
+            } else {
+                magnitude
+            };
+            end = look;
+        }
+    }
+    Some((scale_by_power_of_two(value, exponent), end))
+}
+
+/// Multiplies `value` by `2^exponent` in normal-range steps so overflow becomes infinity and
+/// underflow becomes zero instead of producing an invalid exponent field.
+fn scale_by_power_of_two(mut value: f64, exponent: i64) -> f64 {
+    if value == 0.0 {
+        return 0.0;
+    }
+    let mut remaining = exponent;
+    while remaining > 1023 {
+        value *= f64::from_bits(2046_u64 << 52);
+        remaining -= 1023;
+        if value.is_infinite() {
+            return value;
+        }
+    }
+    while remaining < -1022 {
+        value *= f64::from_bits(1_u64 << 52);
+        remaining += 1022;
+    }
+    value * f64::from_bits(((1023 + remaining) as u64) << 52)
+}
+
+/// `strtod(string, endptr)` for the C locale. Writes the first byte after the converted number
+/// through `endptr` when it is non-null (the original string when no conversion happened).
+pub(crate) fn strtod_parse(
+    memory: &mut dyn Memory,
+    string: u64,
+    endptr: u64,
+) -> Result<(f64, GdkStatus), GdkError> {
+    const MAX_CHARS: usize = 1 << 20;
+    if string == 0 {
+        return Ok((0.0, GdkStatus::InvalidParameter));
+    }
+    let text = read_guest_string(memory, string, MAX_CHARS)?;
+    match scan_float(&text) {
+        Some((value, consumed)) => {
+            if endptr != 0 {
+                write_u64(memory, endptr, string.wrapping_add(consumed as u64))?;
+            }
+            Ok((value, GdkStatus::Success))
+        }
+        None => {
+            if endptr != 0 {
+                write_u64(memory, endptr, string)?;
+            }
+            Ok((0.0, GdkStatus::Success))
+        }
+    }
+}
+
+/// Scans a C integer subject sequence: leading white space, an optional sign, an optional
+/// `0x`/`0X` prefix when the base is 0 or 16 and at least one hex digit follows, then digits of
+/// the selected base. Returns the sign, the digit value (`overflow` once it no longer fits in
+/// 64 bits), the consumed byte count and the overflow flag.
+fn scan_integer(text: &[u8], base: u32) -> Option<(bool, u128, usize, bool)> {
+    let mut index = 0;
+    while index < text.len() && is_c_space(text[index]) {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < text.len() && (text[index] == b'+' || text[index] == b'-') {
+        negative = text[index] == b'-';
+        index += 1;
+    }
+    let mut radix = base;
+    if radix == 0 || radix == 16 {
+        if index + 1 < text.len()
+            && text[index] == b'0'
+            && (text[index + 1] == b'x' || text[index + 1] == b'X')
+        {
+            let hex_digit_follows = index + 2 < text.len() && text[index + 2].is_ascii_hexdigit();
+            if hex_digit_follows {
+                radix = 16;
+                index += 2;
+            } else if radix == 0 {
+                radix = 8;
+            }
+        } else if radix == 0 {
+            radix = if index < text.len() && text[index] == b'0' {
+                8
+            } else {
+                10
+            };
+        }
+    }
+    let digit_start = index;
+    let mut value = 0_u128;
+    let mut overflow = false;
+    while index < text.len() {
+        let Some(digit) = digit_value(text[index]) else {
+            break;
+        };
+        if digit >= radix {
+            break;
+        }
+        if !overflow {
+            value = value * u128::from(radix) + u128::from(digit);
+            if value > u128::from(u64::MAX) {
+                overflow = true;
+            }
+        }
+        index += 1;
+    }
+    if index == digit_start {
+        return None;
+    }
+    Some((negative, value, index, overflow))
+}
+
+/// `strtol`/`strtoul`/`_strtoi64`/`_strtoui64` and `atol`/`atoll`: an optional end pointer, a
+/// base (0 for auto, else 2..=36) and the same saturation rules as the CRT.
+fn strto_integer(
+    memory: &mut dyn Memory,
+    string: u64,
+    endptr: u64,
+    base: u32,
+    kind: IntegerKind,
+) -> Result<(u64, GdkStatus), GdkError> {
+    const MAX_CHARS: usize = 1 << 20;
+    if string == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    if base != 0 && !(2..=36).contains(&base) {
+        if endptr != 0 {
+            write_u64(memory, endptr, string)?;
+        }
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let text = read_guest_string(memory, string, MAX_CHARS)?;
+    let Some((negative, magnitude, consumed, overflow)) = scan_integer(&text, base) else {
+        if endptr != 0 {
+            write_u64(memory, endptr, string)?;
+        }
+        return Ok((0, GdkStatus::Success));
+    };
+    if endptr != 0 {
+        write_u64(memory, endptr, string.wrapping_add(consumed as u64))?;
+    }
+    let value = match kind {
+        IntegerKind::I64 => {
+            let limit = if negative {
+                1_u128 << 63
+            } else {
+                (1_u128 << 63) - 1
+            };
+            if overflow || magnitude > limit {
+                if negative {
+                    i64::MIN as u64
+                } else {
+                    i64::MAX as u64
+                }
+            } else if negative {
+                0_u128.wrapping_sub(magnitude) as u64
+            } else {
+                magnitude as u64
+            }
+        }
+        IntegerKind::I32 => {
+            let limit = if negative {
+                1_u128 << 31
+            } else {
+                (1_u128 << 31) - 1
+            };
+            if overflow || magnitude > limit {
+                if negative {
+                    u64::from(i32::MIN as u32)
+                } else {
+                    u64::from(i32::MAX as u32)
+                }
+            } else if negative {
+                0_u128.wrapping_sub(magnitude) as u32 as u64
+            } else {
+                magnitude as u32 as u64
+            }
+        }
+        IntegerKind::U64 => {
+            if overflow || magnitude > u128::from(u64::MAX) {
+                u64::MAX
+            } else {
+                let value = magnitude as u64;
+                if negative {
+                    value.wrapping_neg()
+                } else {
+                    value
+                }
+            }
+        }
+        IntegerKind::U32 => {
+            if overflow || magnitude > u128::from(u32::MAX) {
+                u64::from(u32::MAX)
+            } else {
+                let value = magnitude as u32;
+                u64::from(if negative {
+                    value.wrapping_neg()
+                } else {
+                    value
+                })
+            }
+        }
+    };
+    Ok((value, GdkStatus::Success))
 }
 
 fn strstr(memory: &dyn Memory, haystack: u64, needle: u64) -> Result<(u64, GdkStatus), GdkError> {
@@ -3858,6 +4321,169 @@ mod tests {
         let error = call(&mut memory, module, "atoi", &[0x300])
             .expect_err("unmapped input is a guest-memory fault");
         assert!(matches!(error, GdkError::GuestMemory(_, 1)), "{error:?}");
+    }
+
+    #[test]
+    fn strtod_parses_decimal_hex_and_special_values_with_endptr() {
+        let module = "api-ms-win-crt-convert-l1-1-0.dll";
+        for name in ["strtod", "strtof", "atof"] {
+            assert!(resolve_export(module, name), "{name}");
+        }
+        assert_eq!(argument_count("strtod"), Some(2));
+        assert_eq!(argument_count("strtof"), Some(2));
+        assert_eq!(argument_count("atof"), Some(1));
+        let mut memory = Buffer(vec![0_u8; 0x400]);
+        let cases: [(&[u8], f64, usize); 17] = [
+            (b"3.5#x\0", 3.5, 3),
+            (b"  -0.25e2tail\0", -25.0, 9),
+            (b"+.5\0", 0.5, 3),
+            (b"1.\0", 1.0, 2),
+            (b"1e\0", 1.0, 1),
+            (b"1e+\0", 1.0, 1),
+            (b"1e-3\0", 0.001, 4),
+            (b"0x1.8p1!\0", 3.0, 7),
+            (b"0x10\0", 16.0, 4),
+            (b"0x\0", 0.0, 1),
+            (b"infinity!\0", f64::INFINITY, 8),
+            (b"-INFx\0", f64::NEG_INFINITY, 4),
+            (b"nan(abc_1)!\0", f64::NAN, 10),
+            (b"abc\0", 0.0, 0),
+            (b"   +xyz\0", 0.0, 0),
+            (b"1e999\0", f64::INFINITY, 5),
+            (b"-1e-999\0", -0.0, 7),
+        ];
+        for (index, (text, expected, consumed)) in cases.iter().enumerate() {
+            let address = 0x10 + index as u64 * 0x20;
+            memory.write(address, text).expect("string");
+            memory
+                .write(0x300, &0_u64.to_le_bytes())
+                .expect("endptr reset");
+            let (value, status) = strtod_parse(&mut memory, address, 0x300).expect("strtod");
+            assert_eq!(status, GdkStatus::Success, "case {index}");
+            if expected.is_nan() {
+                assert!(value.is_nan(), "case {index}: {value}");
+            } else {
+                assert_eq!(value.to_bits(), expected.to_bits(), "case {index}: {value}");
+            }
+            let end = u64::from_le_bytes(memory.0[0x300..0x308].try_into().expect("endptr"));
+            assert_eq!(end, address + *consumed as u64, "case {index} endptr");
+        }
+        // A null end pointer is allowed; a null string is the invalid-parameter case.
+        assert_eq!(
+            strtod_parse(&mut memory, 0x10, 0).expect("no endptr").0,
+            3.5
+        );
+        let (value, status) = strtod_parse(&mut memory, 0, 0x300).expect("null string");
+        assert_eq!(value.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(status, GdkStatus::InvalidParameter);
+    }
+
+    #[test]
+    fn strto_integer_family_handles_bases_signs_and_saturation() {
+        let module = "api-ms-win-crt-convert-l1-1-0.dll";
+        for (name, count) in [
+            ("strtol", 3),
+            ("strtoll", 3),
+            ("strtoul", 3),
+            ("strtoull", 3),
+            ("_strtoi64", 3),
+            ("_strtoui64", 3),
+            ("atol", 1),
+            ("atoll", 1),
+        ] {
+            assert!(resolve_export(module, name), "{name}");
+            assert_eq!(argument_count(name), Some(count), "{name}");
+        }
+        let mut memory = Buffer(vec![0_u8; 0x600]);
+        let strings: [&[u8]; 12] = [
+            b"  -42xyz\0",
+            b"0x1f\0",
+            b"077\0",
+            b"z\0",
+            b"99999999999999999999\0",
+            b"-99999999999999999999\0",
+            b"0x\0",
+            b"  +12\0",
+            b"-1\0",
+            b"7fffffff\0",
+            b"4294967296\0",
+            b"-0\0",
+        ];
+        for (index, text) in strings.iter().enumerate() {
+            memory
+                .write(0x10 + index as u64 * 0x20, text)
+                .expect("string");
+        }
+        let call_int =
+            |memory: &mut Buffer, name: &str, string: u64, endptr: u64, base: u64| -> u64 {
+                call(memory, module, name, &[string, endptr, base])
+                    .expect("call")
+                    .expect("implemented")
+                    .0
+            };
+        let read_end = |memory: &Buffer, pointer: usize| -> u64 {
+            u64::from_le_bytes(memory.0[pointer..pointer + 8].try_into().expect("endptr"))
+        };
+        assert_eq!(call_int(&mut memory, "strtoll", 0x10, 0x300, 0) as i64, -42);
+        assert_eq!(read_end(&memory, 0x300), 0x15);
+        // Hex and octal auto bases.
+        assert_eq!(call_int(&mut memory, "strtoll", 0x30, 0, 0), 0x1f);
+        assert_eq!(call_int(&mut memory, "strtoll", 0x50, 0, 0), 0o77);
+        // Base 36 accepts letters; base 10 leaves them unconsumed.
+        assert_eq!(call_int(&mut memory, "strtoll", 0x70, 0, 36), 35);
+        assert_eq!(call_int(&mut memory, "strtoll", 0x70, 0, 10), 0);
+        // Saturation for both signs.
+        assert_eq!(
+            call_int(&mut memory, "strtoll", 0x90, 0, 10) as i64,
+            i64::MAX
+        );
+        assert_eq!(
+            call_int(&mut memory, "strtoll", 0xb0, 0, 10) as i64,
+            i64::MIN
+        );
+        assert_eq!(
+            call_int(&mut memory, "_strtoi64", 0x90, 0, 10) as i64,
+            i64::MAX
+        );
+        // "0x" with no hex digit parses the leading zero in the auto base.
+        assert_eq!(call_int(&mut memory, "strtoll", 0xd0, 0x310, 0), 0);
+        assert_eq!(read_end(&memory, 0x310), 0xd1);
+        // An unsupported base converts nothing.
+        assert_eq!(call_int(&mut memory, "strtoll", 0x30, 0, 1), 0);
+        // 32-bit long saturates at LONG_MAX/ULONG_MAX and keeps only 32 bits.
+        assert_eq!(
+            call_int(&mut memory, "strtol", 0x90, 0, 10),
+            u64::from(i32::MAX as u32)
+        );
+        assert_eq!(
+            call_int(&mut memory, "strtol", 0x10, 0, 0) as u32,
+            (-42_i32) as u32
+        );
+        assert_eq!(
+            call_int(&mut memory, "atol", 0x10, 0, 0) as u32,
+            (-42_i32) as u32
+        );
+        assert_eq!(call_int(&mut memory, "atoll", 0x10, 0, 0) as i64, -42);
+        // Unsigned: "-1" wraps and overflow saturates.
+        assert_eq!(call_int(&mut memory, "strtoull", 0x110, 0, 0), u64::MAX);
+        assert_eq!(call_int(&mut memory, "_strtoui64", 0x90, 0, 10), u64::MAX);
+        assert_eq!(
+            call_int(&mut memory, "strtoul", 0x110, 0, 0),
+            u64::from(u32::MAX)
+        );
+        assert_eq!(
+            call_int(&mut memory, "strtoul", 0x150, 0, 0),
+            u64::from(u32::MAX)
+        );
+        assert_eq!(call_int(&mut memory, "strtoul", 0xf0, 0, 0), 12);
+        assert_eq!(call_int(&mut memory, "atoll", 0x70, 0, 0), 0);
+        // A null end pointer is allowed; a null string is the invalid-parameter case.
+        assert_eq!(call_int(&mut memory, "strtoll", 0x10, 0, 0) as i64, -42);
+        let (result, status) = call(&mut memory, module, "strtoll", &[0, 0, 10])
+            .expect("null")
+            .expect("implemented");
+        assert_eq!(result, 0);
+        assert_eq!(status, GdkStatus::InvalidParameter);
     }
 
     #[test]
@@ -5115,6 +5741,25 @@ mod tests {
         let error = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 4, 0x10, 0, 0x2000])
             .expect_err("standard mode still reads later arguments");
         assert!(matches!(error, GdkError::GuestMemory(_, 8)), "{error:?}");
+    }
+
+    #[test]
+    fn peek_message_reports_an_empty_virtual_queue() {
+        let module = "ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll";
+        assert!(resolve_export(module, "PeekMessageA"));
+        assert!(resolve_export(module, "PeekMessageW"));
+        assert_eq!(argument_count("PeekMessageA"), Some(5));
+        assert_eq!(argument_count("PeekMessageW"), Some(5));
+        let mut memory = Buffer(vec![0xAA_u8; 0x100]);
+        let (result, status) = call(&mut memory, module, "PeekMessageA", &[0x40, 0, 0, 0, 1])
+            .expect("PeekMessageA")
+            .expect("implemented");
+        assert_eq!(result, 0, "empty queue reports no message");
+        assert_eq!(status, GdkStatus::Success);
+        assert!(
+            memory.0[0x40..0x40 + 48].iter().all(|byte| *byte == 0xAA),
+            "MSG output must stay untouched when PeekMessage returns FALSE"
+        );
     }
 
     #[test]

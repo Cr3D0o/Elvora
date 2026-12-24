@@ -79,7 +79,10 @@ readback-free completion path. It also removes native Metal work from empty D3D1
 A Metal presenter (`arcane-platform::presenter`) now owns a resizable `NSWindow`/`CAMetalLayer`,
 two reused RGBA8 source textures, a cached fullscreen pipeline, bounded in-flight frames and
 `presentDrawable`; `arcane gpu-present` presents synthetic test frames, and `Engine::run_with_frame_sink`
-feeds the runtime's software bring-up frames to the presenter through `arcane run --present`. Both paths report CPU timings only. Guest command-list lowering and guest-rendered game frames are still missing, as are
+feeds the runtime's software bring-up frames to the presenter through `arcane run --present`.
+Xbox `xbox-start --window` publishes the latest successful guest `PresentX` frame to the same
+presenter on the main thread (older unconsumed frames may be dropped). These paths report CPU timings only. General guest command-list lowering and
+title-rendered game frames are still missing, as are
 deterministic command/state tests; do not promise a playable commercial title before resource aliasing,
 synchronization and shader numerics have tests. Vulkan/KosmicKrisp is a later backend option, not a
 shortcut around the command processor.

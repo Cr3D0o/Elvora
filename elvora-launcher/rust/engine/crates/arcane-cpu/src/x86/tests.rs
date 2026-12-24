@@ -486,6 +486,13 @@ fn decodes_moves_and_bit_operations() {
     let instruction = decode(&[0x0f, 0xae, 0xe8]);
     assert_eq!(instruction.operation, Operation::Fence(FenceKind::Load));
 
+    let instruction = decode(&[0x66, 0x0f, 0xae, 0x30]);
+    assert_eq!(instruction.operation, Operation::Nop);
+    assert_eq!(
+        memory_operand(instruction.operands.get(0).unwrap()).access,
+        MemoryAccess::None
+    );
+
     let instruction = decode(&[0x0f, 0x1f, 0x00]);
     assert_eq!(instruction.operation, Operation::Nop);
     assert_eq!(

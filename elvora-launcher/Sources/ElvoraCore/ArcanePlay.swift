@@ -2,13 +2,15 @@ import Darwin
 import Foundation
 
 /// The native Xbox path: ARCANE's read-only `xbox-stages` report, its bounded `xbox-start` check
-/// and its resumable `xbox-start --session` Play session. The Rust engine maps and binds the title,
-/// runs TLS callbacks and guest code, and reports its exact stop. It has a genuine Metal-backed
-/// D3D12.X device and resource backend, but presents no frame and writes no game file.
+/// and its resumable `xbox-start --session --window` Play session. The Rust engine maps and binds
+/// the title, runs TLS callbacks and guest code, shows the latest `PresentX` frame in a Metal
+/// window, and reports its exact stop. The bounded check stays headless unless `--window` is
+/// passed; no game file is written.
 public enum ArcanePlay {
     /// Elvora launch exception (2026-12-20): Xbox Play starts the custom built Rust ARCANE
-    /// session even while compatibility is partial and no frame is presented. `Report.isPlayable`
-    /// stays strict; this flag only permits the native launch and never promotes compatibility.
+    /// session even while compatibility is partial and the title may present no frame.
+    /// `Report.isPlayable` stays strict; this flag only permits the native launch and never
+    /// promotes compatibility.
     public static let allowsNativeLaunchWithoutFullCompatibility = true
 
     /// True when the launch exception turns a completed native start report into a native session
@@ -423,8 +425,9 @@ public enum ArcanePlay {
     }
 
     /// Runs `arcane xbox-start <title> --execute <n>`: the first bounded native-start milestone.
-    /// It executes real guest code and returns the exact budget, TLS failure or runtime stop. It
-    /// never claims a frame; H and J stay blocked until the engine has a device and presenter.
+    /// It stays headless, executes real guest code and returns the exact budget, TLS failure or
+    /// runtime stop. It never claims a frame; H and J stay blocked until the engine has a device
+    /// and presenter.
     public static func start(title: URL, engine: URL? = nil,
                              instructions: Int = defaultStartInstructions,
                              timeout: TimeInterval = 180, run: Run? = nil) throws -> Report {
@@ -533,11 +536,12 @@ public enum ArcanePlay {
         return parse(text, executed: true)
     }
 
-    /// Runs `arcane xbox-start <title> --execute <n> --session`: the custom built Rust Xbox Play
-    /// session. ARCANE resumes guest state slice by slice and runs until `stop` arrives on standard
-    /// input, a guest stop occurs, the entry returns, `run.cancel()` runs or `timeout` expires.
-    /// `onOutput` receives complete output lines as they arrive. The result reports the exact stop
-    /// and never claims a frame; `Report.isPlayable` stays strict.
+    /// Runs `arcane xbox-start <title> --execute <n> --session --window`: the custom built Rust
+    /// Xbox Play session. ARCANE resumes guest state slice by slice, shows the latest `PresentX`
+    /// frame in its own Metal window (older unconsumed frames may be dropped), and runs until
+    /// `stop` arrives on standard input, a guest stop
+    /// occurs, the entry returns, `run.cancel()` runs or `timeout` expires. `onOutput` receives
+    /// complete output lines as they arrive. `Report.isPlayable` stays strict.
     public static func play(title: URL, engine: URL? = nil,
                             instructions: Int = defaultSessionSliceInstructions,
                             timeout: TimeInterval? = nil, run: Run? = nil,
@@ -570,7 +574,7 @@ public enum ArcanePlay {
 
         let process = Process()
         process.executableURL = tool
-        process.arguments = ["xbox-start", title.path, "--execute", String(instructions), "--session"]
+        process.arguments = ["xbox-start", title.path, "--execute", String(instructions), "--session", "--window"]
         let output = Pipe()
         let input = Pipe()
         process.standardOutput = output

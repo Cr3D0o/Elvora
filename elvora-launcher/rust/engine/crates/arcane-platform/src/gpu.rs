@@ -11,8 +11,9 @@ pub use crate::metal_backend::{
     MetalBackend, MetalBuffer, MetalBufferCopy, MetalCommandQueue, MetalCommandStatus,
     MetalComputePipeline, MetalComputeRun, MetalFence, MetalFrame, MetalFrameInfo,
     MetalFrameRenderer, MetalFrameRendererStats, MetalInfo, MetalPresentedFrame,
-    MetalRenderCommand, MetalResourceStorage, MetalShaderStats, MetalSubmission, MetalTexture,
-    MetalTextureSpec, MetalTextureType, ShaderCompileHandle, MAX_RENDER_COMMANDS_PER_SUBMIT,
+    MetalRenderCommand, MetalRenderTargetClear, MetalResourceStorage, MetalShaderStats,
+    MetalSubmission, MetalTexture, MetalTextureSpec, MetalTextureType, ShaderCompileHandle,
+    MAX_RENDER_COMMANDS_PER_SUBMIT,
 };
 #[cfg(target_os = "macos")]
 pub use crate::presenter::{
@@ -125,6 +126,9 @@ pub enum GpuError {
     Present(String),
     /// A real Metal allocation was refused or would be invalid. No substitute is created.
     Resource(String),
+    /// Metal could not allocate the requested buffer or texture. Callers may reclaim idle
+    /// caches and retry once; no substitute resource is created.
+    OutOfMemory(String),
     /// A Metal command queue or command-buffer submission was invalid or did not complete.
     Submission(String),
     /// Apple's Metal compiler or pipeline compiler rejected a shader.
@@ -143,7 +147,7 @@ impl fmt::Display for GpuError {
                 write!(f, "invalid framebuffer size {width}x{height}")
             }
             Self::Present(message) => f.write_str(message),
-            Self::Resource(message) => f.write_str(message),
+            Self::Resource(message) | Self::OutOfMemory(message) => f.write_str(message),
             Self::Submission(message) => f.write_str(message),
             Self::Shader(message) => f.write_str(message),
             Self::Synchronization(message) => f.write_str(message),

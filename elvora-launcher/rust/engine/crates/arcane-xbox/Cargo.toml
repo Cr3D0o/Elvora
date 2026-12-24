@@ -12,6 +12,7 @@ arcane-mem = { path = "../arcane-mem" }
 arcane-platform = { path = "../arcane-platform" }
 binary-reader = { path = "../../../xbox/crates/binary-reader" }
 xbox-detect = { path = "../../../xbox/crates/xbox-detect" }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.29"

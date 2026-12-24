@@ -3,9 +3,11 @@
 Status: implemented and tested on the development Apple M3. This part optimises the existing
 offscreen Metal path and the D3D12.X empty-submission path. A follow-on change adds a real Metal
 window presenter (`arcane-platform::presenter` and `arcane gpu-present`) for RGBA8 test/software
-frames; it does **not** add a game graphics backend, command-list lowering or guest-rendered game
-frames. The runtime still uses the interpreter and the deterministic software GPU, so there is no
-game FPS or game frame-time result.
+frames, and Xbox `xbox-start --window` presents the latest `PresentX` frame through it (older
+unconsumed frames may be dropped); this does **not** add a game graphics backend or command-list
+lowering to general title-rendered frames. The
+runtime still uses the interpreter and the deterministic software GPU, so there is no game FPS or
+game frame-time result.
 
 Estimate announced before implementation: **12–20 engineer-days / 8–14 agent-hours** for an honest
 audit and optimisation of the existing graphics path. A real game graphics backend, a presented
@@ -222,15 +224,18 @@ renderer does not grow these resources over 300 frames.
 window and presents an animated synthetic test pattern, labelled `synthetic_frames: true` and
 `game_frames: false`. `arcane run <elf> [--frames N] --present` connects the runtime's software
 frames to the same presenter through `Engine::run_with_frame_sink`; those are ARCANE's software
-bring-up frames, not guest game frames. `MetalPresenterConfig::activate_application` defaults to
+bring-up frames, not guest game frames. `arcane xbox-start <title> --window` publishes each
+successful guest `PresentX` frame to the main thread and presents it with
+`MetalPresenter::present_frame`, which resizes the source textures to the frame dimensions; the
+bounded check stays headless unless `--window` is passed. `MetalPresenterConfig::activate_application` defaults to
 false so a host that already runs AppKit (such as the SwiftUI launcher) keeps its lifecycle; the
-standalone CLI sets it true. This is a real presented frame path, not a guest game frame or an FPS
-claim.
+standalone CLI sets it true. These are real presented frame paths, not an FPS claim.
 
 ## Remaining limitations
 
-- Guest command lists and guest-rendered frames do not yet reach the presenter. Neither the
-  presenter's synthetic test pattern nor the runtime's software bring-up triangle is a game frame.
+- Guest command lists and general title-rendered frames do not yet reach the presenter. Xbox
+  `PresentX` frames reach the window, but the presenter's synthetic test pattern and the runtime's
+  software bring-up triangle are not game frames.
 - No general D3D12 command-list lowering. Draw, render, copy and state methods on non-empty lists
   still return `E_NOTIMPL`.
 - No AGC/PM4 command processor or general RDNA shader translation. The existing image-copy probe is
@@ -247,9 +252,10 @@ claim.
 
 ## Part 10 handoff
 
-1. Connect guest-produced RGBA8 frames and the reusable renderer to the existing `MetalPresenter`
-   (the runtime software-frame sink and `arcane run --present` are the current bring-up path); add a
-   real per-frame timestamp source and keep synthetic/software results separate from game FPS.
+1. Connect general guest-produced RGBA8 frames to the existing `MetalPresenter` beyond the Xbox
+   `PresentX` path (the runtime software-frame sink and `arcane run --present` are the bring-up
+   path); add a real per-frame timestamp source and keep synthetic/software results separate from
+   game FPS.
 2. Lower real D3D12/AGC command lists: resource bindings, render passes, draws, copies, state cache
    and fence ownership. Replace the `E_NOTIMPL` boundary rather than bypass it.
 3. Add per-resource completion tracking and a bounded frame ring. Do not reuse a target before its

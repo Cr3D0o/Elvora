@@ -11,9 +11,581 @@ D3D12.X device, real buffer/texture resources, real DIRECT/COMPUTE/COPY command 
 `MTLSharedEvent`-backed fences, real command allocators and command-list lifecycle objects, and
 one real GTA VI RDNA image-copy shader compiled and dispatched through Metal now exist on the
 native ARCANE path; resource-barrier and buffer-copy command-list operations now execute, and a
-single-plane `PresentX` can sample a committed render target into an offscreen Metal drawable
-(the console swap-chain equivalent), but guest draw/PSO/root-signature recording, a
-title-requested shader path, on-screen title frame delivery and a title-produced frame do not.
+single-plane `PresentX` can sample a committed render target into a shared Metal drawable (the
+console swap-chain equivalent), and `xbox-start --window` can show that frame in a Metal window.
+A two-plane `PresentX` can also composite a full-output base plane with a sub-rect,
+premultiplied-alpha overlay plane into an offscreen Metal target, and the GTA VI title itself now
+produces two-plane `PresentX` frames offscreen (checksum only; `xbox-start --window` can show the
+latest presented frame in a Metal window). Command-list state recording, render-target clears,
+value writes, pipeline-state creation with native GFX10 stage decoding, and DirectStorage queue
+requests now run; guest draw lowering, GFX10→MSL shader translation and execution, and a title
+boot-screen or complete game frame still do not exist.
+
+## Two-plane `PresentX` frame, high-byte register fix and R8_UINT format (2026-12-22)
+
+The title completed its first real two-plane `PresentX` frame. `D3D12CommandQueuePresentX`
+(slot 118) now accepts one or two planes in any resource state, because the console runtime owns
+the display transition; previously it accepted only one plane and required state `COMMON`, while
+the title's first frame arrived with plane 0 in state `0xc0` and plane 1 in state `0x8` (both
+rejected with `E_INVALIDARG`). Plane 0 must cover the full output; plane 1 may carry a sub-rect
+placement. The Metal backend gained `present_two_planes_offscreen`, which draws the base plane to
+the whole target and then draws the overlay with premultiplied-alpha blending (source `One`,
+destination `OneMinusSourceAlpha`) through a scaled viewport. Cropped source rects and non-zero
+colour spaces still return `E_NOTIMPL`. New focused tests cover the two-plane offscreen blend
+(`present_two_planes_offscreen_blends_the_overlay_with_optional_placement`) and the D3D12
+probe path (`d3d12_two_plane_present_probe_blends_the_overlay_plane`).
+
+The first full run to use this handler (iter45) reported
+`PresentX frame=1 token=0x1 queue=0x14b1d0000 resource=0x14b490000 planes=2 1920x1080 RGBA8Unorm
+checksum=0x943d4ba54321c325 first_pixel=(255,0,255,255)`: plane 0 was a 1920x1080 `RGBA8_UNORM`
+render target in state `0xc0`, and plane 1 was a 3840x2160 `RGBA8_UNORM` target with flags `0x5`
+in state `0x8`. `D3D12CommandQueuePresentX` returned `S_OK` and the title continued. The same
+run created a placed `A8_UNORM` (DXGI format 65) texture; that format is now accepted as a
+console render-target format in metadata (`render_target_format_supported`,
+`format_pixel_format` = `A8Unorm`, `format_name` = `A8Unorm`) while its native Metal texture is
+created without the Metal render-target usage bit, because Metal `A8Unorm` is filter-only on
+Apple GPUs.
+
+The allocator stall of iter42/43 was an interpreter defect, not a title bug: `read_register` and
+`write_register` in `arcane-cpu` mapped `AH`, `CH`, `DH` and `BH` to `registers[4..7]` instead of
+the low bytes of `RAX`..`RBX`. A `movzx eax, ah` in the free-list bitmap lookup therefore read
+`AH` from `RSP` (`0x78`), selected free-list bucket 16, and returned a null slot. High-byte
+registers now read and write their parent registers; focused tests cover the register mapping
+(`high_byte_registers_read_and_write_their_parent_registers`) and the free-list bucket lookup
+(`pool_bucket_lookup_sequence_finds_the_lowest_set_bit`).
+
+After the frame, iter45 stopped at `0x14538eedf` on unsupported opcode `0x02` with bytes
+`c4 e2 79 02 c0`, which is `vphaddd xmm0, xmm0, xmm0` executed twice to sum four weighted hash
+lanes. The VEX path now implements `VPHADDD` (`66 0F 38 02`, 128-bit and 256-bit): adjacent
+dwords are added with wrapping per 128-bit lane, the first two results coming from `vvvv` and the
+next two from `r/m`. Focused tests cover distinct lanes, the guest's double self-add
+(`vex_horizontal_add_dwords_sums_adjacent_lanes`) and the per-256-bit-lane split
+(`vex_horizontal_add_dwords_operates_per_256_bit_lane`).
+
+Iter47 (about 805 seconds, 386,890,898 instructions) passed the hash site and created placed
+640x360 `R32_UINT` (format 42) and 640x360 `R11G11B10_FLOAT` (format 26, five mips) UAV textures,
+raising the totals to 22 resources and 13 live textures, then stopped at `0x140cc2834` (guest
+`int3`) after rejecting a 320x180 `R8_UINT` (format 62) texture requested with render-target and
+UAV flags (`0x5`) at `0x9b5390000`. Format 62 is now accepted as a console render-target format
+(`format_pixel_format` = `R8Uint`, `format_name` = `R8Uint`, in `render_target_format_supported`)
+with a test extension. Iter48 passed that request and created a 1280x720 depth texture at GPU
+address `0xc3a000000` (format 19, typeless `R32G8X24`, mapped to `Depth32Float_Stencil8`) with
+flags `0x4000002`; the `0x04000000` bit is one of the console compression/texture-compatibility
+hints (DCC/HTILE class), which this runtime has no state to preserve, so console hint bits above
+the PC usage bits are now dropped before the PC flags are validated, both for placed textures
+and for the committed-resource3 path (mask `0x84f0_0000`). The run stopped at `0x145707b8c`
+(guest `int3`) on that rejection.
+
+Iter49 (386,586,085 instructions, 796,883 ms execute, exit 0) passed the depth texture and
+created 26 resources in total (10 live buffers, 16 live textures). After the same two-plane
+`PresentX` frame it stopped at `0x140cc2834` (guest `int3`, caller `0x140cc2614`) because a
+256x256 `R11G11B10_FLOAT` render target at `0x9b5450000` (format 26, flags `0x1`) was rejected:
+format 26 was mapped to Metal (`RG11B10Float`) but was missing from
+`render_target_format_supported`. Format 26 and its name `R11G11B10Float` were added with a test
+extension. Iter50 (386,522,183 instructions, 796,792 ms) passed two format-26 targets and stopped
+at the same `int3` and caller after rejecting the next 256x256 render target, `R16G16_FLOAT`
+(format 34, flags `0x1`) at `0x9b5490000`. `render_target_format_supported` now accepts every
+uncompressed colour format that `format_pixel_format` maps to Metal (`2..=4`, `10..=11`,
+`16..=17`, `24`, `26`, `28..=30`, `34..=35`, `41..=43`, `49`, `54`, `56`, `61..=62`, `65`, `87`,
+`91`), `format_name` names all of them, and the validation test checks each one plus
+compressed-format rejection.
+
+Iter51 (412,072,493 instructions, 1,113,263 ms execute, exit 0) passed all of those render
+targets and reached 36 resources (11 live buffers, 25 live textures, no resource failures). It
+ran the same two-plane `PresentX` frame, then the frame loop kept retrying the unsupported
+device slots (slot 86 `CreatePipelineState` grew to 49,811 calls, slot 57 stayed 10,241, slot 67
+42) until worker 21 stopped at `0x144fb0b03` with a guest memory fault: `guest memory at
+0x80004001 cannot supply 8 bytes`. The trace shows worker 21 called fence vtable slot 12
+(`D3D12FenceSlot12`, arguments `[fence=0x14b1e0000, target=2, context, flags=1]`); the runtime
+returned `E_NOTIMPL` (`0x80004001`) as an unverified slot, and the guest kept that return value
+as a pointer and read `[0x80004001]` (`movq (%rdi), %rdx` at `0x144fb0b03`). The guest's wait
+path (`0x144fb0ad0`, called from `0x144fb0a90`/`0x144fb0a50` through the wait-table dispatcher
+`0x1423cf363` -> `0x145eb2a00`) polls `[slot12(fence, target, context, flags)]` with a 56-bit
+wrap comparison and treats `UINT64_MAX` as a removed device.
+
+Console fence slot 12 is now implemented as `D3D12FenceCompletedValueAddress` (4 arguments).
+Each fence allocates an 8-byte completed-value cell after its vtable, initialized to the fence's
+initial value and refreshed from the native `MTLSharedEvent` value whenever slot 12 is called.
+The call returns the guest address of that cell. When the guest memory adapter exposes a shared
+space, the call also registers a native fence waiter for the requested target; the waiter writes
+the fence's latest completed value into the cell so a polling guest thread sees the update
+without calling slot 12 again. The focused queue/fence test now checks the slot-12 cell address,
+its initial completed value, the same-cell reuse for a pending target, and the cell value after
+a queue signal completes.
+
+Full run iter52 (3,384,990 trace lines, exit 0) passed the fence wait: worker 21 called
+`D3D12FenceCompletedValueAddress` three times for fences `0x14b240000`, `0x14b250000` and
+`0x14b260000` (all with target 0), and received the value cells `0x14b2400d0`, `0x14b2500d0`
+and `0x14b2600d0` (each at fence + 0xd0). Slot 86 `CreatePipelineState` grew to 50,450 calls.
+The run then stopped on worker 21 at `0x1456c0178` with unsupported opcode `0x3b` and bytes
+`c4 e2 71 3b e3`, which is `vpminud xmm4, xmm1, xmm3`; the stop registers had `rsp=0xa1f207c10`
+and `rdi=0x100`, and the first return address on the CPU stack was `0x140433409` (`rsi=0xa02c7fc70`).
+The VEX path now implements `VPMINUD` and `VPMAXUD` (`66 0F 38 3B` and `66 0F 38 3F`, 128-bit
+and 256-bit) with unsigned 32-bit comparisons; `VPMINSD`/`VPMAXSD` keep their signed comparisons.
+A focused test (`vex_unsigned_min_and_max_dwords_use_unsigned_comparison`) covers lanes where the
+unsigned and signed results differ and checks both 128-bit and 256-bit forms.
+
+Iter53 (exit 0, 417,633,828 instructions, 1,127,064 ms execute) passed the VPMINUD site and
+created 38 resources (11 live buffers, 27 live textures, no failures), 95 compute pipeline
+states, 5 fences and 625 command lists (626 closes), and completed DStorage. Worker 21 called
+`D3D12FenceCompletedValueAddress` 6 times (18 trace lines), and the frame loop retried the unsupported device
+slots (slot 86 `CreatePipelineState` 50,450 times with `guest_return=0x142479a8d`, slot 57
+10,241, slot 67 42); command-list recording used unverified vtable slots 32 (4 calls), 71 (4),
+52 (4), 72 (3), 74 (2) and the named console handlers `D3D12CommandListSlot131` (6),
+`D3D12CommandListSlot132` (5) and `D3D12CommandListSlot146` (5), and `ExecuteCommandListsX`
+returned `E_NOTIMPL`
+for its 3 calls. The run then stopped on worker 21 at `0x140032596` with a guest memory fault
+(`guest memory at 0xe1fd000000090010 cannot supply 4 bytes`), not an unsupported instruction.
+The faulting instruction is `movl $0xc000b600, (%rax)` inside the engine encoder `0x140032520`,
+which emits an 8-byte command packet (opcode `0xc000b600` plus a state byte) at the write cursor
+`[r14+0x18]` of the buffer object `r14=[ctx+0x127c8]`. Here `ctx=0x95f274580` is the engine
+delta-command context (constructor `0x145861bc0`), `r14=0x14b281950`, and `[r14+0x18]` is
+`0xe1fd000000090010`, the runtime's second command-list token: the engine wrapper field holds
+the runtime D3D12 command-list object (arena object from `D3D12CreateCommandListX`) instead of
+an engine command-buffer object, so the encoder writes into the runtime token table. The same
+field is loaded by `0x1450a6233`, which calls the list's slot 146 with
+`[list, 1, wrapper+0xa0, resource, ctx]`, so the field normally holds a D3D12 command list. A
+static scan found only one writer of the field (`0x14018854d`, inside the lazy-init helper
+`0x140188430`), which stores the value returned by a per-context lookup keyed by an XMem shard;
+that lookup calls the entry's vtable slot `+0x458` (`ResetX`, slot 139, for a runtime list).
+Just before the fault the trace shows two placed `A8_UNORM` textures (2048x2048 at
+`0x9b94d0000`, 1024x1024 at `0x9b98d0000`, layout `0x100`), a texture computer for each, and
+`D3D12ResourceMap` on each returning `E_INVALIDARG` (the only two `D3D12ResourceMap` calls in
+the run; the handler maps shared buffer resources only), then GPU reservations
+`0xc3aef0000`/`0xc3afe0000`, a slot 146/52 pair, `D3D12CreateConstantBufferView`, and GPU
+reservation `0xc3b010000` (size `0x9c0000`). For the next run the unverified command-list and
+queue slot trace lines now print `guest_return=0x...` like the device slot line, and the CPU
+fault stack dump is 1 KiB instead of 512 bytes so the return address of the failing encoder's
+caller (`rsp+0x358`) is printed.
+
+Iter54 (exit 0, 411,928,910 instructions, 1,075,872 ms execute) repeated the same stop with the
+new diagnostics: 38 resources (11 live buffers, 27 live textures, no failures), 95 compute
+pipeline states, 5 fences, 625 command lists (626 closes, 2 resets), 33 command-list calls (all
+unsupported), 3 `ExecuteCommandListsX` calls (all `E_NOTIMPL`), the same device-slot counts
+(86: 50,450; 57: 10,241; 67: 42) and the same two-plane `PresentX` frame (checksum
+`0x943d4ba54321c325`). The 1 KiB stack dump captured the guest return address at `rsp+0x358`:
+`0x1400bfd93`, the instruction after `call 0x140032520` at `0x1400bfd8e` in the engine
+state-emit function `0x1400bfa70` (reached through thunk `0x144f54050`). The next return address
+in the chain is `0x1402aad29`, after `call 0x144f54050` at `0x1402aad24` in the engine
+state-apply routine `0x1402aacf0`, which indexes three static dword tables (`0x149ab3bb0`,
+`0x149ab3b80`, `0x149ab3be0`) with `[ctx+0x12190]` and uses `[ctx+0x127c8]` as an engine
+command-buffer object (write cursor `+0x18`, limits `+0x28`/`+0x30`, grow methods at vtable
+`+0x68`/`+0xa0`/`+0x178`/`+0x3f0`); `0x1400bfa80` loads that field into `rdi` and only calls
+`0x140188430` when it is zero, and `0x140032520` loads it into `r14` as the command buffer to
+write. `0x140188430` binds a per-thread shard to the wrapper (`[wrapper+8]`), registers callback
+`0x14555df10` with the shard allocator, looks the shard up in the global table `0x1475e7360`,
+and stores the returned slot pointer at `[wrapper+0x50]` and the slot value at `[wrapper+0x48]`
+(allocating a slot from the wrapper's own pool at `wrapper+0x20` when the shard is absent).
+The unverified command-list slot trace lines now report the engine return addresses: slot 32
+`0x144e4cac9`, slot 71 `0x144ed46aa`, slot 72 `0x142482b37`, slot 74 `0x142484b12`, slot 52
+`0x1450a62de` and slot 146 `0x1450a624f`.
+
+Iter55 (exit 0, 521,512,794 instructions, 1,127,465 ms execute) passed the encoder fault and
+ran the frame loop: 226 two-plane `PresentX` frames (same checksum `0x943d4ba54321c325`), 678
+queue submissions (3 per frame), 452 fence signals (last value 451), 450 frame-clock waits, 450
+allocators, 625 command lists (1,076 closes, 452 resets), 38 resources, 95 compute pipeline
+states and 5 shared fences, with no CPU fault. The iter53/iter54 fault was the guest
+command-list object layout. The clean-room reference `pixelrush-mac`
+(https://github.com/rajaryan2204/pixelrush-mac), a launcher for the WinMac-16GB engine
+(https://github.com/Dhwaj1108/WinMac-16GB), documents in `crates/winmac-gpu/src/list.rs` that
+the title's inlined command encoder reads the console list object directly: object header at
++0x00..+0x10, list kind at +0x10, put pointer at +0x18, write limits at +0x20..+0x40 and an
+inline scratch area at +0x544/+0x548, and it keeps put and limits zero so every command takes a
+vtable call. Arcane's command-list object had the token table at +0x10, so the title read the
+slot-0 token as the list kind and wrote inline command bytes into the token table. The
+command-list object now has a zeroed 0x960-byte console header (vtable pointer at +0x00, bits
+and reference count at +0x08/+0x0c, list kind at +0x10) followed by the token table at +0x960
+(object size 0xe60), with test assertions for that header. With the fix, command-list calls
+arrived through the vtable: 5,633 unverified slot calls across 18 slots (72: 894, 32: 679; 71
+and 52: 454 each; 74: 227; 75, 70, 50, 48, 47, 36, 34, 24, 23, 22, 21, 20 and 126: 225 each)
+plus named `D3D12CommandListSlot146` calls; `ExecuteCommandListsX` still returned `E_NOTIMPL`.
+The run then stopped on an unresolved import:
+`api-ms-win-core-synch-l1-2-0.dll!InitializeConditionVariable` (probe token `0x14b075120`,
+guest return `0xd5b363779`, args=[`962ac09f8`]) called from the shipped support DLL
+`Bink2Scarlett.dll`, which is mapped at guest base `0xd5b340000`. That static import stayed
+unresolved because the condition-variable exports were only wired for the dynamic
+`GetProcAddress` table. `InitializeConditionVariable`, `WakeConditionVariable`,
+`WakeAllConditionVariable` and `SleepConditionVariableCS` are now in the Windows bind table, so
+imports of `api-ms-win-core-synch-*` bind to the existing condition-variable handler; a focused
+test (`api_set_condition_variable_imports_bind_with_their_microsoft_argument_counts`) covers
+the names and argument counts. The device and queue objects now also carry their console-visible
+headers (device: null constant-buffer address +0x10 = 0, out-of-line flag +0x18 = 1, token
+table at +0x60; queue: kind at +0x10 and description words at +0x14..+0x24, token table at
++0x40) as documented by the same reference engine (`device.rs`, `queue.rs`); iter55 ran before
+those two changes.
+
+Iter56 (exit 0, 516,600,603 instructions, 1,098,979 ms execute) passed the
+`InitializeConditionVariable` import and stopped on the next unresolved import from the same
+support DLL: `api-ms-win-core-processthreads-l1-1-1.dll!SetThreadIdealProcessorEx` (probe token
+`0x14b0752e0`, guest return `0xd5b363aa8`, `rcx=0x1f`, `rdx=0x15b08fc38`, `r8=0`, `r15=0xd5b340000`).
+It produced 214 two-plane `PresentX` frames (checksum `0x943d4ba54321c325`), 642 queue
+submissions, 428 fence signals (last value 428), 427 frame-clock waits, 450 allocators, 625
+command lists (1,052 closes, 428 resets), 6,425 unsupported command-list calls across 58
+unsupported slots, 38 resources, 95 compute pipeline states and 5 shared fences, with no CPU
+fault and the same three unsupported device slots (86, 67, 57). `SetThreadIdealProcessorEx`
+(3 arguments) and `SetThreadAffinityMask` (2 arguments, also imported by `Bink2Scarlett.dll`)
+are now thread exports: each guest thread records its ideal `PROCESSOR_NUMBER` group/number and
+its affinity mask (copied to `OpenThread` aliases), both calls validate group 0 and the
+processor count `GetLogicalProcessorInformation` reports (new shared helper
+`logical_processor_count`), fail with `ERROR_INVALID_PARAMETER` or `ERROR_INVALID_HANDLE`, and
+return the previous processor or previous mask. Focused tests
+(`set_thread_ideal_processor_ex_records_and_reports_the_previous_processor`,
+`set_thread_affinity_mask_returns_the_previous_mask_and_rejects_invalid_bits`) cover both.
+
+Iter57 (exit 0, 515,874,921 instructions, 1,077,833 ms execute) passed both thread calls and
+reached 235 two-plane `PresentX` frames (checksum `0x943d4ba54321c325`), 705 queue submissions,
+470 fence signals (last value 469), 468 frame-clock waits, 450 allocators, 625 command lists
+(0 open, 1,094 closes, 469 resets), 7,033 unsupported command-list calls, 38 resources, 95
+compute pipeline states and 5 shared fences, with no CPU fault. The run then stopped on a
+fatal error from a worker thread: the title created a `Bink2Scarlett.dll` thread (start
+`0xd5b363e10`, parameter `0x962ac0e20`, handle `0x1f`, guest thread 30) and its start routine
+called the unresolved import `api-ms-win-core-errorhandling-l1-1-1.dll!AddVectoredExceptionHandler`
+(probe token `0x14b0751f0`, guest return `0xd5b363e97`). The Bink wrapper registers a filter at
+mapped `0xd5b3423a0` (returns -1 only when `ExceptionRecord->ExceptionCode` is the MSVC
+thread-name exception `0x406D1388`), calls `RaiseException(0x406D1388, 0, 6, args)` and then
+`RemoveVectoredExceptionHandler`. `AddVectoredExceptionHandler`, `RemoveVectoredExceptionHandler`
+and `RaiseException` now bind (Windows bind table, argument counts 2/1/4) and run in the
+dispatch layer: the thread runtime keeps a per-process vectored-handler list (`First` handlers
+at the front), and `RaiseException` builds `EXCEPTION_POINTERS`/`EXCEPTION_RECORD`/`CONTEXT` in
+a temporary guest page (15-parameter limit), calls each handler in order through a nested
+interpreter (100,000,000-instruction bound), resumes from the context on
+`EXCEPTION_CONTINUE_EXECUTION` (-1) or tries the next handler on `EXCEPTION_CONTINUE_SEARCH`
+(0), and stops the run with `unhandled guest exception 0x… raised at 0x…` when no handler
+continues. The captured `CONTEXT` now uses the documented x64 register offsets (0x78 + 8·n,
+RIP at 0xf8) instead of 16-byte slots. Focused tests
+(`vectored_handlers_dispatch_raised_exceptions_and_the_context_controls_resume`,
+`api_set_exception_imports_bind_with_their_microsoft_argument_counts`) cover the registry, the
+thread-name exception filter, an unhandled exception stop and a context edit that resumes with
+the changed `RAX`.
+
+Iter58 (exit 0, 516,954,290 instructions, 1,106,142 ms execute) passed the Bink thread start
+(`AddVectoredExceptionHandler`, `RaiseException` and `RemoveVectoredExceptionHandler` were all
+called) and reached 236 two-plane `PresentX` frames (checksum `0x943d4ba54321c325`), 708 queue
+submissions, 472 fence signals (last value 471), 471 frame-clock waits, 450 allocators, 625
+command lists (1 open, 1,097 closes, 473 resets), 7,089 unsupported command-list calls, 44
+resources (11 live buffers, 33 live textures, no failures), 95 compute pipeline states and 5
+shared fences, with no CPU fault; the last method was `D3D12CommandListResetX` (`S_OK`). The
+run then stopped on a fatal error from worker 9: the unresolved import
+`api-ms-win-crt-convert-l1-1-0.dll!strtod` (probe token `0x14b077480`, guest return
+`0x145270e4d`). The caller is the engine number parser `0x145270e30`: it calls
+`strtod(str, &endptr)`, checks `*endptr` for a `#` integer suffix (then `_strtoui64` at IAT slot
+`0x146794730` or `strtol` at `0x146794760`) and returns the value in XMM0. `strtod`, `strtof`
+and `atof` now run in the dispatch layer (`crt_number`), writing the double or float bits into
+XMM0 and the end pointer after the number; the C-locale scanner takes the longest valid prefix
+(decimal with optional fraction and exponent, hex float with `p` exponent, `inf`/`infinity`,
+`nan(...)`, 1 MiB input cap). The integer family `strtol`, `strtoll`, `strtoul`, `strtoull`,
+`_strtoi64`, `_strtoui64`, `atol` and `atoll` now bind and run in `windows.rs` with leading C
+white space, sign, `0x`/leading-zero bases for base 0 and 16, bases 2..36, 32/64-bit signed and
+unsigned saturation (unsigned negation wraps), and the end pointer left at the original string
+when no conversion happens. Focused tests (`strtod_parses_decimal_hex_and_special_values_with_endptr`,
+`strto_integer_family_handles_bases_signs_and_saturation`,
+`crt_number_hook_returns_the_double_in_xmm0_and_writes_endptr`) cover the family.
+
+Iter59 (exit 0, 517,473,300 instructions, 1,110,413 ms execute) passed the CRT number-conversion
+family (1,189 `atoi` calls) and reached 234 two-plane `PresentX` frames (same checksum
+`0x943d4ba54321c325`), 702 queue submissions, 468 fence signals and 7,029 unsupported
+command-list calls. The console list slot map was confirmed against the reference slot table
+(slots below 59 keep desktop order, slots 59 and up shift by two, newer slots 142 and 146
+included): 12/13/14 draws and dispatch, 20-26 graphics state, 32 heaps, 34/36 graphics root
+signature and table, 47/48 input views, 50 render targets, 52 clear, 70 depth bounds, 71/72
+bottom-of-pipe writes, 74 wait, 75 depth order, 126 shading rate, 131/132 sync, 139 ResetX, 142
+sample mask and 146 barrier groups. The run then stopped on worker thread `0x1458bc3b6`
+executing `vpermpd $0x39, 0x40(%rdx), %ymm0` (`c4 e3 fd 01 42 40 39`, caller `0x1453ec0f0`
+loading pipeline configuration); `arcane-cpu` now executes VPERMPD (`0xc4` map 3 opcode `0x01`
+with the second immediate byte) through the same qword permute as VPERMQ, register and memory
+operands both accepted. Focused test `vex_permute_doubles_selects_qword_lanes_from_register_and_memory`
+covers it.
+
+Iter61 (exit 0, 516,289,494 instructions, 1,124,613 ms execute, 458,937 instructions/s) is
+the first run that decodes the console native GFX10 shader containers carried in the `DXIL` part
+of each pipeline-state stage blob. The `pixelrush-mac` repository and the earlier WinMac-16GB
+reference were used as layout facts only; no code was copied. New module
+`arcane-xbox/src/native_shader.rs` walks the DXBC container (`DXIL` part -> `XDAT` index ->
+`XBCH` entry -> zlib -> `FSSM` program), reads the slot table (LS/HS/ES/GS/VS/PS at +0x08..+0x30,
+MS at +0x48, CS at +0x60, `0xdeadbeefdeadbeef` = absent), and for each 0x54-byte stage record keeps
+the GFX10 code words, the first `s_endpgm` marker index (`s_endpgm`, `s_endpgm_saved`,
+`s_endpgm_ordered_ps_done`), wave32 flag, VGPR/SGPR counts, LDS bytes, 20-byte root layout
+entries, 20-byte used-resource entries, and the stage data (VS/MS input/output semantics, PS
+input semantics and 8+1 MRT export patch offsets, CS thread dimensions). Missing `s_endpgm` is
+recorded (`endpgm_word = None`) without rejecting the program; malformed containers return an
+explicit reason and never fail the pipeline-state create. `D3D12CreatePipelineState` (slot 86)
+now decodes each stage blob after validation, stores counts
+(`native_shader_decodes`, `native_shader_stages`, `native_shader_decode_failures`,
+`last_native_shader_error`), and attaches a fingerprint-deduplicated
+`Arc<NativeProgram>` to the `PipelineStateRecord` (`native_programs` cache, content equality
+checked on fingerprint match). The title run decoded all 50,467 slot-86 graphics pipeline
+states with 0 failures and 0 rejections (the 95 slot-62 compute pipelines carry `native = None`):
+every program has one VS and one PS stage, every stage has an `s_endpgm` marker, all stages are
+wave64 (`wave32=false`), stage code sizes span 64..1104 words in 16 distinct sizes, and the
+50,467 programs collapse to 476 distinct stage-pair signatures. The first six pipeline states
+(the static `VS_Clear` / `PS_Clear` containers) decode to VS 96 words (`endpgm=58`, 8 VGPRs, 12
+SGPRs, 1 root entry, 1 used resource, 1 output) and PS 64 words (`endpgm=18`, 6 VGPRs, 13
+SGPRs, 1 root entry, 1 input, 1 export patch). The 119 pipeline states using root signature
+0x14bb20000 (the stream class of the refused draw's bound pipeline 0x14c7375d0; 102 of them use
+VS 912-byte / PS 884-byte containers) decode to 10 distinct signatures; 102 of them share VS 64
+words
+(`endpgm=27`, 6 VGPRs, 12 SGPRs, 2 root entries, 1 used resource, 1 input) and PS 64 words
+(`endpgm=24`, 6 VGPRs, 12 SGPRs, 2 root entries, 1 used resource, 1 export patch). The run presents 256 frames (iter60: 270) with
+the same checksum `0x97d30483e5dd6325` and first pixel (0,0,0,0), 50,562 live pipeline states
+(`metal_lowered=0`), 8,173 command calls, 254 unsupported calls (iter60: 8,619 and 268, with the
+refused `D3D12CommandListSlot12` `DrawInstanced`), and the same worker-thread `int3` stop at
+0x14374f361. Decoding and retaining the stage code is a prerequisite for shader lowering; no
+GFX10 instruction is translated or executed yet, so `metal_lowered` stays 0 and the draw stays
+refused.
+
+Iter60 (exit 0, 516,494,370 instructions, 1,146,402 ms execute, 450,403 instructions/s) is
+the first run with the smallest real command-list and pipeline lowering. Device slot 86
+`D3D12CreatePipelineState(this, {size, stream}, iid, out)` now parses the console subobject
+stream (kind 0 root signature, kinds 1..=6/23/24 shader bytecode with a null-pointer/zero-size
+stage skipped, other kinds sized from the reference table) and created 50,467 reference-counted
+graphics pipeline states beside the 95 slot-62 compute pipelines (50,562 live, `metal_lowered=0`).
+Pipeline-state object storage moved from one 64 KiB guest-heap allocation per object to 208-byte
+objects packed in 64 KiB pages: a first iter60 run created 3,816 pipeline states and then hit
+`E_OUTOFMEMORY` 2,591 times because the old per-object granularity exhausted the 256 MiB guest
+heap (`guest_heap_peak` 268,435,456); the packed run ends with `guest_heap_peak` 26,542,080 and
+no failed pipeline-state create. Command-list setters now validate and record console list state
+(topology, viewports, scissors, blend factor, stencil ref, sample mask, pipeline state,
+descriptor heaps, graphics root signature and table, index and vertex buffer views, render
+targets, depth order, shading rate, barrier groups as one global UAV barrier, value writes and
+waits) and `ClearRenderTargetView` lowers to a real Metal render pass (clear colour, store) in a
+batched `MetalClearBatch` submission; a rectangle-scoped clear remains a recorded `E_NOTIMPL`.
+`ExecuteCommandListsX` now executes closed lists: 540 calls, 272 returned `S_OK` (540
+`ClearRenderTargetView` calls accepted and executed, 1,068 `Write64` and 540 `Write32`
+bottom-of-pipe writes accepted, applied when the list executes, 270 `Wait64` calls accepted and
+evaluated after the writes), 268 returned `E_NOTIMPL` because a recorded
+`D3D12CommandListSlot12` (draw) has no Metal lowering; the run counted 8,619 command-list calls,
+8,351 of them accepted and 268 refused as recorded draws. Frames presented rose to 270 two-plane `PresentX` frames (tokens 1..0x10e, ping-pong
+plane-0 resources 0x14b600000 and 0x14b610000), all with checksum `0x97d30483e5dd6325` and
+first pixel `(0,0,0,0)`, a different frame content from iter59. The run then stopped on a
+worker-thread guest breakpoint at `0x14374f361` (`stop: kind=host`, `guest thread failed`),
+reached when the check called at `0x14374f340` returned zero right after
+`XMemMapPhysicalPagesScatter count=4136 mapped=4136 unmapped=1` and
+`D3D12CommandQueueSignal(fence 0x14b1e0000, value 0x21c)` returned `S_OK`; 5 fences, 540 queue
+signals, 6 live queues and 812 queue submissions were recorded.
+
+## View descriptors, allocator slot 9 and full console vtable update (2026-12-22)
+
+Slot 62 `D3D12CreateComputePipelineStateX` and `RtlPcToFileHeader` are no longer stops: the
+next full run created 53 compute pipeline states and 19 root signatures, and passed through
+585 command-list create/close pairs and the 4K/1080p texture setup. That run reported
+unsupported device slots 17, 19, 20, 21, 24, 61, 70 and 86; slots 57 and 67 were also refused
+(the title falls back from slot 67 to slot 62, where compute PSO creation succeeds).
+
+Device slots 17 (CBV), 18 non-null SRV, 19 (UAV), 20 (RTV), 21 (DSV), 24
+(`CopyDescriptorsSimple`), 61 (`CreateSamplerX`), 70 (placed SRV) and 71 (placed UAV) now
+validate the destination against the matching descriptor heap and validate live resource
+handles before writing a tagged descriptor record into guest descriptor memory. The RTV/DSV
+records follow the heap's 112/128-byte stride; sampler copying between CPU and GPU handle
+ranges is supported. These records are a runtime-owned descriptor representation only: they
+are not lowered to Metal views, so no texture sampling or render target is claimed. Slot 86
+(`CreatePipelineState` stream) stays `E_NOTIMPL` because it requires the full shader pipeline
+lowering path.
+
+The run then stopped after about 704 seconds in worker 21 with `RIP=0` and `rax=0x14b2702b0`,
+`rcx=0x14b2702a0`. Those addresses are the vtable and storage of the third guest command
+allocator (`16 + 9*8` bytes aligned to 0x60 from the allocator arena at `0x14b2701e0`), so the
+title called allocator slot 9, which the 9-entry table left as zero. Console allocator slot 9
+is the memory-callback registration (three arguments, void result). The allocator table is
+now 16 entries: slot 9 accepts and ignores the callback pointers, and slots 10-15 are explicit
+`E_NOTIMPL` methods. The other console object tables are also filled to their full sizes
+(command list 160 entries; fence, pipeline state, descriptor heap and root signature 24;
+resource 32) with explicit refusal names instead of null entries, so an unobserved method
+returns `E_NOTIMPL` rather than jumping through a null vtable slot. The interpreter prints a
+`[CPU-STACK]` line on a guest CPU error under `ARCANE_TRACE=1` for diagnosis. The next full run (iter36, 716 seconds) confirmed the allocator fix: the title called
+`D3D12CommandAllocatorMemoryCallback` on the third allocator, received `S_OK`, and continued.
+No view slot was listed as unsupported; only slots 86, 67 and 57 remained refused. The run then
+stopped in worker 21 with a guest `int3` at `0x142474ce1`. The caller called command-list vtable
+slot 139 through a wrapper at `0x142474cc0` and executed `int3` when the HRESULT was negative.
+Slot 139 is console `ResetX(this, allocator, initial pipeline state, flags)`; it arrived with a
+closed list, a valid allocator, a null initial pipeline state and zero flags. The earlier
+generic slot handler refused it because the list was closed. Slot 139 now uses the existing
+`D3D12CommandListReset` path (closed list, matching allocator type, idle allocator, null initial
+pipeline state, ignored flags) and returns `S_OK`. A focused test covers the `ResetX` vtable
+entry, reset, close and empty submission.
+
+The next full run (iter37, 723 seconds) passed `ResetX` and reached 95 compute pipeline states.
+After `ResetX` the title called command-list slots 32 (descriptor heaps), 71/72 (write32/write64),
+52 (clear RTV) and 74 (wait64); all returned `E_NOTIMPL` and the title continued. It also called
+slot 146 (barrier groups) and `D3D12CommandQueueExecuteCommandListsX`, then stopped in worker 21
+on an unsupported AVX instruction at `0x142240905`: bytes `c4 e2 79 0e c0`, which is
+`vtestps xmm0, xmm0`. The decoder now implements `VTESTPS` (32-bit lane sign bits) and `VTESTPD`
+(64-bit lane sign bits), each for 128-bit and 256-bit operands, setting ZF/CF from sign-bit
+intersection and sign-bit exclusion without modifying the operands. Three focused tests cover
+the sign-only mask, the qword mask and the high YMM half.
+
+The next full run (iter38, about 12 minutes) passed the VTESTPS site and reached the title's
+message pump in worker 21. The pump calls `PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)` in a loop
+and dispatches each returned message; the import was unresolved, so it trapped. The virtual
+window layer has no message queue, so `PeekMessageA` and `PeekMessageW` now return `FALSE`
+(no message) and leave the MSG buffer untouched, with a five-argument signature and a focused
+test. The title's other imports from the message modules are `TranslateMessage` and
+`DispatchMessageA`; they stay unresolved and are only called if a message is actually queued.
+
+The next full run (iter39, 707 seconds) passed the message pump and stopped in worker 21 on an
+unsupported instruction at `0x1455ac43e`: bytes `f0 48 0f c7 0f`, which is
+`lock cmpxchg16b [rdi]`. The interpreter now implements `CMPXCHG16B` (16-byte compare and swap
+of `RDX:RAX` with memory, replacing it with `RCX:RBX` on equality and loading the accumulator
+pair on mismatch) and legacy `CMPXCHG8B` (the 64-bit `EDX:EAX`/`ECX:EBX` form), both under the
+existing guest atomic lock, updating only ZF. Two focused tests cover the matching and
+mismatching paths.
+
+The next full run (iter40, 704 seconds) passed both compare-exchange forms and stopped in worker
+21 at `0x1419bdf1b` on an unsupported VEX instruction: bytes `c5 fe 5b db`, which is
+`vcvttps2dq ymm3, ymm3` inside a float-to-integer packing sequence. The VEX 256-bit path now
+implements `VCVTTPS2DQ` for eight single-precision lanes, truncating toward zero and producing
+the integer indefinite `0x80000000` for NaN, infinities and out-of-range values; the existing
+128-bit form uses the same helper. A focused test covers all eight lanes, including the
+boundary and indefinite cases.
+
+The next full run (iter41, 711 seconds) passed the 256-bit conversion and stopped at
+`0x1419bd678` on another VEX instruction: bytes `c4 43 7d 08 c9 09`, which is
+`vroundps ymm9, ymm9, 9` (floor mode). The VEX rounding path now handles both 128-bit and
+256-bit `VROUNDPS` using the immediate's two rounding-mode bits (nearest-even, floor, ceiling
+truncate) for all four or eight lanes. A focused test covers floor with the reserved bit set
+(`imm8 = 9`) across all eight lanes, including infinities. The next full run is in progress;
+the title has not yet presented a boot-screen frame.
+
+## Query-heap job objects and DirectStorage token-collision update (2026-12-22)
+
+After the `vextractf128` fix, the title's four 4x MSAA placed textures (1x1 RGBA8 colour at
+`0x9b2070000` and 1x1 depth format 19 at `0x9b2080000`) succeeded. The next stop was a guest
+null-pointer read at `0x1424840c5` (`movq 0x48(%rax), %rcx` with `rax=0`), which the worker
+reported as `guest memory at 0x48 cannot supply 8 bytes`. A temporary guest-memory dump showed
+the title's four-slot job table at `0x14a943a0c`: all four primary job pointers were non-null,
+but all four secondary pointers (`+0x2c..+0x44` in dwords) were null. The initialiser at
+`0x14247af60` builds those secondary objects through `0x1419f48e0` with `cl=1`; its type-1 path
+created a 0x70-byte object, then called `0x142481aa0` to initialise it, and returned null when
+that call reported failure.
+
+Tracing `0x142481aa0` showed the real cause: it called device slot 39 (vtable offset `0x138`)
+with `(this, {kind, count, nodes}, IID_ID3D12QueryHeap, out)`, which was unmapped and fell
+through to `D3D12DeviceUnsupported` (`E_NOTIMPL`). The title therefore discarded all four job
+objects. Slot 39 is now `D3D12CreateQueryHeap` with a real tokenised COM object (IUnknown,
+`GetDevice`, `SetName` and explicit refusals for the rest). The next call in the same helper,
+slot 27 `D3D12CreateCommittedResource` for a 352-byte readback buffer with initial state
+`COPY_DEST` (`0x400`), then failed as a "buffer descriptor is invalid" because the title sets
+the console descriptor's layout field to `1`; buffers now accept both layout values 0 and 1.
+`D3D12CreateQueryHeap` created four `kind=0 count=2460` query heaps and one `kind=2 count=4`
+query heap, and both committed-buffer calls succeeded in the next run.
+
+That unblocked the job workers, which immediately exposed a token-range collision: the new
+query-heap token base had been placed at `XG_TEXTURE_COMPUTER_TOKEN_BASE + 0x10_000`, the same
+range the DirectStorage queue objects already use. As a result a queue's
+`EnqueueRequest`/`EnqueueStatus` call sites dispatched as `D3D12QueryHeapGetPrivateData`/
+`SetPrivateData` and returned `E_INVALIDARG`, so the status slot never completed and the title
+spun on `DStorageStatusIsComplete(0x14bc80000, 0)`. The query-heap range now sits above
+`DSTORAGE_STATUS_TOKEN_BASE`, with a unit test asserting its tokens do not overlap the
+DirectStorage queue/status, device, resource or root-signature ranges. A rerun after that fix
+dispatched `DStorageQueueEnqueueStatus` correctly and marked the status slot complete, then
+reached a new interpreter stop after the job workers' long compute phase: unsupported opcode
+`0x01` at `0x144e8aa70`, which is AMD `clzero` (`0f 01 fc`). The instruction now zeros the
+64-byte cache line containing RAX (low six address bits ignored; RAX and RFLAGS unchanged), with
+a focused interpreter test. The next full run is in progress; the boot screen is still not
+reached.
+
+## Allocation-info2, placed textures and `vextractf128` update (2026-12-22)
+
+Device slot 108 is now `D3D12GetResourceAllocationInfo2` with the console hidden-return order
+`(out, this, visibleMask, count, descs, each)`. It writes the 16-byte aggregate
+`{SizeInBytes, Alignment}` and, when `each` is non-zero, one 24-byte
+`D3D12_RESOURCE_ALLOCATION_INFO1 {Offset, Alignment, SizeInBytes}`. Allocation queries over a
+valid description whose format has no Metal mapping now return a conservative four-bytes-per-texel
+footprint instead of `E_INVALIDARG`, and the DXGI format table covers the 96-bit, 16-bit float,
+16-bit integer, typeless depth and BC2/BC3/BC5 families used by console descriptions. Focused
+tests cover slot 108's aggregate and per-resource records and the fallback footprint.
+
+Re-running the title after the slot-108 change showed the real next stop. The first slot-108 call
+succeeded and the title called `D3D12CreatePlacedResourceX` (slot 133) for a **texture** at GPU
+address `0x9b2070000`; the runtime refused placed textures with `E_NOTIMPL`. On the error path the
+title repeated the allocation queries, which then returned `E_INVALIDARG`; its own check of the
+unwritten allocation size trapped at `int3` `0x140abfe1b` (return site `0x140abfe0d`). The
+earlier slot-108 trap at 11:41 in the previous run was this placed-texture error path, not a
+wrong slot-108 field layout: the title had not exited at the 10-minute snapshot, and it crashed
+at 11:41.
+
+`D3D12CreatePlacedResourceX` now creates real Metal textures as well as buffers. It accepts 1D,
+2D, 3D and array/list textures with console layout values `0x100..=0x105`, masks the Xbox
+creation-only flag bits, validates format/dimension/sample/mip/flag rules, maps a barrier initial
+layout (the title passes layout 6, shader-resource) into tracked resource state, allocates the
+Metal texture, and registers the guest GPU virtual-address range. Release unregisters that range
+and never caches a placed resource. Formats 19–22 map to `Depth32Float_Stencil8` and format 44 to
+`Depth24Unorm_Stencil8`; depth targets now use the same 64 KiB tiled footprint path as render
+targets for allocation queries. A focused test creates a 128x128 placed RGBA8 render target at a
+guest GPU address, checks its state, footprint and range, and releases it.
+
+With those changes the next run created two placed textures successfully: a 1x1 RGBA8 render
+target at `0x9b2070000` and a 1x1 depth texture (format 19) at `0x9b2080000`. The title then
+called device slot 20 `CreateRenderTargetView` and slot 21 `CreateDepthStencilView` (both still
+return `E_NOTIMPL`), made 10,312 calls to device slot 70 (placed shader-resource views, still
+`E_NOTIMPL`), and stopped in the CPU interpreter at `0x145c87293` with unsupported opcode `0x19`
+for `c4 c3 7d 19 c2 01` (`vextractf128 xmm10, ymm0, 1`). The VEX map-3 opcode `0x19` is now
+implemented and unit-tested for both 128-bit lanes. This is real loading/initialisation progress;
+the title still has no draw/PSO/root-signature lowering, no computed view descriptors and has not
+reached its own `PresentX`, so it does not reach a boot screen yet.
+
+## DirectStorage, texture-computer and scatter-map update (2026-12-22)
+
+The next stops on the real-title path are now handled:
+
+- `XGCreateTextureComputer` returns a reference-counted guest COM object with guest vtable
+  tokens. Its linear layout uses the `D3D12_RESOURCE_DESC` dimensions and format block size;
+  `GetResourceSizeBytes`, `GetResourceBaseAlignmentBytes`, `GetMipLevelOffsetBytes`,
+  `GetTexelElementOffsetBytes`, `CopyIntoSubresource` and `CopyFromSubresource` work. Copy row
+  pitches are masked to 32 bits because the title leaves stale high dword bits on its stack.
+  The observed texture computer is `0x14b9d0000`: 3D 256x128x1, one mip, format 61, size 32768,
+  alignment 4096.
+- `XMemMapPhysicalPagesScatter` validates parallel 64 KiB target-VA and PFN arrays, groups
+  contiguous mappings and unmaps, skips target address 0, and returns BOOL. The observed call
+  mapped `6720` of `6720` pages and unmapped `0`.
+- DirectStorage factory slots 5 `CreateStatusArray` and 10 `CreateQueue` return guest COM
+  objects. Queue methods now match the Xbox ABI: slot 3 `EnqueueRequest`, slot 4 `EnqueueStatus`,
+  slot 5 `EnqueueSignal`, slot 6 `Submit`, slot 7 `CancelRequestsWithTag`, slot 8 `Close`; status
+  slots 3 and 4 are `IsComplete` and `GetHResult`. Requests read the 0x48-byte console layout,
+  copy from a game file handle or guest memory, inflate zlib when option bit 0 is set, and write
+  to guest memory or physical-page lists. Requests complete synchronously, so status entries are
+  complete by the time the title polls them. A unit test covers a compressed file request, a
+  plain memory request, status completion and `GetHResult`.
+
+A rebuilt headless check (`ARCANE_TRACE=1 ARCANE_TRACE_D3D12=1 ARCANE_TRACE_RIP=1 arcane
+xbox-start "/Volumes/T7 Shield/PS5/GTA6" --execute 1200000000`) ran for more than 10 minutes
+without a crash. It created the D3D12.X device, the texture computer, the scatter mapping and
+DirectStorage queue/status objects, then completed 4199 compressed file requests in five
+queue batches with no request failures (each observed destination was 64 KiB). The main thread
+then polled `WaitForSingleObject(handle 0x11ae, 0)` at `0x145441bec` and `Sleep(10 ms)` at
+`0x1423cef51` while worker `guest-21` executed its FNV/AVX2 asset-processing loop (over 21.7
+billion instructions by the 10-minute check, with rip samples in `0x14248e...`, `0x144efd...`
+and `0x145a91...`). The process was still alive at 10 minutes 18 seconds; it had not reached a
+title `PresentX` or exited. The `--execute` budget limits the main entry; worker threads use no
+finite budget, so this run shows a crash-free resident window, not completed loading.
+
+## Descriptor increment and `vpblendw` update (2026-12-21)
+
+The next two stops from the 320M-instruction check are now handled. Device vtable slot 15 is
+`D3D12GetDescriptorHandleIncrementSize`. The trace now records the guest return address, and
+showed slot 15 entered through `call *0x78(%rax)` at `0x145c5ff2f` inside function
+`0x145c5ff00` (return address `0x145c5ff32`), called from `0x142478e22` inside `0x142478440`.
+The handler validates the heap type and returns the console strides established by public
+sibling evidence ([`d3d12x.md`](https://raw.githubusercontent.com/sammwyy/xvalkyrie/main/docs/research/d3d12x.md),
+[`device.cpp`](https://raw.githubusercontent.com/sammwyy/xvalkyrie/main/src/runtime/modules/d3d12x/device.cpp)):
+32 bytes for CBV/SRV/UAV, 16 for sampler, 112 for RTV and 128 for DSV; an unknown type returns 0
+with an `E_INVALIDARG` note. The following stop at `0x145c5ff9d` was
+`c4 e3 79 0e f1 11`, decoded as `vpblendw xmm6, xmm0, xmm1, 0x11`. The interpreter now
+implements VEX `0F3A 0E` (`vpblendw`) for 128- and 256-bit operands using the imm8 word mask.
+
+A rebuilt release bounded check (`ARCANE_TRACE_D3D12=1 arcane xbox-start
+"/Volumes/T7 Shield/PS5/GTA6" --execute 320000000`) executes about 289.6 million instructions
+(guest-thread interleaving varies the exact count). The GDK heap is now lazily reserved at
+256 MiB and can serve a plain 185 MiB heap allocation. The title's observed 185 MiB
+`XMemVirtualAlloc` request is a `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER` reservation that the
+runtime reserves lazily, splits and replaces in the guest space; it no longer returns 0. `D3D12CreatePlacedResourceX` now compares
+the 32-bit `InitialLayout` enum, so the title's `0xffffffff` undefined layout is accepted and
+five resources are created (265,396,224 native bytes estimated). H GFX reports `last method
+"slot 62 (unsupported)" hr=0x80004001; unsupported slots [19, 17, 70, 20, 62]`, and the run
+still makes no `PresentX` attempt. The next stop is an unresolved import,
+`api-ms-win-core-rtlsupport-l1-1-0.dll!RtlPcToFileHeader`, at guest return `0xd5b12643a` (the
+return address shifts with the support-DLL window, which moved with the larger heap), with no
+frame presented. Earlier references in the frame clock update below to slot 15 and opcode `0x0e`
+are historical.
 
 ## Frame clock update (2026-12-20)
 
@@ -44,6 +616,26 @@ the main thread stopped at `WaitForSingleObject` instead of waiting forever for 
 a unit test, and an integration test presents a token issued by `WaitFrameEventX` through
 `PresentX` and verifies that `GetFrameStatisticsX` reports a later flip time. References below to slots 78/79 always
 returning `E_NOTIMPL` are historical.
+
+## Xbox window presentation update (2026-12-21)
+
+`arcane xbox-start <title> ... --window` now opens a real 1280x720 AppKit window with a
+`CAMetalLayer`; Play passes `--window` automatically, while the bounded check without `--window`
+stays headless. A successful `PresentX` publishes its real RGBA8 presentation-pass pixels to a
+bounded latest-frame slot shared with the main thread; older unconsumed frames are dropped and
+counted. The main thread pumps window events and presents the newest
+frame through `MetalPresenter::present_frame`, which reallocates the two source textures when the
+frame dimensions change. Guest worker threads never call AppKit. H GFX reports the window in its
+`presenter=` field, and J RENDER reports the number of frames shown in the window.
+
+A bounded probe run
+(`ELVORA_ARCANE_PRESENT_PROBE=1 arcane xbox-start "/Volumes/T7 Shield/PS5/GTA6" --execute 2000000 --window`)
+opened the window and presented the probe's 16x16 four-colour `PresentX` frame:
+`window: presented 1 frame(s), dropped 0` and `J RENDER: PARTIAL — presented 1 frame(s) in the
+Metal window`. The 320M-instruction run accepted the frame clock and stopped at worker thread 21's
+unsupported opcode with the probe frame shown. The real title has still not reached its own
+`PresentX`, so this is window presentation of a real guest render-target frame, not a claim that
+the title renders or is playable.
 
 ## Command infrastructure update (2026-12-20)
 
@@ -131,8 +723,9 @@ traces (frame token, queue, resource, dimensions, format, checksum, first pixel)
 trace when `ARCANE_TRACE` is enabled. The app-level `d3d12_present_probe` creates a 16x16 guest
 RGBA8 render target, seeds a four-colour frame, calls `PresentX` through the queue vtable, and
 checks `PresentX frame=1 ... 16x16 RGBA8Unorm ... first_pixel=(255,0,0,255)`. This is a real
-presented offscreen frame from a guest render-target resource, but the real title has not been
-re-run to reach `PresentX` and no on-screen title frame is claimed.
+presented frame from a guest render-target resource; the 2026-12-21 window update above shows it
+in a Metal window, but the real title has not reached `PresentX` and no on-screen title frame is
+claimed.
 
 ## Part 7 command allocators and lists (2026-12-05)
 
@@ -798,6 +1391,9 @@ do not treat the formatter, GameInput tests, file opening or archive opening alo
 title stage. The historical `0x140fc2490` stop belongs to the superseded trace.
 
 ## Honest limits
+
+This section records the limits at the 2026-12-03 point; the dated sections above supersede these
+numbers.
 
 - The title has reached graphics-device initialization, but not a command queue, a rendered frame,
   or gameplay. The current real-title run is read-only and does reach the DirectStorage factory,

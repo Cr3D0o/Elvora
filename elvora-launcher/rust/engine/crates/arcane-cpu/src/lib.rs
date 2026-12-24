@@ -389,22 +389,22 @@ impl VirtualTsc {
     }
 }
 
-thread_local! {
-    /// Diagnostic trace window inherited by interpreters created on this thread. Nested
-    /// interpreters (a CRT initializer, for example) run on the same thread and pick it up
-    /// without threading a configuration through every host call.
-    static DEFAULT_TRACE: std::cell::Cell<Option<(u64, u64, u32)>> = const { std::cell::Cell::new(None) };
-}
+/// Diagnostic trace window inherited by interpreters created later on any thread.
+static DEFAULT_TRACE: std::sync::Mutex<Option<(u64, u64, u32)>> = std::sync::Mutex::new(None);
 
-/// Sets the diagnostic trace window for every interpreter constructed afterwards on this thread.
+/// Sets the diagnostic trace window for every interpreter constructed afterwards.
 /// It only writes log lines; it never changes guest state.
 pub fn set_trace_range(start: u64, end: u64, budget: u32) {
-    DEFAULT_TRACE.with(|trace| trace.set(Some((start, end, budget))));
+    *DEFAULT_TRACE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((start, end, budget));
 }
 
 impl Interpreter {
     pub fn new() -> Self {
-        let default_trace = DEFAULT_TRACE.with(std::cell::Cell::get);
+        let default_trace = *DEFAULT_TRACE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self {
             max_instructions: Some(1_000_000),
             stack_top: None,
@@ -427,6 +427,12 @@ impl Interpreter {
     pub fn with_instruction_limit(mut self, limit: u64) -> Self {
         self.max_instructions = Some(limit);
         self
+    }
+
+    /// Changes the instruction budget for the next execution call. This lets a windowed run
+    /// execute in bounded slices while still stopping at the exact caller budget.
+    pub fn set_instruction_limit(&mut self, limit: Option<u64>) {
+        self.max_instructions = limit;
     }
 
     /// Sets the initial guest stack pointer. The stack pages must already be writable in the
@@ -502,6 +508,10 @@ impl Interpreter {
         memory: &mut dyn Memory,
         mut state: GuestState,
     ) -> Result<RunResult, CpuError> {
+        static RIP_TRACE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let rip_trace =
+            *RIP_TRACE_ENABLED.get_or_init(|| std::env::var_os("ARCANE_TRACE_RIP").is_some());
+        let mut next_rip_report = 25_000_000_u64;
         let mut executed = 0_u64;
         self.last_instructions = 0;
         self.last_state = None;
@@ -522,6 +532,20 @@ impl Interpreter {
                     self.last_state = Some(state.clone());
                     return Err(CpuError::InstructionLimit(limit));
                 }
+            }
+
+            if rip_trace && executed >= next_rip_report {
+                next_rip_report = next_rip_report.saturating_add(25_000_000);
+                eprintln!(
+                    "[RIP] thread={} rip=0x{:x} executed={} rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rsp=0x{:x}",
+                    std::thread::current().name().unwrap_or("?"),
+                    state.rip,
+                    executed,
+                    state.registers[GuestState::RAX],
+                    state.registers[GuestState::RCX],
+                    state.registers[GuestState::RDX],
+                    state.registers[GuestState::RSP],
+                );
             }
 
             if let Some((start, end)) = self.trace_range {
@@ -619,6 +643,19 @@ impl Interpreter {
                             state.registers[GuestState::R14],
                             state.registers[GuestState::R15],
                         );
+                        let stack_pointer = state.rsp();
+                        // 1 KiB reaches past the saved registers and locals of deep engine
+                        // frames so the failing call's guest return address is captured.
+                        let mut stack = [0_u8; 1024];
+                        if stack_pointer != 0 && memory.read(stack_pointer, &mut stack).is_ok() {
+                            let words: Vec<String> = stack
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                                .map(|chunk| format!("0x{:x}", u64::from_le_bytes(*chunk)))
+                                .collect();
+                            eprintln!("[CPU-STACK] rsp=0x{:x} {}", stack_pointer, words.join(" "));
+                        }
                     }
                     self.last_instructions = executed;
                     self.last_state = Some(state.clone());
@@ -785,9 +822,10 @@ impl Interpreter {
             {
                 let word_mov = matches!(
                     opcode,
-                    0x01 | 0x03 | 0x09 | 0x0b | 0x11 | 0x13 | 0x19 | 0x1b | 0x21 | 0x23 | 0x29
-                        | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b | 0x81 | 0x83 | 0x85 | 0x89 | 0x8b
-                        | 0xb8..=0xbf | 0x87 | 0xc0 | 0xc1 | 0xd0..=0xd3 | 0xf7 | 0xff
+                    0x01 | 0x03 | 0x05 | 0x09 | 0x0b | 0x0d | 0x11 | 0x13 | 0x15 | 0x19 | 0x1b
+                        | 0x1d | 0x21 | 0x23 | 0x25 | 0x29 | 0x2b | 0x2d | 0x31 | 0x33 | 0x35
+                        | 0x39 | 0x3b | 0x3d | 0x81 | 0x83 | 0x85 | 0x89 | 0x8b | 0xb8..=0xbf
+                        | 0x87 | 0xc0 | 0xc1 | 0xd0..=0xd3 | 0xf7 | 0xff
                 );
                 if !word_mov {
                     return Err(CpuError::Unsupported { rip: start, opcode });
@@ -1208,11 +1246,15 @@ impl Interpreter {
             0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d => {
                 let operation = opcode >> 3;
                 let left = read_operand(memory, Operand::Register(0), size, state, rex_present)?;
-                let raw = cursor.u32(memory)?;
-                let right = if size == 8 {
-                    raw as i32 as i64 as u64
+                let right = if size == 2 {
+                    u64::from(cursor.u16(memory)?)
                 } else {
-                    u64::from(raw)
+                    let raw = cursor.u32(memory)?;
+                    if size == 8 {
+                        raw as i32 as i64 as u64
+                    } else {
+                        u64::from(raw)
+                    }
                 };
                 let result = alu(operation, left, right, size, state);
                 if operation != 7 {
@@ -1457,7 +1499,7 @@ impl Interpreter {
                     state.rip = cursor.address;
                     return Ok(Step::Next);
                 }
-                if lock_prefix && !matches!(second, 0xb0 | 0xb1 | 0xc0 | 0xc1) {
+                if lock_prefix && !matches!(second, 0xb0 | 0xb1 | 0xc0 | 0xc1 | 0xc7) {
                     return Err(CpuError::Unsupported {
                         rip: start,
                         opcode: 0xf0,
@@ -1491,6 +1533,9 @@ impl Interpreter {
                     && !operand_override
                     && matches!(second, 0xb8 | 0xbc | 0xbd);
                 let fsgsbase = repeat == Some(0xf3) && !operand_override && second == 0xae;
+                // 66 0F AE /6 (memory) is CLWB, a cache-maintenance hint the interpreter
+                // models as a no-op because guest memory is coherent host memory.
+                let cacheline_writeback = operand_override && repeat.is_none() && second == 0xae;
                 // A 66 prefix selects the real 16-bit form of CMOVcc, which this interpreter
                 // models. SETcc, SHLD/SHRD and the rest still reject it.
                 let word_conditional_move =
@@ -1502,6 +1547,7 @@ impl Interpreter {
                     && !sse
                     && !has_bit_count_prefix
                     && !fsgsbase
+                    && !cacheline_writeback
                     && !word_conditional_move
                     && !word_atomic
                 {
@@ -1511,6 +1557,20 @@ impl Interpreter {
                     });
                 }
                 match second {
+                    // CLZERO (AMD Zen): zero the 64-byte cache line that contains RAX. The
+                    // low six address bits are ignored, RAX and RFLAGS stay unchanged.
+                    0x01 => {
+                        let modrm = cursor.u8(memory)?;
+                        if modrm != 0xfc {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        }
+                        let line = state.rax() & !0x3f;
+                        memory.write(line, &[0_u8; 64])?;
+                        state.rip = cursor.address;
+                    }
                     // PREFETCHNTA/PREFETCHT0/PREFETCHT1/PREFETCHT2 are architectural hints.
                     // They consume ModR/M, SIB and displacement bytes but have no register or
                     // memory side effect, and a prefetch of an unmapped address must not fault.
@@ -1523,27 +1583,39 @@ impl Interpreter {
                     // valid memory fences and must not be silently treated as one.
                     0xae if !fsgsbase => {
                         let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
-                        let Operand::Register(index) = decoded.operand else {
-                            return Err(CpuError::Unsupported {
-                                rip: start,
-                                opcode: second,
-                            });
-                        };
-                        if index != 0 {
-                            return Err(CpuError::Unsupported {
-                                rip: start,
-                                opcode: second,
-                            });
-                        }
-                        match decoded.reg {
-                            5 => fence(Ordering::Acquire),
-                            6 => fence(Ordering::SeqCst),
-                            7 => fence(Ordering::Release),
-                            _ => {
+                        if operand_override {
+                            // CLWB only orders a write back to persistent memory. Guest memory is
+                            // already coherent host RAM, so the hint has no work and must not
+                            // touch or fault on the effective address.
+                            if decoded.reg != 6 || matches!(decoded.operand, Operand::Register(_)) {
                                 return Err(CpuError::Unsupported {
                                     rip: start,
                                     opcode: second,
-                                })
+                                });
+                            }
+                        } else {
+                            let Operand::Register(index) = decoded.operand else {
+                                return Err(CpuError::Unsupported {
+                                    rip: start,
+                                    opcode: second,
+                                });
+                            };
+                            if index != 0 {
+                                return Err(CpuError::Unsupported {
+                                    rip: start,
+                                    opcode: second,
+                                });
+                            }
+                            match decoded.reg {
+                                5 => fence(Ordering::Acquire),
+                                6 => fence(Ordering::SeqCst),
+                                7 => fence(Ordering::Release),
+                                _ => {
+                                    return Err(CpuError::Unsupported {
+                                        rip: start,
+                                        opcode: second,
+                                    })
+                                }
                             }
                         }
                         state.rip = cursor.address;
@@ -2009,6 +2081,73 @@ impl Interpreter {
                             state,
                         );
                         write_operand(memory, decoded.operand, size, result, state, rex_present)?;
+                        state.rip = cursor.address;
+                    }
+                    // CMPXCHG8B m64 (/0) and CMPXCHG16B m128 (/1) compare EDX:EAX or
+                    // RDX:RAX with memory, store ECX:EBX or RCX:RBX on equality, and load the
+                    // memory value into the accumulator pair on mismatch. Only ZF is defined;
+                    // the other arithmetic flags keep their previous values here.
+                    0xc7 => {
+                        let _atomic = state.lock_prefix.then(|| {
+                            ATOMIC_GUEST_LOCK
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        });
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let Operand::Memory(address) = decoded.operand else {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        };
+                        match decoded.reg {
+                            0 => {
+                                let mut raw = [0_u8; 8];
+                                memory.read(address, &mut raw)?;
+                                let value = u64::from_le_bytes(raw);
+                                let expected = ((state.registers[2] as u32 as u64) << 32)
+                                    | (state.registers[0] as u32 as u64);
+                                state.rflags &= !flags::ZF;
+                                if expected == value {
+                                    state.rflags |= flags::ZF;
+                                    let replacement = ((state.registers[1] as u32 as u64) << 32)
+                                        | (state.registers[3] as u32 as u64);
+                                    memory.write(address, &replacement.to_le_bytes())?;
+                                } else {
+                                    state.registers[0] = (state.registers[0]
+                                        & 0xffff_ffff_0000_0000)
+                                        | (value & 0xffff_ffff);
+                                    state.registers[2] = (state.registers[2]
+                                        & 0xffff_ffff_0000_0000)
+                                        | (value >> 32);
+                                }
+                            }
+                            1 if rex & 0x08 != 0 => {
+                                let mut raw = [0_u8; 16];
+                                memory.read(address, &mut raw)?;
+                                let low = u64::from_le_bytes(raw[..8].try_into().expect("low"));
+                                let high = u64::from_le_bytes(raw[8..].try_into().expect("high"));
+                                state.rflags &= !flags::ZF;
+                                if state.registers[0] == low && state.registers[2] == high {
+                                    state.rflags |= flags::ZF;
+                                    let mut replacement = [0_u8; 16];
+                                    replacement[..8]
+                                        .copy_from_slice(&state.registers[3].to_le_bytes());
+                                    replacement[8..]
+                                        .copy_from_slice(&state.registers[1].to_le_bytes());
+                                    memory.write(address, &replacement)?;
+                                } else {
+                                    state.registers[0] = low;
+                                    state.registers[2] = high;
+                                }
+                            }
+                            _ => {
+                                return Err(CpuError::Unsupported {
+                                    rip: start,
+                                    opcode: second,
+                                })
+                            }
+                        }
                         state.rip = cursor.address;
                     }
                     // BSWAP r32/64.
@@ -2857,10 +2996,14 @@ fn write_value(
 }
 
 fn read_register(state: &GuestState, index: u8, size: u8, rex_present: bool) -> u64 {
+    // Without REX, 8-bit indices 4..=7 name AH, CH, DH and BH, not SPL, BPL, SIL and DIL.
+    // Their parent registers are RAX..RBX, so the index must be rebased before lookup.
+    if size == 1 && !rex_present && (4..=7).contains(&index) {
+        let raw = state.registers[usize::from(index - 4)];
+        return (raw >> 8) & 0xff;
+    }
     let raw = state.registers[usize::from(index & 15)];
     match size {
-        // Without REX, indices 4..=7 name AH, CH, DH and BH.
-        1 if !rex_present && (4..=7).contains(&index) => (raw >> 8) & 0xff,
         1 => raw & 0xff,
         2 => raw & 0xffff,
         4 => raw & 0xffff_ffff,
@@ -2869,11 +3012,13 @@ fn read_register(state: &GuestState, index: u8, size: u8, rex_present: bool) -> 
 }
 
 fn write_register(state: &mut GuestState, index: u8, size: u8, value: u64, rex_present: bool) {
+    if size == 1 && !rex_present && (4..=7).contains(&index) {
+        let slot = &mut state.registers[usize::from(index - 4)];
+        *slot = (*slot & !0xff00) | ((value & 0xff) << 8);
+        return;
+    }
     let slot = &mut state.registers[usize::from(index & 15)];
     match size {
-        1 if !rex_present && (4..=7).contains(&index) => {
-            *slot = (*slot & !0xff00) | ((value & 0xff) << 8);
-        }
         1 => *slot = (*slot & !0xff) | (value & 0xff),
         2 => *slot = (*slot & !0xffff) | (value & 0xffff),
         // A 32-bit write zero-extends into the 64-bit register.
@@ -3313,9 +3458,114 @@ fn f32_to_f16(value: f32, mode: u8) -> u16 {
     sign | ((biased as u16) << 10) | value as u16
 }
 
-/// Executes the VEX-encoded 128-bit AVX forms used by static initializers. VEX.vvvv is the
-/// three-operand source for logical/arithmetic forms. 256-bit forms are rejected because the
-/// interpreter has no YMM state; truncating them to XMM would be silent miscompilation.
+/// Applies a packed VEX floating-point operation to one or two 128-bit halves. The lane width is
+/// four bytes for single precision (pp=0) and eight bytes for double precision (pp=1). Unary
+/// square root (0x51) consumes the right operand; all other operations consume both operands.
+fn vex_packed_float_operation(
+    second: u8,
+    pp: u8,
+    left_low: u128,
+    left_high: u128,
+    right_low: u128,
+    right_high: u128,
+    wide: bool,
+) -> (u128, u128) {
+    let width = if pp == 0 { 4 } else { 8 };
+    let halves = if wide { 2 } else { 1 };
+    let left_halves = [left_low, left_high];
+    let right_halves = [right_low, right_high];
+    let mut result = [0_u8; 32];
+    for half in 0..halves {
+        let left = left_halves[half].to_le_bytes();
+        let right = right_halves[half].to_le_bytes();
+        for lane in 0..16 / width {
+            let base = lane * width;
+            let output = half * 16 + base;
+            if width == 4 {
+                let a = f32::from_le_bytes(left[base..base + 4].try_into().expect("lane"));
+                let b = f32::from_le_bytes(right[base..base + 4].try_into().expect("lane"));
+                let value = match second {
+                    0x51 => b.sqrt(),
+                    0x58 => a + b,
+                    0x59 => a * b,
+                    0x5c => a - b,
+                    0x5d => {
+                        if a.is_nan() || b.is_nan() {
+                            b
+                        } else {
+                            a.min(b)
+                        }
+                    }
+                    0x5e => a / b,
+                    0x5f => {
+                        if a.is_nan() || b.is_nan() {
+                            b
+                        } else {
+                            a.max(b)
+                        }
+                    }
+                    _ => unreachable!("packed float opcode"),
+                };
+                result[output..output + 4].copy_from_slice(&value.to_le_bytes());
+            } else {
+                let a = f64::from_le_bytes(left[base..base + 8].try_into().expect("lane"));
+                let b = f64::from_le_bytes(right[base..base + 8].try_into().expect("lane"));
+                let value = match second {
+                    0x51 => b.sqrt(),
+                    0x58 => a + b,
+                    0x59 => a * b,
+                    0x5c => a - b,
+                    0x5d => {
+                        if a.is_nan() || b.is_nan() {
+                            b
+                        } else {
+                            a.min(b)
+                        }
+                    }
+                    0x5e => a / b,
+                    0x5f => {
+                        if a.is_nan() || b.is_nan() {
+                            b
+                        } else {
+                            a.max(b)
+                        }
+                    }
+                    _ => unreachable!("packed double opcode"),
+                };
+                result[output..output + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    (
+        u128::from_le_bytes(result[..16].try_into().expect("low half")),
+        u128::from_le_bytes(result[16..].try_into().expect("high half")),
+    )
+}
+
+/// Converts two packed doubles in each 128-bit half to single precision. The caller decides how
+/// many halves to use and where the packed floats go in the destination.
+/// VCVTTPS2DQ converts toward zero and returns the integer indefinite `0x80000000` for NaN,
+/// infinities and values outside the signed 32-bit range. Rust's `as i32` would saturate, so
+/// check the range before the cast.
+fn vex_truncate_float_to_i32(value: f32) -> i32 {
+    let truncated = value.trunc();
+    if truncated.is_finite() && (-2_147_483_648.0..2_147_483_648.0).contains(&truncated) {
+        truncated as i32
+    } else {
+        i32::MIN
+    }
+}
+
+fn vex_packed_double_to_float(value: u128) -> u64 {
+    let bytes = value.to_le_bytes();
+    let low = f64::from_le_bytes(bytes[..8].try_into().expect("low double")) as f32;
+    let high = f64::from_le_bytes(bytes[8..16].try_into().expect("high double")) as f32;
+    u64::from(low.to_bits()) | (u64::from(high.to_bits()) << 32)
+}
+
+/// Executes VEX-encoded AVX forms used by static initializers and generated code. VEX.vvvv is
+/// the three-operand source for logical/arithmetic forms. 256-bit forms operate on the full
+/// 32-byte YMM value; 128-bit forms zero the upper half of the destination register.
 #[allow(clippy::too_many_arguments)]
 fn execute_vex(
     memory: &mut dyn Memory,
@@ -3362,12 +3612,16 @@ fn execute_vex(
     let second = cursor.u8(memory)?;
     let wide_move = w && matches!(second, 0x6e | 0x7e | 0xd6);
     let vector_extract = map == 3 && matches!(second, 0x16 | 0x22);
+    let move_mask = map == 1 && second == 0x50 && pp <= 1;
     let bmi1 = map == 2 && second == 0xf3 && pp == 0;
     let andn = map == 2 && second == 0xf2 && pp == 0;
     let broadcast =
         map == 2 && pp == 1 && matches!(second, 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79);
-    let permute_qwords = map == 3 && second == 0x00 && pp == 1 && l != 0;
+    // 0F3A.W1 00 is VPERMQ and 0F3A.W1 01 is VPERMPD: both take 64-bit lanes and the same
+    // immediate lane selectors, so one handler covers the integer and the floating-point form.
+    let permute_qwords = map == 3 && matches!(second, 0x00 | 0x01) && pp == 1 && l != 0;
     let permute_imm = map == 3 && matches!(second, 0x04 | 0x05) && pp == 1;
+    let permute_2x128 = map == 3 && second == 0x46 && pp == 1 && l != 0;
     let mulx = map == 2 && second == 0xf6 && pp == 3 && w;
     let rorx = map == 3 && second == 0xf0 && pp == 3 && l == 0;
     let fma = map == 2
@@ -3384,10 +3638,11 @@ fn execute_vex(
             second,
             0x98 | 0x9a | 0x9c | 0x9e | 0xa8 | 0xaa | 0xac | 0xae | 0xb8 | 0xba | 0xbc | 0xbe
         );
-    let shuffle = map == 1 && second == 0xc6 && pp == 0 && l == 0;
-    let shuffle_double = map == 1 && second == 0xc6 && pp == 1 && l == 0;
-    let blend = map == 3 && second == 0x0c && pp == 1;
-    let round_float = map == 3 && second == 0x08 && pp == 1 && l == 0;
+    let shuffle = map == 1 && second == 0xc6 && pp == 0;
+    let shuffle_double = map == 1 && second == 0xc6 && pp == 1;
+    let blend = map == 3 && matches!(second, 0x02 | 0x0c) && pp == 1;
+    let blend_word = map == 3 && second == 0x0e && pp == 1;
+    let round_float = map == 3 && second == 0x08 && pp == 1;
     let round_scalar = map == 3 && matches!(second, 0x0a | 0x0b) && pp == 1 && l == 0;
     let insert_float = map == 3 && second == 0x21 && pp == 1 && l == 0;
     let broadcast128 = map == 2 && matches!(second, 0x1a | 0x5a) && pp == 1 && l != 0;
@@ -3399,7 +3654,7 @@ fn execute_vex(
             0x99 | 0x9b | 0x9d | 0x9f | 0xa9 | 0xab | 0xad | 0xaf | 0xb9 | 0xbb | 0xbd | 0xbf
         );
     let compare_float = map == 1 && second == 0xc2 && (pp == 2 || pp == 0) && l == 0;
-    let blendv = map == 3 && second == 0x4a && pp == 1;
+    let blendv = map == 3 && matches!(second, 0x4a..=0x4c) && pp == 1;
     let bmi2_shift = map == 2 && second == 0xf7 && matches!(pp, 1..=3) && l == 0;
     let bextr = map == 2 && second == 0xf7 && pp == 0 && l == 0;
     let bzhi = map == 2 && second == 0xf5 && pp == 0 && l == 0;
@@ -3409,17 +3664,23 @@ fn execute_vex(
     let extract_word = map == 3 && second == 0x15 && pp == 1;
     let extract_byte = map == 3 && second == 0x14 && pp == 1;
     let extract_high_lane = map == 3 && second == 0x39 && pp == 1;
+    // VEXTRACTF128 xmm/m128, ymm, imm8 is the floating-point twin of VEXTRACTI128. Its
+    // source is ModRM.reg (an YMM register), its destination is ModRM.rm, and imm8 bit 0
+    // selects the 128-bit lane. VEXTRACTI128 (0x39) is handled by `extract_high_lane`.
+    let extract_float_128 = map == 3 && second == 0x19 && pp == 1 && l != 0;
     let packed_compare = map == 2 && matches!(second, 0x29 | 0x37) && pp == 1;
     let insert_high_lane = map == 3 && matches!(second, 0x18 | 0x38) && pp == 1;
     let insert_word = map == 1 && second == 0xc4 && pp == 1 && l == 0;
     let insert_byte = map == 3 && second == 0x20 && pp == 1 && l == 0 && !w;
     let vptest = map == 2 && second == 0x17 && pp == 1;
+    let vtest = map == 2 && matches!(second, 0x0e | 0x0f) && pp == 1;
     let extract_ps = map == 3 && second == 0x17 && pp == 1;
-    let packed_minmax = map == 2 && matches!(second, 0x39 | 0x3d) && pp == 1;
+    let packed_minmax = map == 2 && matches!(second, 0x39 | 0x3b | 0x3d | 0x3f) && pp == 1;
     let packed_shift_variable = map == 2 && matches!(second, 0x45..=0x47) && pp == 1;
     let unpack_bytes = map == 1 && matches!(second, 0x60 | 0x68) && pp == 1;
     let sum_absolute_differences = map == 1 && second == 0xf6 && pp == 1;
     let multiply_add_words = map == 1 && second == 0xf5 && pp == 1;
+    let horizontal_add_dwords = map == 2 && second == 0x02 && pp == 1;
     let shuffle_words = map == 1 && second == 0x70;
     let shuffle_bytes = map == 2 && second == 0x00 && pp == 1;
     let move_duplicate_double = map == 1 && second == 0x12 && pp == 3 && l == 0;
@@ -3433,13 +3694,18 @@ fn execute_vex(
             second,
             0x10 | 0x11 | 0x2a | 0x2c | 0x2d | 0x58 | 0x59 | 0x5c | 0x5e
         );
+    let packed_float =
+        map == 1 && matches!(second, 0x51 | 0x58 | 0x59 | 0x5c | 0x5d | 0x5e | 0x5f) && pp <= 1;
     if (map != 1
         && !vector_extract
+        && !move_mask
+        && !packed_float
         && !bmi1
         && !andn
         && !broadcast
         && !permute_qwords
         && !permute_imm
+        && !permute_2x128
         && !mulx
         && !rorx
         && !fma
@@ -3447,6 +3713,7 @@ fn execute_vex(
         && !shuffle
         && !shuffle_double
         && !blend
+        && !blend_word
         && !round_float
         && !round_scalar
         && !insert_float
@@ -3462,17 +3729,20 @@ fn execute_vex(
         && !extract_word
         && !extract_byte
         && !extract_high_lane
+        && !extract_float_128
         && !packed_compare
         && !insert_high_lane
         && !insert_word
         && !insert_byte
         && !vptest
+        && !vtest
         && !extract_ps
         && !packed_minmax
         && !packed_shift_variable
         && !unpack_bytes
         && !sum_absolute_differences
         && !multiply_add_words
+        && !horizontal_add_dwords
         && !shuffle_words
         && !shuffle_bytes
         && !move_duplicate_double
@@ -3494,7 +3764,10 @@ fn execute_vex(
             && !bmi2_shift
             && !bextr
             && !bzhi
-            && !masked_move)
+            && !horizontal_add_dwords
+            && !masked_move
+            && !blend
+            && !blend_word)
     {
         return Err(CpuError::Unsupported {
             rip: start,
@@ -3563,6 +3836,7 @@ fn execute_vex(
     let immediate_len = if extract_word
         || extract_byte
         || extract_high_lane
+        || extract_float_128
         || insert_high_lane
         || insert_word
         || insert_byte
@@ -3573,12 +3847,14 @@ fn execute_vex(
         || rorx
         || permute_qwords
         || permute_imm
+        || permute_2x128
         || convert_half
         || vector_shift_imm
         || compare_float
         || shuffle
         || shuffle_double
         || blend
+        || blend_word
         || round_float
         || round_scalar
     {
@@ -3589,6 +3865,40 @@ fn execute_vex(
     let decoded = decode_modrm_with_immediate(memory, cursor, rex, state, immediate_len)?;
     let register = Operand::Register(decoded.reg);
     let source1 = usize::from(vvvv & 15);
+    if move_mask {
+        // VMOVMSKPS (pp=0) extracts one sign bit per dword; VMOVMSKPD (pp=1) extracts one
+        // sign bit per qword. A 256-bit source contributes its upper lane after the lower
+        // lane's bits. The destination is a 32-bit GPR, which zero-extends into the full
+        // register.
+        let Operand::Register(index) = decoded.operand else {
+            return Err(CpuError::Unsupported {
+                rip: start,
+                opcode: second,
+            });
+        };
+        let index = usize::from(index & 15);
+        let low = state.xmm[index];
+        let high = if l != 0 { state.ymm_high[index] } else { 0 };
+        let mut mask = 0_u32;
+        if pp == 0 {
+            for lane in 0..4 {
+                mask |= (((low >> (lane * 32 + 31)) & 1) as u32) << lane;
+                if l != 0 {
+                    mask |= (((high >> (lane * 32 + 31)) & 1) as u32) << (lane + 4);
+                }
+            }
+        } else {
+            for lane in 0..2 {
+                mask |= (((low >> (lane * 64 + 63)) & 1) as u32) << lane;
+                if l != 0 {
+                    mask |= (((high >> (lane * 64 + 63)) & 1) as u32) << (lane + 2);
+                }
+            }
+        }
+        state.registers[usize::from(decoded.reg & 15)] = u64::from(mask);
+        state.rip = cursor.address;
+        return Ok(());
+    }
     if packed_extend {
         let destination_width = match second & 7 {
             0 => 2,
@@ -3684,7 +3994,7 @@ fn execute_vex(
         state.rip = cursor.address;
         return Ok(());
     }
-    if extract_high_lane {
+    if extract_high_lane || extract_float_128 {
         let immediate = cursor.u8(memory)?;
         let index = usize::from(decoded.reg & 15);
         let value = if immediate & 1 != 0 {
@@ -3740,11 +4050,32 @@ fn execute_vex(
             let right = right.to_le_bytes();
             for lane in 0..4 {
                 let base = lane * 4;
-                let a = i32::from_le_bytes(left[base..base + 4].try_into().expect("lane"));
-                let b = i32::from_le_bytes(right[base..base + 4].try_into().expect("lane"));
-                let value = if second == 0x39 { a.min(b) } else { a.max(b) };
+                // 0x39/0x3d are VPMINSD/VPMAXSD (signed); 0x3b/0x3f are VPMINUD/VPMAXUD
+                // (unsigned). Both compare 32-bit lanes and write the original 4 bytes.
+                let a = left[base..base + 4].try_into().expect("lane");
+                let b = right[base..base + 4].try_into().expect("lane");
+                let value = match second {
+                    0x39 | 0x3d => {
+                        let signed_a = i32::from_le_bytes(a);
+                        let signed_b = i32::from_le_bytes(b);
+                        if second == 0x39 {
+                            signed_a.min(signed_b).to_le_bytes()
+                        } else {
+                            signed_a.max(signed_b).to_le_bytes()
+                        }
+                    }
+                    _ => {
+                        let unsigned_a = u32::from_le_bytes(a);
+                        let unsigned_b = u32::from_le_bytes(b);
+                        if second == 0x3b {
+                            unsigned_a.min(unsigned_b).to_le_bytes()
+                        } else {
+                            unsigned_a.max(unsigned_b).to_le_bytes()
+                        }
+                    }
+                };
                 let offset = half * 16 + base;
-                result[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                result[offset..offset + 4].copy_from_slice(&value);
             }
         }
         let index = usize::from(decoded.reg & 15);
@@ -3768,6 +4099,34 @@ fn execute_vex(
             state.xmm[index] = state.xmm[source1];
             state.ymm_high[index] = right;
         }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if permute_2x128 {
+        // VPERM2I128 ymm1, ymm2, ymm3/m256, imm8. Bits 1:0 select the low 128-bit
+        // result and bits 5:4 the high result: 0/1 take the first source's low/high half,
+        // 2/3 the second source's low/high half; bit 3 (low) or bit 7 (high) zeroes that
+        // half. Bits 2 and 6 are ignored.
+        let immediate = cursor.u8(memory)?;
+        let (right_low, right_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left = [state.xmm[source1], state.ymm_high[source1]];
+        let right = [right_low, right_high];
+        let select = |bits: u8| -> u128 {
+            if bits & 0x08 != 0 {
+                0
+            } else {
+                match bits & 0x03 {
+                    0 => left[0],
+                    1 => left[1],
+                    2 => right[0],
+                    _ => right[1],
+                }
+            }
+        };
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = select(immediate & 0x0f);
+        state.ymm_high[index] = select((immediate >> 4) & 0x0f);
         state.rip = cursor.address;
         return Ok(());
     }
@@ -3797,6 +4156,41 @@ fn execute_vex(
         let index = usize::from(decoded.reg & 15);
         state.xmm[index] = u128::from_le_bytes(lanes);
         state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if vtest {
+        // VTESTPS/VTESTPD inspect only the sign bit of each lane (bit 31 for single,
+        // bit 63 for double). The operands are ModRM.reg and r/m; VEX.vvvv is reserved.
+        let index = usize::from(decoded.reg & 15);
+        let (left_low, left_high, right_low, right_high) = if l == 0 {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            (state.xmm[index], 0, right, 0)
+        } else {
+            let (right_low, right_high) =
+                read_ymm_operand(memory, decoded.operand, state, false, start)?;
+            (
+                state.xmm[index],
+                state.ymm_high[index],
+                right_low,
+                right_high,
+            )
+        };
+        let mask = if second == 0x0e {
+            0x8000_0000_8000_0000_8000_0000_8000_0000_u128
+        } else {
+            0x8000_0000_0000_0000_8000_0000_0000_0000_u128
+        };
+        let (left_low, left_high) = (left_low & mask, left_high & mask);
+        let (right_low, right_high) = (right_low & mask, right_high & mask);
+        state.rflags &= !flags::ARITHMETIC;
+        state.rflags |= flags::RESERVED;
+        if (left_low & right_low) == 0 && (left_high & right_high) == 0 {
+            state.rflags |= flags::ZF;
+        }
+        if (left_low & !right_low) == 0 && (left_high & !right_high) == 0 {
+            state.rflags |= flags::CF;
+        }
         state.rip = cursor.address;
         return Ok(());
     }
@@ -4343,6 +4737,49 @@ fn execute_vex(
         state.rip = cursor.address;
         return Ok(());
     }
+    if horizontal_add_dwords {
+        // VPHADDD adds adjacent dwords within each 128-bit lane: the first two results
+        // come from src1 (vvvv) and the next two from src2 (r/m), with wrapping addition.
+        let (right_low, right_high) = if l != 0 {
+            read_ymm_operand(memory, decoded.operand, state, false, start)?
+        } else {
+            (
+                read_xmm_operand(memory, decoded.operand, state, false, start)?,
+                0,
+            )
+        };
+        let mut result = [0_u8; 32];
+        for half in 0..(if l != 0 { 2 } else { 1 }) {
+            let left = if half == 0 {
+                state.xmm[source1]
+            } else {
+                state.ymm_high[source1]
+            };
+            let right = if half == 0 { right_low } else { right_high };
+            let left_lanes = [
+                (left as u32).wrapping_add((left >> 32) as u32),
+                ((left >> 64) as u32).wrapping_add((left >> 96) as u32),
+            ];
+            let right_lanes = [
+                (right as u32).wrapping_add((right >> 32) as u32),
+                ((right >> 64) as u32).wrapping_add((right >> 96) as u32),
+            ];
+            let base = half * 16;
+            result[base..base + 4].copy_from_slice(&left_lanes[0].to_le_bytes());
+            result[base + 4..base + 8].copy_from_slice(&left_lanes[1].to_le_bytes());
+            result[base + 8..base + 12].copy_from_slice(&right_lanes[0].to_le_bytes());
+            result[base + 12..base + 16].copy_from_slice(&right_lanes[1].to_le_bytes());
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
     if bmi2_shift {
         let size: u8 = if w { 8 } else { 4 };
         let source = read_operand(memory, decoded.operand, size, state, true)?;
@@ -4580,21 +5017,34 @@ fn execute_vex(
         return Ok(());
     }
     if shuffle {
+        // VSHUFPS applies the same imm8 dword selectors to each 128-bit lane. The two
+        // low result dwords come from the first source and the two high result dwords from
+        // the second source, both inside the same 128-bit lane.
         let immediate = cursor.u8(memory)?;
-        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
-        let left = state.xmm[source1];
-        let left = left.to_le_bytes();
-        let right = right.to_le_bytes();
-        let mut lanes = [0_u8; 16];
-        for lane in 0..4 {
-            let selector = (immediate >> (lane * 2)) & 3;
-            let source = if lane < 2 { &left } else { &right };
-            let base = usize::from(selector) * 4;
-            lanes[lane * 4..lane * 4 + 4].copy_from_slice(&source[base..base + 4]);
+        let (right_low, right_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let right_halves = [right_low, right_high];
+        let halves = if l != 0 { 2 } else { 1 };
+        let mut lanes = [0_u8; 32];
+        for half in 0..halves {
+            let left = left_halves[half].to_le_bytes();
+            let right = right_halves[half].to_le_bytes();
+            for lane in 0..4 {
+                let selector = (immediate >> (lane * 2)) & 3;
+                let source = if lane < 2 { &left } else { &right };
+                let base = usize::from(selector) * 4;
+                let offset = half * 16 + lane * 4;
+                lanes[offset..offset + 4].copy_from_slice(&source[base..base + 4]);
+            }
         }
         let index = usize::from(decoded.reg & 15);
-        state.xmm[index] = u128::from_le_bytes(lanes);
-        state.ymm_high[index] = 0;
+        state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(lanes[16..].try_into().expect("high"))
+        } else {
+            0
+        };
         state.rip = cursor.address;
         return Ok(());
     }
@@ -4668,48 +5118,74 @@ fn execute_vex(
         return Ok(());
     }
     if shuffle_double {
-        let immediate = cursor.u8(memory)?;
-        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
-        let left = state.xmm[source1];
-        let left_low = left as u64;
-        let left_high = (left >> 64) as u64;
-        let right_low = right as u64;
-        let right_high = (right >> 64) as u64;
-        let low = if immediate & 1 == 0 {
-            left_low
-        } else {
-            left_high
-        };
-        let high = if immediate & 2 == 0 {
-            right_low
-        } else {
-            right_high
-        };
-        let index = usize::from(decoded.reg & 15);
-        state.xmm[index] = u128::from(low) | (u128::from(high) << 64);
-        state.ymm_high[index] = 0;
-        state.rip = cursor.address;
-        return Ok(());
-    }
-    if blend {
+        // VSHUFPD selects one qword from the first source and one from the second source in
+        // each 128-bit lane; imm8 bit 0 picks the low qword and bit 1 the high qword.
         let immediate = cursor.u8(memory)?;
         let (right_low, right_high) =
             read_ymm_operand(memory, decoded.operand, state, false, start)?;
         let left_halves = [state.xmm[source1], state.ymm_high[source1]];
         let right_halves = [right_low, right_high];
         let halves = if l != 0 { 2 } else { 1 };
+        let mut result = [0_u8; 32];
+        for half in 0..halves {
+            let left = left_halves[half];
+            let right = right_halves[half];
+            let left_low = left as u64;
+            let left_high = (left >> 64) as u64;
+            let right_low = right as u64;
+            let right_high = (right >> 64) as u64;
+            let low = if immediate & 1 == 0 {
+                left_low
+            } else {
+                left_high
+            };
+            let high = if immediate & 2 == 0 {
+                right_low
+            } else {
+                right_high
+            };
+            let offset = half * 16;
+            result[offset..offset + 8].copy_from_slice(&low.to_le_bytes());
+            result[offset + 8..offset + 16].copy_from_slice(&high.to_le_bytes());
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if blend || blend_word {
+        let immediate = cursor.u8(memory)?;
+        let (right_low, right_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let right_halves = [right_low, right_high];
+        let halves = if l != 0 { 2 } else { 1 };
+        let width = if blend_word { 2 } else { 4 };
         let mut lanes = [0_u8; 32];
         for half in 0..halves {
             let left = left_halves[half].to_le_bytes();
             let right = right_halves[half].to_le_bytes();
-            for lane in 0..4 {
-                let source = if immediate & (1 << lane) != 0 {
+            for lane in 0..16 / width {
+                // Dword blends use mask bits 0-7 for all eight 256-bit lanes; word blends
+                // (which have sixteen lanes) repeat mask bits 0-7 in each 128-bit lane.
+                let mask_bit = if l != 0 && !blend_word {
+                    half * (16 / width) + lane
+                } else {
+                    lane
+                };
+                let source = if immediate & (1 << mask_bit) != 0 {
                     right
                 } else {
                     left
                 };
-                let base = half * 16 + lane * 4;
-                lanes[base..base + 4].copy_from_slice(&source[lane * 4..lane * 4 + 4]);
+                let base = half * 16 + lane * width;
+                lanes[base..base + width]
+                    .copy_from_slice(&source[lane * width..lane * width + width]);
             }
         }
         let index = usize::from(decoded.reg & 15);
@@ -4724,26 +5200,37 @@ fn execute_vex(
     }
     if round_float {
         let immediate = cursor.u8(memory)?;
-        let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
-        let mut lanes = [0_u8; 16];
-        for lane in 0..4 {
-            let base = lane * 4;
-            let value = f32::from_le_bytes(
-                source.to_le_bytes()[base..base + 4]
-                    .try_into()
-                    .expect("lane"),
-            );
-            let rounded = match immediate & 3 {
-                1 => value.floor(),
-                2 => value.ceil(),
-                3 => value.trunc(),
-                _ => value.round_ties_even(),
-            };
-            lanes[base..base + 4].copy_from_slice(&rounded.to_le_bytes());
+        let (low, high) = if l == 0 {
+            (
+                read_xmm_operand(memory, decoded.operand, state, false, start)?,
+                0,
+            )
+        } else {
+            read_ymm_operand(memory, decoded.operand, state, false, start)?
+        };
+        let mut lanes = [0_u8; 32];
+        for (half, source) in [low, high].into_iter().enumerate() {
+            let source = source.to_le_bytes();
+            for lane in 0..4 {
+                let base = half * 16 + lane * 4;
+                let value =
+                    f32::from_le_bytes(source[lane * 4..lane * 4 + 4].try_into().expect("lane"));
+                let rounded = match immediate & 3 {
+                    1 => value.floor(),
+                    2 => value.ceil(),
+                    3 => value.trunc(),
+                    _ => value.round_ties_even(),
+                };
+                lanes[base..base + 4].copy_from_slice(&rounded.to_le_bytes());
+            }
         }
         let index = usize::from(decoded.reg & 15);
-        state.xmm[index] = u128::from_le_bytes(lanes);
-        state.ymm_high[index] = 0;
+        state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(lanes[16..].try_into().expect("high"))
+        } else {
+            0
+        };
         state.rip = cursor.address;
         return Ok(());
     }
@@ -4815,20 +5302,26 @@ fn execute_vex(
         let mask_halves = [state.xmm[mask_index], state.ymm_high[mask_index]];
         let right_halves = [right_low, right_high];
         let halves = if l != 0 { 2 } else { 1 };
+        let width = match second {
+            0x4c => 1,
+            0x4b => 8,
+            _ => 4,
+        };
         let mut lanes = [0_u8; 32];
         for half in 0..halves {
             let left = left_halves[half].to_le_bytes();
             let right = right_halves[half].to_le_bytes();
             let mask = mask_halves[half].to_le_bytes();
-            for lane in 0..4 {
-                let base = lane * 4;
-                let source = if mask[base + 3] & 0x80 != 0 {
+            for lane in 0..16 / width {
+                let base = lane * width;
+                let source = if mask[base + width - 1] & 0x80 != 0 {
                     right
                 } else {
                     left
                 };
                 let destination = half * 16 + base;
-                lanes[destination..destination + 4].copy_from_slice(&source[base..base + 4]);
+                lanes[destination..destination + width]
+                    .copy_from_slice(&source[base..base + width]);
             }
         }
         let index = usize::from(decoded.reg & 15);
@@ -5003,13 +5496,13 @@ fn execute_vex(
     }
     if l != 0 {
         match (second, pp) {
-            (0x10, 0) | (0x28, 0) => {
+            (0x10, 0) | (0x10, 1) | (0x28, 0) | (0x28, 1) => {
                 let aligned = second == 0x28;
                 let (low, high) = read_ymm_operand(memory, decoded.operand, state, aligned, start)?;
                 state.xmm[usize::from(decoded.reg & 15)] = low;
                 state.ymm_high[usize::from(decoded.reg & 15)] = high;
             }
-            (0x11, 0) | (0x29, 0) => {
+            (0x11, 0) | (0x11, 1) | (0x29, 0) | (0x29, 1) => {
                 let aligned = second == 0x29;
                 let value = (
                     state.xmm[usize::from(decoded.reg & 15)],
@@ -5049,7 +5542,7 @@ fn execute_vex(
                 state.xmm[index] = result_low;
                 state.ymm_high[index] = result_high;
             }
-            (0x54, 0) | (0x55, 0) | (0x56, 0) => {
+            (0x54, 0) | (0x54, 1) | (0x55, 0) | (0x55, 1) | (0x56, 0) | (0x56, 1) => {
                 let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
                 let index = usize::from(decoded.reg & 15);
                 let (left_low, left_high) = (state.xmm[source1], state.ymm_high[source1]);
@@ -5060,6 +5553,63 @@ fn execute_vex(
                 };
                 state.xmm[index] = result_low;
                 state.ymm_high[index] = result_high;
+            }
+            (0x51, 1)
+            | (0x58, 1)
+            | (0x59, 0)
+            | (0x59, 1)
+            | (0x5c, 0)
+            | (0x5c, 1)
+            | (0x5d, 0)
+            | (0x5d, 1)
+            | (0x5e, 0)
+            | (0x5e, 1)
+            | (0x5f, 0)
+            | (0x5f, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let (result_low, result_high) = vex_packed_float_operation(
+                    second,
+                    pp,
+                    state.xmm[source1],
+                    state.ymm_high[source1],
+                    low,
+                    high,
+                    true,
+                );
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = result_low;
+                state.ymm_high[index] = result_high;
+            }
+            (0x5b, 2) => {
+                // VCVTTPS2DQ ymm1, ymm2/m256: eight packed single-precision values become
+                // eight signed dwords, truncating toward zero with integer-indefinite for
+                // NaN, infinity and out-of-range values.
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let mut result = [0_u8; 32];
+                for (half, source) in [low, high].into_iter().enumerate() {
+                    let source = source.to_le_bytes();
+                    for lane in 0..4 {
+                        let base = half * 16 + lane * 4;
+                        let value = f32::from_le_bytes(
+                            source[lane * 4..lane * 4 + 4].try_into().expect("lane"),
+                        );
+                        let converted = vex_truncate_float_to_i32(value);
+                        result[base..base + 4].copy_from_slice(&converted.to_le_bytes());
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] = u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0x5a, 1) => {
+                // VCVTPD2PS xmm1, ymm2/m256: four doubles become four packed floats in the
+                // low 128 bits; the upper half of the destination YMM is zeroed.
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let low_float = vex_packed_double_to_float(low);
+                let high_float = vex_packed_double_to_float(high);
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from(low_float) | (u128::from(high_float) << 64);
+                state.ymm_high[index] = 0;
             }
             (0x51, 0) => {
                 let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
@@ -5089,33 +5639,6 @@ fn execute_vex(
                             source[lane * 4..lane * 4 + 4].try_into().expect("lane"),
                         );
                         result[base..base + 4].copy_from_slice(&(1.0 / value).to_le_bytes());
-                    }
-                }
-                let index = usize::from(decoded.reg & 15);
-                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
-                state.ymm_high[index] = u128::from_le_bytes(result[16..].try_into().expect("high"));
-            }
-            (0x5d, 0) | (0x5f, 0) => {
-                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
-                let left_halves = [state.xmm[source1], state.ymm_high[source1]];
-                let right_halves = [low, high];
-                let mut result = [0_u8; 32];
-                for (half, (left, right)) in left_halves.into_iter().zip(right_halves).enumerate() {
-                    let left = left.to_le_bytes();
-                    let right = right.to_le_bytes();
-                    for lane in 0..4 {
-                        let base = lane * 4;
-                        let a = f32::from_le_bytes(left[base..base + 4].try_into().expect("lane"));
-                        let b = f32::from_le_bytes(right[base..base + 4].try_into().expect("lane"));
-                        let value = if a.is_nan() || b.is_nan() {
-                            b
-                        } else if second == 0x5d {
-                            a.min(b)
-                        } else {
-                            a.max(b)
-                        };
-                        let offset = half * 16 + base;
-                        result[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
                     }
                 }
                 let index = usize::from(decoded.reg & 15);
@@ -5373,22 +5896,22 @@ fn execute_vex(
         return Ok(());
     }
     match (second, pp) {
-        // vmovaps / vmovups
-        (0x28, 0) => {
+        // vmovaps / vmovups / vmovapd / vmovupd
+        (0x28, 0) | (0x28, 1) => {
             let value = read_xmm_operand(memory, decoded.operand, state, true, start)?;
             write_xmm_operand(memory, register, state, false, start, value)?;
             state.ymm_high[usize::from(decoded.reg & 15)] = 0;
         }
-        (0x29, 0) => {
+        (0x29, 0) | (0x29, 1) => {
             let value = state.xmm[usize::from(decoded.reg & 15)];
             write_xmm_operand(memory, decoded.operand, state, true, start, value)?;
         }
-        (0x10, 0) => {
+        (0x10, 0) | (0x10, 1) => {
             let value = read_xmm_operand(memory, decoded.operand, state, false, start)?;
             write_xmm_operand(memory, register, state, false, start, value)?;
             state.ymm_high[usize::from(decoded.reg & 15)] = 0;
         }
-        (0x11, 0) => {
+        (0x11, 0) | (0x11, 1) => {
             let value = state.xmm[usize::from(decoded.reg & 15)];
             write_xmm_operand(memory, decoded.operand, state, false, start, value)?;
         }
@@ -5631,11 +6154,7 @@ fn execute_vex(
                         .try_into()
                         .expect("lane"),
                 );
-                let converted = if value.is_nan() {
-                    i32::MIN
-                } else {
-                    value.trunc().clamp(i32::MIN as f32, i32::MAX as f32) as i32
-                };
+                let converted = vex_truncate_float_to_i32(value);
                 lanes[base..base + 4].copy_from_slice(&converted.to_le_bytes());
             }
             let index = usize::from(decoded.reg & 15);
@@ -5887,7 +6406,7 @@ fn execute_vex(
             state.xmm[index] = state.xmm[source1] ^ source2;
             state.ymm_high[index] = 0;
         }
-        (0x54, 0) | (0x55, 0) | (0x56, 0) => {
+        (0x54, 0) | (0x54, 1) | (0x55, 0) | (0x55, 1) | (0x56, 0) | (0x56, 1) => {
             let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
             let index = usize::from(decoded.reg & 15);
             let left = state.xmm[source1];
@@ -5938,6 +6457,14 @@ fn execute_vex(
             state.xmm[index] = upper | u128::from(value.to_bits());
             state.ymm_high[index] = 0;
         }
+        (0x51, 1) | (0x58, 1) | (0x59, 1) | (0x5c, 1) | (0x5d, 1) | (0x5e, 1) | (0x5f, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let (low, _) =
+                vex_packed_float_operation(second, pp, state.xmm[source1], 0, right, 0, false);
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = low;
+            state.ymm_high[index] = 0;
+        }
         (0x5d, 0) | (0x5f, 0) => {
             let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
             let left = state.xmm[source1];
@@ -5984,6 +6511,14 @@ fn execute_vex(
             }
             let index = usize::from(decoded.reg & 15);
             state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x5a, 1) => {
+            // VCVTPD2PS xmm1, xmm2/m128: two doubles become two packed floats in the low
+            // 64 bits; the remaining bits of the destination are zeroed.
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from(vex_packed_double_to_float(source));
             state.ymm_high[index] = 0;
         }
         (0x5a, 2) | (0x5a, 3) => {
@@ -7496,7 +8031,7 @@ mod tests {
         // mov rax, [rdx]; hlt
         let mut code = vec![
             0x48, 0xb8, 1, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xb9, 2, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xba, 0,
-            0x11, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x48, 0x0f, 0xb1, 0x0a, 0x48, 0x8b, 0x02, 0xf4,
+            0x11, 0, 0, 0, 0, 0, 0, 0xf0, 0x48, 0x0f, 0xb1, 0x0a, 0x48, 0x8b, 0x02, 0xf4,
         ];
         let result = run(&code, &[(0x1100, 1)]);
         assert_eq!(result.state.rax(), 2);
@@ -7508,6 +8043,192 @@ mod tests {
         let result = run(&code, &[(0x1100, 1)]);
         assert_eq!(result.state.rax(), 1);
         assert!(!result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn vroundps_256_rounds_all_eight_lanes_with_the_immediate_mode() {
+        // ymm0 = [1.9, -1.1, 2.5, -2.5, +inf, -inf, 0.5, -0.5].
+        // vroundps ymm1, ymm0, 9 selects floor (imm8 bits 1:0 = 1); bit 3 is reserved.
+        let values = [
+            1.9_f32,
+            -1.1_f32,
+            2.5_f32,
+            -2.5_f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.5_f32,
+            -0.5_f32,
+        ];
+        let expected = [
+            1.0_f32,
+            -2.0_f32,
+            2.0_f32,
+            -3.0_f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0_f32,
+            -1.0_f32,
+        ];
+        let mut source = [0_u8; 32];
+        for (lane, value) in values.into_iter().enumerate() {
+            source[lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let code = [
+            0x48, 0xbf, 0x00, 0x11, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1100
+            0x48, 0xbe, 0x00, 0x12, 0, 0, 0, 0, 0, 0, // mov rsi, 0x1200
+            0xc5, 0xfe, 0x6f, 0x07, // vmovdqu ymm0, [rdi]
+            0xc4, 0xe3, 0x7d, 0x08, 0xc8, 0x09, // vroundps ymm1, ymm0, 9
+            0xc5, 0xfe, 0x7f, 0x0e, // vmovdqu [rsi], ymm1
+            0x48, 0x8b, 0x06, // mov rax, [rsi]
+            0x48, 0x8b, 0x5e, 0x08, // mov rbx, [rsi+8]
+            0x48, 0x8b, 0x4e, 0x10, // mov rcx, [rsi+16]
+            0x48, 0x8b, 0x7e, 0x18, // mov rdi, [rsi+24]
+            0xf4,
+        ];
+        let pairs = [
+            (
+                0x1100,
+                u64::from_le_bytes(source[0..8].try_into().expect("low")),
+            ),
+            (
+                0x1108,
+                u64::from_le_bytes(source[8..16].try_into().expect("mid")),
+            ),
+            (
+                0x1110,
+                u64::from_le_bytes(source[16..24].try_into().expect("next")),
+            ),
+            (
+                0x1118,
+                u64::from_le_bytes(source[24..32].try_into().expect("high")),
+            ),
+        ];
+        let result = run(&code, &pairs);
+        let bits: [u32; 8] = expected.map(f32::to_bits);
+        let pair = |a: u32, b: u32| (u64::from(b) << 32) | u64::from(a);
+        assert_eq!(result.state.rax(), pair(bits[0], bits[1]));
+        assert_eq!(result.state.registers[3], pair(bits[2], bits[3]));
+        assert_eq!(result.state.registers[1], pair(bits[4], bits[5]));
+        assert_eq!(result.state.registers[7], pair(bits[6], bits[7]));
+    }
+
+    #[test]
+    fn vcvttps2dq_converts_256_bits_with_indefinite_for_out_of_range() {
+        // ymm0 = [-1.9, 2.9, +inf, NaN, 2147483648.0, -2147483648.0, 0.0, -0.0];
+        // ymm1 = vcvttps2dq ymm0. Results: -1, 2, 0x80000000, 0x80000000,
+        // 0x80000000, 0x80000000, 0, 0.
+        let mut source = [0_u8; 32];
+        let values = [
+            -1.9_f32,
+            2.9_f32,
+            f32::INFINITY,
+            f32::NAN,
+            2_147_483_648.0_f32,
+            -2_147_483_648.0_f32,
+            0.0_f32,
+            -0.0_f32,
+        ];
+        for (lane, value) in values.into_iter().enumerate() {
+            source[lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let code = [
+            0x48, 0xbf, 0x00, 0x11, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1100
+            0x48, 0xbe, 0x00, 0x12, 0, 0, 0, 0, 0, 0, // mov rsi, 0x1200
+            0xc5, 0xfe, 0x6f, 0x07, // vmovdqu ymm0, [rdi]
+            0xc5, 0xfe, 0x5b, 0xc8, // vcvttps2dq ymm1, ymm0
+            0xc5, 0xfe, 0x7f, 0x0e, // vmovdqu [rsi], ymm1
+            0x48, 0x8b, 0x06, // mov rax, [rsi]
+            0x48, 0x8b, 0x5e, 0x08, // mov rbx, [rsi+8]
+            0x48, 0x8b, 0x4e, 0x10, // mov rcx, [rsi+16]
+            0x48, 0x8b, 0x7e, 0x18, // mov rdi, [rsi+24]
+            0xf4,
+        ];
+        let pairs = [
+            (
+                0x1100,
+                u64::from_le_bytes(source[0..8].try_into().expect("low")),
+            ),
+            (
+                0x1108,
+                u64::from_le_bytes(source[8..16].try_into().expect("mid")),
+            ),
+            (
+                0x1110,
+                u64::from_le_bytes(source[16..24].try_into().expect("next")),
+            ),
+            (
+                0x1118,
+                u64::from_le_bytes(source[24..32].try_into().expect("high")),
+            ),
+        ];
+        let result = run(&code, &pairs);
+        let expected: [u32; 8] = [
+            (-1_i32) as u32,
+            2,
+            0x8000_0000,
+            0x8000_0000,
+            0x8000_0000,
+            0x8000_0000,
+            0,
+            0,
+        ];
+        let pair = |a: u32, b: u32| (u64::from(b) << 32) | u64::from(a);
+        assert_eq!(result.state.rax(), pair(expected[0], expected[1]));
+        assert_eq!(result.state.registers[3], pair(expected[2], expected[3]));
+        assert_eq!(result.state.registers[1], pair(expected[4], expected[5]));
+        assert_eq!(result.state.registers[7], pair(expected[6], expected[7]));
+    }
+
+    #[test]
+    fn lock_cmpxchg16b_swaps_on_equality_and_loads_on_mismatch() {
+        // RAX=0x1111, RDX=0x2222, RBX=0x3333, RCX=0x4444, RDI=0x1100; memory matches
+        // RDX:RAX, so lock cmpxchg16b stores RCX:RBX into [RDI] and sets ZF. Reload the
+        // memory pair to verify the store.
+        let mut code = vec![
+            0x48, 0xb8, 0x11, 0x11, 0, 0, 0, 0, 0, 0, // mov rax, 0x1111
+            0x48, 0xba, 0x22, 0x22, 0, 0, 0, 0, 0, 0, // mov rdx, 0x2222
+            0x48, 0xbb, 0x33, 0x33, 0, 0, 0, 0, 0, 0, // mov rbx, 0x3333
+            0x48, 0xb9, 0x44, 0x44, 0, 0, 0, 0, 0, 0, // mov rcx, 0x4444
+            0x48, 0xbf, 0x00, 0x11, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1100
+            0xf0, 0x48, 0x0f, 0xc7, 0x0f, // lock cmpxchg16b [rdi]
+            0x48, 0x8b, 0x07, // mov rax, [rdi]
+            0x48, 0x8b, 0x57, 0x08, // mov rdx, [rdi+8]
+            0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0x1111), (0x1108, 0x2222)]);
+        assert!(result.state.flag(flags::ZF));
+        assert_eq!(result.state.rax(), 0x3333);
+        assert_eq!(result.state.registers[2], 0x4444);
+
+        // Change RAX to 0x9999: the comparison fails, memory stays unchanged and RDX:RAX
+        // receives the 0x2222:0x1111 pair.
+        code[2] = 0x99;
+        code[3] = 0x99;
+        let result = run(&code, &[(0x1100, 0x1111), (0x1108, 0x2222)]);
+        assert!(!result.state.flag(flags::ZF));
+        assert_eq!(result.state.rax(), 0x1111);
+        assert_eq!(result.state.registers[2], 0x2222);
+    }
+
+    #[test]
+    fn lock_cmpxchg8b_uses_the_32_bit_accumulator_pair() {
+        // EAX=1, EDX=2, EBX=3, ECX=4, EDI=0x1100; memory is 2:1, so lock cmpxchg8b stores
+        // ECX:EBX = 4:3 and sets ZF. Reload EAX/EDX from memory.
+        let code = [
+            0xb8, 1, 0, 0, 0, // mov eax, 1
+            0xba, 2, 0, 0, 0, // mov edx, 2
+            0xbb, 3, 0, 0, 0, // mov ebx, 3
+            0xb9, 4, 0, 0, 0, // mov ecx, 4
+            0xbf, 0x00, 0x11, 0, 0, // mov edi, 0x1100
+            0xf0, 0x0f, 0xc7, 0x07, // lock cmpxchg8b [rdi]
+            0x8b, 0x07, // mov eax, [rdi]
+            0x8b, 0x57, 0x04, // mov edx, [rdi+4]
+            0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0x0000_0002_0000_0001)]);
+        assert!(result.state.flag(flags::ZF));
+        assert_eq!(result.state.rax() as u32, 3);
+        assert_eq!(result.state.registers[2] as u32, 4);
     }
 
     #[test]
@@ -7791,6 +8512,64 @@ mod tests {
             0x63, 0xc1, 0x4c, 0x01, 0xf0, 0xf4,
         ];
         assert_eq!(run(&code, &[]).state.rax(), 0x140d490c3);
+    }
+
+    #[test]
+    fn vex_masked_store_fills_only_the_slots_below_the_count() {
+        // The title's job-table initializer (0x14247b033..0x14247b0d5) builds a mask for
+        // `count` dwords, stores them with vpmaskmovd, and later writes a -1 sentinel at
+        // `count - 1`. With count 4, only slots 0, 1 and 2 may be written.
+        let code = [
+            0x48, 0xbf, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0xbe, 0xf8, 0xff,
+            0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x48, 0xb8, 0x40, 0x11, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x48, 0x8d, 0x57, 0xfe, 0xc4, 0xe2, 0x7d, 0x59, 0x15, 0xd5, 0x00, 0x00,
+            0x00, 0xc4, 0xe2, 0x7d, 0x22, 0x0d, 0xdc, 0x00, 0x00, 0x00, 0xc4, 0xe2, 0x7d, 0x59,
+            0x2d, 0xe3, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x4f, 0x06, 0xc5, 0xdd, 0x76, 0xe4, 0xc4,
+            0xe1, 0xf9, 0x6e, 0xc2, 0x48, 0x21, 0xf1, 0x31, 0xd2, 0xc4, 0xe2, 0x7d, 0x59, 0xd8,
+            0xc4, 0xe2, 0x7d, 0x22, 0x05, 0xb7, 0x00, 0x00, 0x00, 0xc5, 0xe5, 0xef, 0xda, 0xc5,
+            0xf5, 0xef, 0xf2, 0xc5, 0xfd, 0xef, 0xfa, 0xc4, 0x63, 0x75, 0x38, 0xc0, 0x01, 0xc4,
+            0xe2, 0x4d, 0x37, 0xf3, 0xc4, 0xe2, 0x45, 0x37, 0xfb, 0xc5, 0xcd, 0x6b, 0xf7, 0xc5,
+            0xcd, 0xef, 0xf4, 0xc4, 0xe3, 0x7d, 0x39, 0xf7, 0x01, 0xc5, 0xc9, 0x6b, 0xf7, 0xc4,
+            0xe3, 0x75, 0x46, 0xf8, 0x31, 0xc5, 0xf5, 0xd4, 0xcd, 0xc5, 0xfd, 0xd4, 0xc5, 0xc5,
+            0xf9, 0x70, 0xf6, 0xd8, 0xc4, 0xe2, 0x7d, 0x33, 0xf6, 0xc5, 0xcd, 0x72, 0xf6, 0x1f,
+            0xc5, 0xbc, 0xc6, 0xff, 0x88, 0xc5, 0xc5, 0xfa, 0xfc, 0xc4, 0xe2, 0x4d, 0x8e, 0x3c,
+            0x90, 0x48, 0x83, 0xc2, 0x08, 0x48, 0x39, 0xd1, 0x75, 0xa1, 0xf4,
+        ];
+        let fill = 0xa5a5_a5a5_a5a5_a5a5_u64;
+        let mut data = vec![
+            (0x1100, 0x8000_0000_0000_0000_u64),
+            (0x1110, 0x0706_0504_0302_0100),
+            (0x1120, 8),
+        ];
+        for address in (0x1140..0x1180).step_by(8) {
+            data.push((address, fill));
+        }
+        let (_result, image) = run_image(&code, &data);
+        let buffer = image.arena.read(0x1140, 0x40).expect("table buffer");
+        assert_ne!(
+            u32::from_le_bytes(buffer[0..4].try_into().expect("slot 0")),
+            0xa5a5_a5a5
+        );
+        for slot in 3..16 {
+            let bytes = &buffer[slot * 4..slot * 4 + 4];
+            assert_eq!(
+                u32::from_le_bytes(bytes.try_into().expect("slot")),
+                0xa5a5_a5a5,
+                "slot {slot} is outside the count"
+            );
+        }
+    }
+
+    #[test]
+    fn vex_bmi1_blsi_uses_the_vvvv_destination_and_selects_opcode_from_reg() {
+        // mov eax, -1; blsil eax, r15d; hlt
+        let code = [
+            0xb8, 0xff, 0xff, 0xff, 0xff, 0xc4, 0xe2, 0x00, 0xf3, 0xd8, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.registers[15] & 0xffff_ffff, 1);
+        assert!(result.state.flag(flags::CF));
+        assert!(!result.state.flag(flags::ZF));
     }
 
     #[test]
@@ -8624,11 +9403,12 @@ mod tests {
                 opcode: 0x58
             }
         );
-        // VEX-encoded 128-bit AVX is decoded explicitly; a 256-bit form must still be refused.
+        // VEX-encoded 128-bit AVX is decoded explicitly; an opcode outside the subset must still
+        // be refused (VCVTDQ2PS, 256-bit form).
         let result = try_run(&[0xc5, 0xf8, 0x57, 0xc0, 0xf4], &[]).expect("vxorps");
         assert_eq!(result.state.xmm[0], 0);
-        let error = try_run(&[0xc5, 0xfc, 0x59, 0xc0, 0xf4], &[]).unwrap_err();
-        assert!(matches!(error, CpuError::Unsupported { opcode: 0x59, .. }));
+        let error = try_run(&[0xc5, 0xfc, 0x5b, 0xc0, 0xf4], &[]).unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0x5b, .. }));
     }
 
     #[test]
@@ -8681,6 +9461,53 @@ mod tests {
     }
 
     #[test]
+    fn pool_bucket_lookup_sequence_finds_the_lowest_set_bit() {
+        // mov rdx, 6; dec rdx; mov r8d, 0x3f; cmp rdx, 0x3f; cmovb r8, rdx;
+        // mov rdx, 0x8000000000008000; shrx rax, rdx, r8; mov rcx, rax;
+        // movzx eax, ah; mov rbx, 0x1100; movzx eax, byte [rbx+rax]; add al, 8;
+        // movzx eax, al; add r8, rax; hlt. The data word holds the guest's ctz table bytes
+        // 8,0,1,0,2,... so table[4] is 2 and the bucket index is 5 + 2 + 8 = 15.
+        let code = [
+            0x48, 0xba, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0xff, 0xca, 0x41,
+            0xb8, 0x3f, 0x00, 0x00, 0x00, 0x48, 0x83, 0xfa, 0x3f, 0x4c, 0x0f, 0x42, 0xc2, 0x48,
+            0xba, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xc4, 0xe2, 0xbb, 0xf7, 0xc2,
+            0x48, 0x89, 0xc1, 0x0f, 0xb6, 0xc4, 0x48, 0xbb, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x0f, 0xb6, 0x04, 0x03, 0x04, 0x08, 0x0f, 0xb6, 0xc0, 0x49, 0x01, 0xc0,
+            0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0x0000_0002_0001_0008)]);
+        assert_eq!(
+            result.state.registers[GuestState::RCX],
+            0x0400_0000_0000_0400
+        );
+        assert_eq!(result.state.registers[GuestState::RAX], 10);
+        assert_eq!(result.state.registers[GuestState::R8], 15);
+    }
+
+    #[test]
+    fn high_byte_registers_read_and_write_their_parent_registers() {
+        // mov rax, 0x1122334455667788; mov rcx, 0xaabbccddeeff0011;
+        // mov rsp, 0x123456789abcdef0; mov ah, 0x42; mov ch, 0x43; mov dh, 0x44; mov bh, 0x45;
+        // movzx eax, ah; movzx ecx, ch; movzx edx, dh; movzx ebx, bh; hlt
+        let code = [
+            0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x48, 0xb9, 0x11, 0x00,
+            0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x48, 0xbc, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56,
+            0x34, 0x12, 0xb4, 0x42, 0xb5, 0x43, 0xb6, 0x44, 0xb7, 0x45, 0x0f, 0xb6, 0xc4, 0x0f,
+            0xb6, 0xcd, 0x0f, 0xb6, 0xd6, 0x0f, 0xb6, 0xdf, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.registers[GuestState::RAX], 0x42);
+        assert_eq!(result.state.registers[GuestState::RCX], 0x43);
+        assert_eq!(result.state.registers[GuestState::RDX], 0x44);
+        assert_eq!(result.state.registers[GuestState::RBX], 0x45);
+        // RSP must keep its value; high-byte writes must not land on the stack pointer.
+        assert_eq!(
+            result.state.registers[GuestState::RSP],
+            0x1234_5678_9abc_def0
+        );
+    }
+
+    #[test]
     fn vpinsrw_and_vpextrw_round_trip_one_word_lane() {
         // vpxor xmm0, xmm0, xmm0; mov eax, 0x1234; vpinsrw xmm0, xmm0, eax, 1;
         // vpextrw eax, xmm0, 1; hlt
@@ -8721,7 +9548,17 @@ mod tests {
     }
 
     #[test]
-    fn vblendps_256_selects_each_128_bit_lane_with_the_same_mask() {
+    fn clwb_is_a_noop_that_does_not_touch_the_effective_address() {
+        // xor eax, eax; xor r9d, r9d; clwb [r9]; mov eax, 7; hlt
+        let code = [
+            0x31, 0xc0, 0x45, 0x31, 0xc9, 0x66, 0x41, 0x0f, 0xae, 0x31, 0xb8, 0x07, 0x00, 0x00,
+            0x00, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 7);
+    }
+
+    #[test]
+    fn vblendps_256_maps_each_mask_bit_to_its_dword() {
         let base = [
             0x48, 0xbb, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rbx, 0x1100
             0x48, 0xb9, 0x20, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rcx, 0x1120
@@ -8738,19 +9575,127 @@ mod tests {
             (0x1130, 0x2222_2222_2222_2222),
             (0x1138, 0x2222_2222_2222_2222),
         ];
-        for (mask, expected) in [
-            (0x0f_u8, 0x2222_2222_2222_2222_2222_2222_2222_2222_u128),
-            (0x05, 0x1111_1111_2222_2222_1111_1111_2222_2222_u128),
+        for (mask, low, high) in [
+            (
+                0x0f_u8,
+                0x2222_2222_2222_2222_2222_2222_2222_2222_u128,
+                0x1111_1111_1111_1111_1111_1111_1111_1111_u128,
+            ),
+            (
+                0x05,
+                0x1111_1111_2222_2222_1111_1111_2222_2222_u128,
+                0x1111_1111_1111_1111_1111_1111_1111_1111_u128,
+            ),
         ] {
             let mut code = base.to_vec();
             code.extend_from_slice(&[0xc4, 0xe3, 0x7d, 0x0c, 0xc1, mask, 0xf4]);
             let (run, _) = run_image(&code, &data);
-            assert_eq!(run.state.xmm[0], expected, "mask 0x{mask:02x} low lane");
-            assert_eq!(
-                run.state.ymm_high[0], expected,
-                "mask 0x{mask:02x} high lane"
-            );
+            assert_eq!(run.state.xmm[0], low, "mask 0x{mask:02x} low lane");
+            assert_eq!(run.state.ymm_high[0], high, "mask 0x{mask:02x} high lane");
         }
+    }
+
+    #[test]
+    fn vpblendw_selects_words_with_the_imm8_mask() {
+        // mov rbx, 0x1100; mov rcx, 0x1120; vmovdqu xmm0, [rbx]; vmovdqu xmm1, [rcx];
+        // vpblendw xmm6, xmm0, xmm1, 0x11; hlt. Bits 0 and 4 select xmm1 words.
+        let code = [
+            0x48, 0xbb, 0x00, 0x11, 0, 0, 0, 0, 0, 0, // mov rbx, 0x1100
+            0x48, 0xb9, 0x20, 0x11, 0, 0, 0, 0, 0, 0, // mov rcx, 0x1120
+            0xc5, 0xfa, 0x6f, 0x03, // vmovdqu xmm0, [rbx]
+            0xc5, 0xfa, 0x6f, 0x09, // vmovdqu xmm1, [rcx]
+            0xc4, 0xe3, 0x79, 0x0e, 0xf1, 0x11, // vpblendw xmm6, xmm0, xmm1, 0x11
+            0xf4,
+        ];
+        let data = [
+            (0x1100, 0x0003_0002_0001_0000),
+            (0x1108, 0x0007_0006_0005_0004),
+            (0x1120, 0x0013_0012_0011_0010),
+            (0x1128, 0x0017_0016_0015_0014),
+        ];
+        let result = run(&code, &data);
+        assert_eq!(
+            result.state.xmm[6],
+            (u128::from(0x0007_0006_0005_0014_u64) << 64) | u128::from(0x0003_0002_0001_0010_u64)
+        );
+        assert_eq!(result.state.ymm_high[6], 0);
+    }
+
+    #[test]
+    fn vpblendw_256_and_memory_operands_handle_wig_encoding() {
+        // 256-bit form with W=1 (W is ignored): the same imm8 mask selects words in each lane.
+        let mut code = vec![
+            0x48, 0xbb, 0x00, 0x11, 0, 0, 0, 0, 0, 0, // mov rbx, 0x1100
+            0x48, 0xb9, 0x20, 0x11, 0, 0, 0, 0, 0, 0, // mov rcx, 0x1120
+            0xc5, 0xfe, 0x6f, 0x03, // vmovdqu ymm0, [rbx]
+            0xc5, 0xfe, 0x6f, 0x09, // vmovdqu ymm1, [rcx]
+            0xc4, 0xe3, 0xfd, 0x0e, 0xf1, 0x11, // vpblendw ymm6, ymm0, ymm1, 0x11
+        ];
+        code.push(0xf4);
+        let data = [
+            (0x1100, 0x0003_0002_0001_0000),
+            (0x1108, 0x0007_0006_0005_0004),
+            (0x1110, 0x000b_000a_0009_0008),
+            (0x1118, 0x000f_000e_000d_000c),
+            (0x1120, 0x0013_0012_0011_0010),
+            (0x1128, 0x0017_0016_0015_0014),
+            (0x1130, 0x001b_001a_0019_0018),
+            (0x1138, 0x001f_001e_001d_001c),
+        ];
+        let result = run(&code, &data);
+        assert_eq!(
+            result.state.xmm[6],
+            (u128::from(0x0007_0006_0005_0014_u64) << 64) | u128::from(0x0003_0002_0001_0010_u64)
+        );
+        assert_eq!(
+            result.state.ymm_high[6],
+            (u128::from(0x000f_000e_000d_001c_u64) << 64) | u128::from(0x000b_000a_0009_0018_u64)
+        );
+
+        // Memory right operand: vpblendw xmm6, xmm0, [rcx], 0x11.
+        let code = [
+            0x48, 0xbb, 0x00, 0x11, 0, 0, 0, 0, 0, 0, // mov rbx, 0x1100
+            0x48, 0xb9, 0x20, 0x11, 0, 0, 0, 0, 0, 0, // mov rcx, 0x1120
+            0xc5, 0xfa, 0x6f, 0x03, // vmovdqu xmm0, [rbx]
+            0xc4, 0xe3, 0x79, 0x0e, 0x31, 0x11, // vpblendw xmm6, xmm0, [rcx], 0x11
+            0xf4,
+        ];
+        let result = run(&code, &data);
+        assert_eq!(
+            result.state.xmm[6],
+            (u128::from(0x0007_0006_0005_0014_u64) << 64) | u128::from(0x0003_0002_0001_0010_u64)
+        );
+        assert_eq!(result.state.ymm_high[6], 0);
+    }
+
+    #[test]
+    fn vextractf128_selects_low_and_high_128_bit_lanes() {
+        // mov rbx, 0x1100; vmovdqu ymm0, [rbx];
+        // vextractf128 xmm10, ymm0, 1; vextractf128 xmm11, ymm0, 0; hlt.
+        let code = [
+            0x48, 0xbb, 0x00, 0x11, 0, 0, 0, 0, 0, 0, // mov rbx, 0x1100
+            0xc5, 0xfe, 0x6f, 0x03, // vmovdqu ymm0, [rbx]
+            0xc4, 0xc3, 0x7d, 0x19, 0xc2, 0x01, // vextractf128 xmm10, ymm0, 1
+            0xc4, 0xc3, 0x7d, 0x19, 0xc3, 0x00, // vextractf128 xmm10, ymm0, 0
+            0xf4,
+        ];
+        let data = [
+            (0x1100, 0x0003_0002_0001_0000),
+            (0x1108, 0x0007_0006_0005_0004),
+            (0x1110, 0x000b_000a_0009_0008),
+            (0x1118, 0x000f_000e_000d_000c),
+        ];
+        let result = run(&code, &data);
+        assert_eq!(
+            result.state.xmm[10],
+            (u128::from(0x000f_000e_000d_000c_u64) << 64) | u128::from(0x000b_000a_0009_0008_u64)
+        );
+        assert_eq!(result.state.ymm_high[10], 0);
+        assert_eq!(
+            result.state.xmm[11],
+            (u128::from(0x0007_0006_0005_0004_u64) << 64) | u128::from(0x0003_0002_0001_0000_u64)
+        );
+        assert_eq!(result.state.ymm_high[11], 0);
     }
 
     #[test]
@@ -8901,6 +9846,65 @@ mod tests {
             0xc9, 0xc4, 0xe2, 0x79, 0x17, 0xc1, 0xf4,
         ];
         let result = run(&code, &[]);
+        assert!(result.state.flag(flags::ZF));
+        assert!(!result.state.flag(flags::CF));
+    }
+
+    #[test]
+    fn vtestps_tests_only_the_sign_bits() {
+        // xmm0 = 1 (bit 0 set, sign clear); xmm1 = 0x80000000 (sign set).
+        // VTESTPS sees no sign intersection (ZF=1) and no left sign to lose (CF=1).
+        // VPTEST would look at bit 0 and clear CF.
+        let code = [
+            0xb8, 0x00, 0x00, 0x00, 0x80, 0xc5, 0xf9, 0x6e, 0xc8, 0xb9, 0x01, 0x00, 0x00, 0x00,
+            0xc5, 0xf9, 0x6e, 0xc1, 0xc4, 0xe2, 0x79, 0x0e, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert!(result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::CF));
+
+        // Both signs set: the intersection is nonzero (ZF=0), and left has no sign
+        // missing from right (CF=1).
+        let code = [
+            0xb8, 0x00, 0x00, 0x00, 0x80, 0xc5, 0xf9, 0x6e, 0xc8, 0xb9, 0x00, 0x00, 0x00, 0x80,
+            0xc5, 0xf9, 0x6e, 0xc1, 0xc4, 0xe2, 0x79, 0x0e, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert!(!result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::CF));
+    }
+
+    #[test]
+    fn vtestpd_tests_only_the_qword_sign_bits() {
+        // Left has 0x80000000 in the low qword: bit 31 is not a VTESTPD sign bit, so with
+        // a zero right operand both ZF and CF are set.
+        let code = [
+            0xb8, 0x00, 0x00, 0x00, 0x80, 0xc4, 0xe1, 0xf9, 0x6e, 0xc0, 0x31, 0xc9, 0xc4, 0xe1,
+            0xf9, 0x6e, 0xc9, 0xc4, 0xe2, 0x79, 0x0f, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert!(result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::CF));
+
+        // Bit 63 in both operands: ZF clears and CF stays set.
+        let code = [
+            0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xc4, 0xe1, 0xf9, 0x6e,
+            0xc8, 0xc4, 0xe1, 0xf9, 0x6e, 0xc0, 0xc4, 0xe2, 0x79, 0x0f, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert!(!result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::CF));
+    }
+
+    #[test]
+    fn vtestps_ymm_checks_the_high_half_sign_bits() {
+        // Set bit 127 in ymm0 only. With a zero ymm1, VTESTPS must see the high-half
+        // sign bit (ZF=1, CF=0); dropping the high half would wrongly set CF.
+        let code = [
+            0xb8, 0x00, 0x11, 0, 0, 0xf3, 0x0f, 0x6f, 0x10, 0xc5, 0xf9, 0xef, 0xc0, 0xc5, 0xf1,
+            0xef, 0xc9, 0xc4, 0xe3, 0x7d, 0x18, 0xc2, 0x01, 0xc4, 0xe2, 0x7d, 0x0e, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0), (0x1108, 1_u64 << 63)]);
         assert!(result.state.flag(flags::ZF));
         assert!(!result.state.flag(flags::CF));
     }
@@ -9154,6 +10158,155 @@ mod tests {
     }
 
     #[test]
+    fn vex_horizontal_add_dwords_sums_adjacent_lanes() {
+        // mov rdi, 0x1000; vmovdqu xmm0, [rdi+0x140]; vmovdqu xmm1, [rdi+0x150];
+        // vphaddd xmm2, xmm0, xmm1; hlt. xmm0=[1,2,3,4], xmm1=[10,20,30,40].
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0xc5, 0xfa, 0x6f, 0x87, 0x40, 0x01, 0, 0,
+            0xc5, 0xfa, 0x6f, 0x8f, 0x50, 0x01, 0, 0, 0xc4, 0xe2, 0x79, 0x02, 0xd1, 0xf4,
+        ];
+        let result = run(
+            &code,
+            &[
+                (0x1140, 0x0000_0002_0000_0001),
+                (0x1148, 0x0000_0004_0000_0003),
+                (0x1150, 0x0000_0014_0000_000a),
+                (0x1158, 0x0000_0028_0000_001e),
+            ],
+        );
+        assert_eq!(
+            result.state.xmm[2],
+            0x0000_0046_0000_001e_0000_0007_0000_0003
+        );
+
+        // The guest's double horizontal sum: two self-adds of [1,2,3,4] give four 10s.
+        // vphaddd xmm0, xmm0, xmm0; vphaddd xmm0, xmm0, xmm0; vmovd eax, xmm0; hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0xc5, 0xfa, 0x6f, 0x87, 0x40, 0x01, 0, 0,
+            0xc4, 0xe2, 0x79, 0x02, 0xc0, 0xc4, 0xe2, 0x79, 0x02, 0xc0, 0xc5, 0xf9, 0x7e, 0xc0,
+            0xf4,
+        ];
+        let result = run(
+            &code,
+            &[
+                (0x1140, 0x0000_0002_0000_0001),
+                (0x1148, 0x0000_0004_0000_0003),
+            ],
+        );
+        assert_eq!(result.state.rax() as u32, 10);
+        assert_eq!(
+            result.state.xmm[0],
+            0x0000_000a_0000_000a_0000_000a_0000_000a
+        );
+    }
+
+    #[test]
+    fn vex_unsigned_min_and_max_dwords_use_unsigned_comparison() {
+        // mov rdi, 0x1000; vmovdqu xmm0, [rdi+0x140]; vmovdqu xmm1, [rdi+0x150];
+        // vpminud xmm2, xmm0, xmm1; vpmaxud xmm3, xmm0, xmm1; hlt
+        // Lane pairs: (0x8000_0000, 0x7fff_ffff), (0x7fff_ffff, 0x8000_0000),
+        // (0xffff_ffff, 1), (0, 0x8000_0000). Signed min/max would pick the opposite lane
+        // for every pair, so these values distinguish unsigned from signed comparison.
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0xc5, 0xfa, 0x6f, 0x87, 0x40, 0x01, 0, 0,
+            0xc5, 0xfa, 0x6f, 0x8f, 0x50, 0x01, 0, 0, 0xc4, 0xe2, 0x79, 0x3b, 0xd1, 0xc4, 0xe2,
+            0x79, 0x3f, 0xd9, 0xf4,
+        ];
+        let result = run(
+            &code,
+            &[
+                (0x1140, 0x7fff_ffff_8000_0000),
+                (0x1148, 0x0000_0000_ffff_ffff),
+                (0x1150, 0x8000_0000_7fff_ffff),
+                (0x1158, 0x8000_0000_0000_0001),
+            ],
+        );
+        assert_eq!(
+            result.state.xmm[2],
+            0x0000_0000_0000_0001_7fff_ffff_7fff_ffff
+        );
+        assert_eq!(
+            result.state.xmm[3],
+            0x8000_0000_ffff_ffff_8000_0000_8000_0000
+        );
+
+        // vmovdqu ymm0, [rdi+0x140]; vmovdqu ymm1, [rdi+0x160];
+        // vpminud ymm2, ymm0, ymm1; hlt. The 256-bit form handles both halves.
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0xc5, 0xfe, 0x6f, 0x87, 0x40, 0x01, 0, 0,
+            0xc5, 0xfe, 0x6f, 0x8f, 0x60, 0x01, 0, 0, 0xc4, 0xe2, 0x7d, 0x3b, 0xd1, 0xf4,
+        ];
+        let result = run(
+            &code,
+            &[
+                (0x1140, 0x7fff_ffff_8000_0000),
+                (0x1148, 0x0000_0000_ffff_ffff),
+                (0x1150, 0x7fff_ffff_8000_0000),
+                (0x1158, 0x0000_0000_ffff_ffff),
+                (0x1160, 0x8000_0000_7fff_ffff),
+                (0x1168, 0x8000_0000_0000_0001),
+                (0x1170, 0x8000_0000_7fff_ffff),
+                (0x1178, 0x8000_0000_0000_0001),
+            ],
+        );
+        assert_eq!(
+            result.state.xmm[2],
+            0x0000_0000_0000_0001_7fff_ffff_7fff_ffff
+        );
+        assert_eq!(
+            result.state.ymm_high[2],
+            0x0000_0000_0000_0001_7fff_ffff_7fff_ffff
+        );
+    }
+
+    #[test]
+    fn vex_permute_doubles_selects_qword_lanes_from_register_and_memory() {
+        // mov rdi, 0x1000; vpermpd ymm0, [rdi+0x40], 0x39; vpermpd ymm1, ymm0, 0x4e; hlt
+        // 0x39 = 00 11 10 01 selects source lanes [1, 2, 3, 0];
+        // 0x4e = 01 00 11 10 selects source lanes [2, 3, 0, 1].
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0xc4, 0xe3, 0xfd, 0x01, 0x47, 0x40, 0x39,
+            0xc4, 0xe3, 0xfd, 0x01, 0xc8, 0x4e, 0xf4,
+        ];
+        let result = run(&code, &[(0x1040, 1), (0x1048, 2), (0x1050, 3), (0x1058, 4)]);
+        assert_eq!(result.state.xmm[0], (2_u128) | (3_u128 << 64));
+        assert_eq!(result.state.ymm_high[0], (4_u128) | (1_u128 << 64));
+        assert_eq!(result.state.xmm[1], (4_u128) | (1_u128 << 64));
+        assert_eq!(result.state.ymm_high[1], (2_u128) | (3_u128 << 64));
+    }
+
+    #[test]
+    fn vex_horizontal_add_dwords_operates_per_256_bit_lane() {
+        // mov rdi, 0x1000; vmovdqu ymm0, [rdi+0x140]; vmovdqu ymm1, [rdi+0x160];
+        // vphaddd ymm2, ymm0, ymm1; hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0xc5, 0xfe, 0x6f, 0x87, 0x40, 0x01, 0, 0,
+            0xc5, 0xfe, 0x6f, 0x8f, 0x60, 0x01, 0, 0, 0xc4, 0xe2, 0x7d, 0x02, 0xd1, 0xf4,
+        ];
+        let result = run(
+            &code,
+            &[
+                (0x1140, 0x0000_0002_0000_0001),
+                (0x1148, 0x0000_0004_0000_0003),
+                (0x1150, 0x0000_0006_0000_0005),
+                (0x1158, 0x0000_0008_0000_0007),
+                (0x1160, 0x0000_0014_0000_000a),
+                (0x1168, 0x0000_0028_0000_001e),
+                (0x1170, 0x0000_003c_0000_0032),
+                (0x1178, 0x0000_0050_0000_0046),
+            ],
+        );
+        assert_eq!(
+            result.state.xmm[2],
+            0x0000_0046_0000_001e_0000_0007_0000_0003
+        );
+        assert_eq!(
+            result.state.ymm_high[2],
+            0x0000_0096_0000_006e_0000_000f_0000_000b
+        );
+    }
+
+    #[test]
     fn vex_sum_of_absolute_byte_differences_sums_each_eight_byte_group() {
         // mov rdi, 0x1000; vpxor xmm0, xmm0, xmm0; vmovdqu xmm1, [rdi+0x140];
         // vpsadbw xmm2, xmm0, xmm1; hlt. Bytes 1..8 sum to 36; the second group is zero.
@@ -9235,6 +10388,252 @@ mod tests {
             result.state.xmm[0],
             (0x2222_2222_1111_1111_u128 << 64) | 0x4444_4444_3333_3333
         );
+    }
+
+    #[test]
+    fn vex_perm2i128_selects_128_bit_halves_and_zeroes() {
+        // mov rdi, 0x1000;
+        // vmovdqu ymm1, [rdi+0x140]; vmovdqu ymm0, [rdi+0x160];
+        // vperm2i128 ymm7, ymm1, ymm0, 0x31;  // low = ymm1 high, high = ymm0 high
+        // vperm2i128 ymm2, ymm1, ymm0, 0x08;  // low = 0, high = ymm1 low
+        // hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0xc5, 0xfe, 0x6f, 0x8f, 0x40, 0x01, 0, 0, // vmovdqu ymm1, [rdi+0x140]
+            0xc5, 0xfe, 0x6f, 0x87, 0x60, 0x01, 0, 0, // vmovdqu ymm0, [rdi+0x160]
+            0xc4, 0xe3, 0x75, 0x46, 0xf8, 0x31, // vperm2i128 ymm7, ymm1, ymm0, 0x31
+            0xc4, 0xe3, 0x75, 0x46, 0xd0, 0x08, // vperm2i128 ymm2, ymm1, ymm0, 0x08
+            0xf4,
+        ];
+        let low1 = 0x1111_1111_1111_1111_0000_0000_0000_0001_u128;
+        let high1 = 0x2222_2222_2222_2222_0000_0000_0000_0002_u128;
+        let low0 = 0x3333_3333_3333_3333_0000_0000_0000_0003_u128;
+        let high0 = 0x4444_4444_4444_4444_0000_0000_0000_0004_u128;
+        let result = run(
+            &code,
+            &[
+                (0x1140, low1 as u64),
+                (0x1148, (low1 >> 64) as u64),
+                (0x1150, high1 as u64),
+                (0x1158, (high1 >> 64) as u64),
+                (0x1160, low0 as u64),
+                (0x1168, (low0 >> 64) as u64),
+                (0x1170, high0 as u64),
+                (0x1178, (high0 >> 64) as u64),
+            ],
+        );
+        assert_eq!(result.state.xmm[7], high1);
+        assert_eq!(result.state.ymm_high[7], high0);
+        assert_eq!(result.state.xmm[2], 0);
+        assert_eq!(result.state.ymm_high[2], low1);
+    }
+
+    #[test]
+    fn vex_256_bit_shuffle_float_applies_the_mask_per_128_bit_lane() {
+        // mov rdi, 0x1000;
+        // vmovdqu ymm8, [rdi+0x140]; vmovdqu ymm7, [rdi+0x160];
+        // vshufps ymm7, ymm8, ymm7, 0x88;  // per lane: [left.d0, right.d2, left.d0, right.d2]
+        // hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0xc5, 0x7e, 0x6f, 0x87, 0x40, 0x01, 0, 0, // vmovdqu ymm8, [rdi+0x140]
+            0xc5, 0xfe, 0x6f, 0xbf, 0x60, 0x01, 0, 0, // vmovdqu ymm7, [rdi+0x160]
+            0xc5, 0xbc, 0xc6, 0xff, 0x88, // vshufps ymm7, ymm8, ymm7, 0x88
+            0xf4,
+        ];
+        let left_low = 0x4444_4444_3333_3333_2222_2222_1111_1111_u128;
+        let left_high = 0x8888_8888_7777_7777_6666_6666_5555_5555_u128;
+        let right_low = 0xdddd_dddd_cccc_cccc_bbbb_bbbb_aaaa_aaaa_u128;
+        let right_high = 0x9999_9999_eeee_eeee_ffff_ffff_1234_5678_u128;
+        let result = run(
+            &code,
+            &[
+                (0x1140, left_low as u64),
+                (0x1148, (left_low >> 64) as u64),
+                (0x1150, left_high as u64),
+                (0x1158, (left_high >> 64) as u64),
+                (0x1160, right_low as u64),
+                (0x1168, (right_low >> 64) as u64),
+                (0x1170, right_high as u64),
+                (0x1178, (right_high >> 64) as u64),
+            ],
+        );
+        assert_eq!(
+            result.state.xmm[7],
+            0xcccc_cccc_aaaa_aaaa_3333_3333_1111_1111_u128
+        );
+        assert_eq!(
+            result.state.ymm_high[7],
+            0xeeee_eeee_1234_5678_7777_7777_5555_5555_u128
+        );
+    }
+
+    #[test]
+    fn cmp_ax_immediate_uses_sixteen_bit_width() {
+        // mov rax, 0x1234567812340200; cmp ax, 0x100; hlt
+        let greater = [
+            0x48, 0xb8, 0x00, 0x02, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0x66, 0x3d, 0x00, 0x01,
+            0xf4,
+        ];
+        let result = run(&greater, &[]);
+        assert_eq!(result.state.rax(), 0x1234_5678_1234_0200);
+        assert_eq!(result.state.rflags & flags::ZF, 0);
+        assert_eq!(result.state.rflags & flags::CF, 0);
+
+        // Same prefix and opcode with ax == 0x200 sets ZF.
+        let equal = [
+            0x48, 0xb8, 0x00, 0x02, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0x66, 0x3d, 0x00, 0x02,
+            0xf4,
+        ];
+        let result = run(&equal, &[]);
+        assert_ne!(result.state.rflags & flags::ZF, 0);
+
+        // ax < imm16 sets CF and leaves the upper RAX bits untouched.
+        let borrow = [
+            0x48, 0xb8, 0x01, 0x00, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0x66, 0x3d, 0x02, 0x00,
+            0xf4,
+        ];
+        let result = run(&borrow, &[]);
+        assert_eq!(result.state.rax(), 0x1234_5678_1234_0001);
+        assert_eq!(result.state.rflags & flags::ZF, 0);
+        assert_ne!(result.state.rflags & flags::CF, 0);
+    }
+
+    #[test]
+    fn vex_256_bit_dword_blend_maps_each_mask_bit_to_its_lane() {
+        // mov rdi, 0x1000;
+        // vmovdqu ymm5, [rdi+0x140]; vmovdqu ymm7, [rdi+0x160];
+        // vpblendd ymm5, ymm5, ymm7, 0x92; hlt
+        // 0x92 = 1001_0010 selects ymm7 for dwords 1, 4 and 7.
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0xc5, 0xfe, 0x6f, 0xaf, 0x40, 0x01, 0, 0, // vmovdqu ymm5, [rdi+0x140]
+            0xc5, 0xfe, 0x6f, 0xbf, 0x60, 0x01, 0, 0, // vmovdqu ymm7, [rdi+0x160]
+            0xc4, 0xe3, 0x55, 0x02, 0xef, 0x92, // vpblendd ymm5, ymm5, ymm7, 0x92
+            0xf4,
+        ];
+        let left_low = 0x4444_4444_3333_3333_2222_2222_1111_1111_u128;
+        let left_high = 0x8888_8888_7777_7777_6666_6666_5555_5555_u128;
+        let right_low = 0xdddd_dddd_cccc_cccc_bbbb_bbbb_aaaa_aaaa_u128;
+        let right_high = 0x9999_9999_eeee_eeee_ffff_ffff_1234_5678_u128;
+        let result = run(
+            &code,
+            &[
+                (0x1140, left_low as u64),
+                (0x1148, (left_low >> 64) as u64),
+                (0x1150, left_high as u64),
+                (0x1158, (left_high >> 64) as u64),
+                (0x1160, right_low as u64),
+                (0x1168, (right_low >> 64) as u64),
+                (0x1170, right_high as u64),
+                (0x1178, (right_high >> 64) as u64),
+            ],
+        );
+        assert_eq!(
+            result.state.xmm[5],
+            0x4444_4444_3333_3333_bbbb_bbbb_1111_1111_u128
+        );
+        assert_eq!(
+            result.state.ymm_high[5],
+            0x9999_9999_7777_7777_6666_6666_1234_5678_u128
+        );
+    }
+
+    #[test]
+    fn vex_vpblendvb_selects_bytes_by_mask_sign_bits() {
+        // mov rdi, 0x1100; vmovdqu xmm0,[rdi]; vmovdqu xmm1,[rdi+0x10];
+        // vmovdqu xmm2,[rdi+0x20]; vpblendvb xmm3,xmm0,xmm1,xmm2;
+        // vmovdqu [rdi+0x30],xmm3; hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x11, 0, 0, 0, 0, 0, 0, 0xc5, 0xfa, 0x6f, 0x07, 0xc5, 0xfa, 0x6f,
+            0x4f, 0x10, 0xc5, 0xfa, 0x6f, 0x57, 0x20, 0xc4, 0xe3, 0x79, 0x4c, 0xd9, 0x20, 0xc5,
+            0xfa, 0x7f, 0x5f, 0x30, 0xf4,
+        ];
+        let (_result, image) = run_image(
+            &code,
+            &[
+                (0x1100, 0x1010_1010_1010_1010),
+                (0x1108, 0x1010_1010_1010_1010),
+                (0x1110, 0x2020_2020_2020_2020),
+                (0x1118, 0x2020_2020_2020_2020),
+                (0x1120, 0x7f80_7f80_7f80_7f80),
+                (0x1128, 0x7f80_7f80_7f80_7f80),
+            ],
+        );
+        assert_eq!(
+            image.arena.read(0x1130, 8).expect("blend result"),
+            [0x20, 0x10, 0x20, 0x10, 0x20, 0x10, 0x20, 0x10]
+        );
+    }
+
+    #[test]
+    fn vex_packed_double_subtraction_and_conversion_use_both_lanes() {
+        // mov rdi, 0x1100; vmovupd xmm0, [rdi]; vmovupd xmm1, [rdi+0x10];
+        // vsubpd xmm2, xmm0, xmm1; vcvtpd2ps xmm3, xmm2;
+        // vmovupd [rdi+0x20], xmm3; hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x11, 0, 0, 0, 0, 0, 0, 0xc5, 0xf9, 0x10, 0x07, 0xc5, 0xf9, 0x10,
+            0x4f, 0x10, 0xc5, 0xf9, 0x5c, 0xd1, 0xc5, 0xf9, 0x5a, 0xda, 0xc5, 0xf9, 0x11, 0x5f,
+            0x20, 0xf4,
+        ];
+        let (_result, image) = run_image(
+            &code,
+            &[
+                (0x1100, 1.5_f64.to_bits()),
+                (0x1108, (-4.0_f64).to_bits()),
+                (0x1110, 0.5_f64.to_bits()),
+                (0x1118, (-1.0_f64).to_bits()),
+                (0x1128, 0xdead_beef_u64),
+            ],
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                image
+                    .arena
+                    .read(0x1120, 8)
+                    .expect("result")
+                    .try_into()
+                    .expect("qword")
+            ),
+            0xc040_0000_3f80_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                image
+                    .arena
+                    .read(0x1128, 8)
+                    .expect("upper")
+                    .try_into()
+                    .expect("qword")
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn vex_move_mask_extracts_sign_bits_from_both_lanes() {
+        // mov rdi, 0x1000; vmovdqu ymm0, [rdi+0x140];
+        // vmovmskps eax, ymm0; vmovmskpd ecx, ymm0; hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0xc5, 0xfe, 0x6f, 0x87, 0x40, 0x01, 0, 0, // vmovdqu ymm0, [rdi+0x140]
+            0xc5, 0xfc, 0x50, 0xc0, // vmovmskps eax, ymm0
+            0xc5, 0xfd, 0x50, 0xc8, // vmovmskpd ecx, ymm0
+            0xf4,
+        ];
+        let low = 0x8000_0000_8000_0000_0000_0000_8000_0000_u128;
+        let high = 0x8000_0000_0000_0000_8000_0000_0000_0000_u128;
+        let result = run(
+            &code,
+            &[
+                (0x1140, low as u64),
+                (0x1148, (low >> 64) as u64),
+                (0x1150, high as u64),
+                (0x1158, (high >> 64) as u64),
+            ],
+        );
+        assert_eq!(result.state.rax(), 0xad);
+        assert_eq!(result.state.registers[GuestState::RCX], 0xe);
     }
 
     #[test]
@@ -9392,6 +10791,28 @@ mod tests {
             ns_per_instruction(uncached),
             ns_per_instruction(cached),
             (uncached.as_secs_f64() - cached.as_secs_f64()) / uncached.as_secs_f64() * 100.0
+        );
+    }
+
+    #[test]
+    fn clzero_clears_the_cache_line_containing_rax() {
+        // mov rax, 0x1130; clzero; hlt
+        let code = [
+            0x48, 0xb8, 0x30, 0x11, 0, 0, 0, 0, 0, 0, 0x0f, 0x01, 0xfc, 0xf4,
+        ];
+        let data: Vec<(usize, u64)> = (0..16)
+            .map(|index| (0x1100 + index * 8, 0x0101_0101_0101_0101))
+            .collect();
+        let (result, image) = run_image(&code, &data);
+        assert_eq!(result.state.rax(), 0x1130);
+        assert_eq!(result.state.rip, 0x100d);
+        assert_eq!(
+            image.arena.read(0x1100, 0x40).expect("cleared line"),
+            vec![0_u8; 0x40]
+        );
+        assert_eq!(
+            image.arena.read(0x1140, 0x40).expect("next line"),
+            vec![1_u8; 0x40]
         );
     }
 }

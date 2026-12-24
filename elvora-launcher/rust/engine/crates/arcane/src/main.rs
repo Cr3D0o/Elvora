@@ -87,7 +87,7 @@ fn usage() -> ExitCode {
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
          arcane xbox-load <dump-folder-or-image> [--execute <n>] [--allow-unsupported-relocations]\n       \
          [--base <hex>] [--probe-unresolved] [--support-tls]\n       \
-         arcane xbox-start <dump-folder-or-image> [--execute <n>] [--session]   (native start)\n       \
+         arcane xbox-start <dump-folder-or-image> [--execute <n>] [--session] [--window]   (native start)\n       \
          arcane xbox-apis <dump-folder-or-image> [--probe-unresolved] [--support-dir <dir>]\n       \
          [--no-support-dlls]   (read-only TSV import inventory)\n       \
          arcane xbox-stages <dump-folder-or-image>\n       \
@@ -1632,7 +1632,11 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
     };
     print!("{}", image.report());
 
-    let mut gdk = arcane_xbox::gdk::Gdk::new(0, arcane_xbox::gdk::HEAP_GUEST_BASE, 8 * 1024 * 1024);
+    let mut gdk = arcane_xbox::gdk::Gdk::new(
+        0,
+        arcane_xbox::gdk::HEAP_GUEST_BASE,
+        arcane_xbox::loader::DEFAULT_GDK_HEAP as usize,
+    );
     let call = gdk.call(
         &mut image,
         "xgameruntime.dll",
@@ -2096,14 +2100,40 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
 ///
 /// With `--session`, the same engine stays alive and resumes guest state after each instruction
 /// slice until it receives `stop` on standard input, a fatal guest stop occurs, or the entry
-/// returns. This is the native Play session used by the Elvora app; it still presents no frame.
+/// returns. With `--window`, a real Metal window shows each frame that the title presents
+/// through `PresentX`; the window is driven on the main thread. The default remains headless.
 fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     let mut limit = 10_000_000_u64;
     let mut session = false;
+    let mut window = false;
+    let mut trace_range: Option<(u64, u64)> = None;
     let mut index = 0;
     while index < options.len() {
         match options[index].as_str() {
             "--session" => session = true,
+            "--window" => window = true,
+            "--trace-range" => {
+                index += 1;
+                let Some(spec) = options.get(index) else {
+                    eprintln!("ARCANE: --trace-range needs START:END");
+                    return ExitCode::from(2);
+                };
+                let Some((start_text, end_text)) = spec.split_once(':') else {
+                    eprintln!("ARCANE: --trace-range needs START:END");
+                    return ExitCode::from(2);
+                };
+                let parse =
+                    |value: &str| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok();
+                let (Some(start), Some(end)) = (parse(start_text), parse(end_text)) else {
+                    eprintln!("ARCANE: --trace-range bounds are hexadecimal");
+                    return ExitCode::from(2);
+                };
+                if start >= end {
+                    eprintln!("ARCANE: --trace-range START must be below END");
+                    return ExitCode::from(2);
+                }
+                trace_range = Some((start, end));
+            }
             "--execute" => {
                 index += 1;
                 let Some(value) = options.get(index) else {
@@ -2124,6 +2154,11 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             }
         }
         index += 1;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if window {
+        eprintln!("ARCANE: xbox-start --window needs macOS Metal");
+        return ExitCode::FAILURE;
     }
 
     let image_path = match locate_title_image(path) {
@@ -2166,6 +2201,29 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         }
     };
     let metal_time = metal_started.elapsed();
+    #[cfg(target_os = "macos")]
+    let mut xbox_window = if window {
+        let Ok(backend) = metal.as_ref() else {
+            eprintln!("ARCANE: xbox-start --window needs a Metal device");
+            return ExitCode::FAILURE;
+        };
+        let label = image_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("title");
+        match XboxWindowPresenter::open(Arc::clone(backend), format!("ARCANE - Xbox - {label}")) {
+            Ok(presenter) => {
+                println!("window: opened — Metal presenter 1280x720; waiting for a PresentX frame");
+                Some(presenter)
+            }
+            Err(error) => {
+                eprintln!("ARCANE: cannot open the Xbox window: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let mut gfx_line = match &metal_info {
         Some(info) => format!(
             "H GFX: BLOCKED — Metal device \"{}\" initialized; the guest did not reach D3D12XboxCreateDevice; 0 frame(s)",
@@ -2222,6 +2280,10 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     if let Ok(backend) = &metal {
         gdk.set_metal_backend(Arc::clone(backend));
     }
+    #[cfg(target_os = "macos")]
+    if let Some(window) = xbox_window.as_ref() {
+        gdk.set_frame_sink(Arc::clone(&window.sink));
+    }
     if std::env::var_os("ELVORA_ARCANE_RESOURCE_PROBE").is_some() {
         match gdk.d3d12_resource_probe(&mut loaded) {
             Ok(report) => println!("R RESOURCE: READY — {report}"),
@@ -2234,10 +2296,22 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             Err(error) => println!("Q QUEUE: BLOCKED — {error}"),
         }
     }
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("ELVORA_ARCANE_PRESENT_PROBE").is_some() {
+        match gdk.d3d12_present_probe(&mut loaded) {
+            Ok(report) => println!("P PRESENT: READY — {report}"),
+            Err(error) => println!("P PRESENT: BLOCKED — {error}"),
+        }
+    }
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let entry = loaded.entry;
+    let window_chunked = window && !session && limit > 1_000_000;
+    let initial_limit = if window_chunked { 1_000_000 } else { limit };
+    if let Some((start, end)) = trace_range {
+        arcane_cpu::set_trace_range(start, end, 20_000);
+    }
     let mut interpreter = Interpreter::new()
-        .with_instruction_limit(limit)
+        .with_instruction_limit(initial_limit)
         .with_stack_top(stack)
         .with_gs_base(loaded.teb);
     let install_started = Instant::now();
@@ -2354,7 +2428,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     let execute_started = Instant::now();
     let mut session_slices = 0_u64;
     let mut session_stopped = false;
+    let mut window_stopped = false;
     let mut total_executed = 0_u64;
+    let mut bounded_executed = None;
     let mut result = None;
     if tls_failure.is_some() {
         // The final match reports the TLS failure; the guest entry is not run.
@@ -2379,6 +2455,23 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         let _ = io::stdout().flush();
         let mut first = true;
         loop {
+            #[cfg(target_os = "macos")]
+            if let Some(window) = xbox_window.as_mut() {
+                match window.refresh() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        window_stopped = true;
+                        session_stopped = true;
+                        break;
+                    }
+                    Err(error) => {
+                        result = Some(Err(CpuError::Host(format!(
+                            "Xbox window presenter failed: {error}"
+                        ))));
+                        break;
+                    }
+                }
+            }
             if stop.load(Ordering::SeqCst) {
                 session_stopped = true;
                 break;
@@ -2420,16 +2513,115 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 }
             }
         }
+    } else if window_chunked {
+        let mut total = 0_u64;
+        let mut first = true;
+        loop {
+            #[cfg(target_os = "macos")]
+            if let Some(window) = xbox_window.as_mut() {
+                match window.refresh() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        window_stopped = true;
+                        break;
+                    }
+                    Err(error) => {
+                        result = Some(Err(CpuError::Host(format!(
+                            "Xbox window presenter failed: {error}"
+                        ))));
+                        break;
+                    }
+                }
+            }
+            let remaining = limit.saturating_sub(total);
+            if remaining == 0 {
+                result = Some(Err(CpuError::InstructionLimit(limit)));
+                break;
+            }
+            interpreter.set_instruction_limit(Some(remaining.min(1_000_000)));
+            let step = if first {
+                first = false;
+                interpreter.execute(&mut loaded, entry)
+            } else {
+                match interpreter.last_state().cloned() {
+                    Some(state) => interpreter.execute_state(&mut loaded, state),
+                    None => {
+                        result = Some(Err(CpuError::Host(
+                            "windowed start lost guest state after an instruction slice".to_owned(),
+                        )));
+                        break;
+                    }
+                }
+            };
+            total = total.saturating_add(interpreter.last_instructions());
+            match step {
+                Err(CpuError::InstructionLimit(_)) if total >= limit => {
+                    result = Some(Err(CpuError::InstructionLimit(limit)));
+                    break;
+                }
+                Err(CpuError::InstructionLimit(_)) => continue,
+                other => {
+                    result = Some(other);
+                    break;
+                }
+            }
+        }
+        bounded_executed = Some(total);
     } else {
-        result = Some(interpreter.execute(&mut loaded, entry));
+        #[cfg(target_os = "macos")]
+        if let Some(window) = xbox_window.as_mut() {
+            match window.refresh() {
+                Ok(true) => {}
+                Ok(false) => window_stopped = true,
+                Err(error) => {
+                    result = Some(Err(CpuError::Host(format!(
+                        "Xbox window presenter failed: {error}"
+                    ))));
+                }
+            }
+        }
+        if !window_stopped && result.is_none() {
+            result = Some(interpreter.execute(&mut loaded, entry));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(window) = xbox_window.as_mut() {
+        if let Err(error) = window.refresh() {
+            result = Some(Err(CpuError::Host(format!(
+                "Xbox window presenter failed: {error}"
+            ))));
+        }
+        if let Err(error) = window.wait_all() {
+            result = Some(Err(CpuError::Host(format!(
+                "Xbox window presenter failed: {error}"
+            ))));
+        }
     }
     let execute_time = execute_started.elapsed();
     let executed = if session {
         total_executed
     } else {
-        interpreter.last_instructions()
+        bounded_executed.unwrap_or_else(|| interpreter.last_instructions())
     };
+    let mut window_frames = 0_u64;
+    let mut window_last_size: Option<(u32, u32)> = None;
+    let mut window_closed = false;
+    let mut window_dropped = 0_u64;
+    #[cfg(target_os = "macos")]
+    if let Some(window) = xbox_window.as_ref() {
+        window_frames = window.presented;
+        window_last_size = window.last_size;
+        window_closed = window.closed;
+        window_dropped = window
+            .sink
+            .dropped()
+            .saturating_add(window.dropped)
+            .saturating_add(u64::from(window.pending.is_some()));
+    }
     let d3d12_status = dispatch.gdk().lock().ok().map(|gdk| gdk.d3d12_status());
+    let window_first_present = d3d12_status
+        .as_ref()
+        .is_some_and(|status| status.first_present.is_some());
     if let Some(status) = &d3d12_status {
         let unsupported = if status.unsupported_slots.is_empty() {
             "none".to_owned()
@@ -2448,17 +2640,31 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.resource_failures
             )
         };
+        let pipeline_states = if status.pipeline_states_created == 0 {
+            String::new()
+        } else {
+            format!(
+                "; pipeline states created={} compute={} live={} metal_lowered=0 released={}",
+                status.pipeline_states_created,
+                status.compute_pipeline_states_created,
+                status.pipeline_states_live,
+                status.pipeline_state_releases
+            )
+        };
         let residency = {
             let residency = &status.residency;
             if residency.budget_bytes == 0 {
                 String::new()
             } else {
                 format!(
-                    "; residency budget={} headroom={} soft_limit={} cache_limit={} live_peak={} cached_resources={} cached_bytes={} reuse_hits={} evictions={} evicted_bytes={} overflow_events={} peak_overflow_bytes={} pressure_trims={} pressure_trimmed_bytes={}",
+                    "; residency budget={} headroom={} soft_limit={} reserve={} cache_limit={} tier={} recovering={} live_peak={} cached_resources={} cached_bytes={} reuse_hits={} evictions={} evicted_bytes={} overflow_events={} peak_overflow_bytes={} pressure_trims={} pressure_trimmed_bytes={} commit_refused={} commit_recovered={} commit_refused_again={} commit_reclaimed_bytes={}",
                     residency.budget_bytes,
                     residency.headroom_bytes,
                     residency.soft_limit_bytes,
+                    residency.reserve_bytes,
                     residency.cache_limit_bytes,
+                    residency.pressure_tier.name(),
+                    residency.recovering,
                     residency.peak_live_bytes,
                     residency.cached_resources,
                     residency.cached_bytes,
@@ -2468,7 +2674,11 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                     residency.overflow_events,
                     residency.peak_overflow_bytes,
                     residency.pressure_trims,
-                    residency.pressure_trimmed_bytes
+                    residency.pressure_trimmed_bytes,
+                    residency.commit_refused,
+                    residency.commit_recovered,
+                    residency.commit_refused_again,
+                    residency.commit_reclaimed_bytes
                 )
             }
         };
@@ -2546,6 +2756,28 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_queue_submission.as_deref().unwrap_or("none")
             )
         };
+        let presenter_text = if window {
+            match (&status.first_present, window_frames > 0) {
+                (Some(trace), true) => format!(
+                    "Metal window ({} presented frame(s)); first {}",
+                    window_frames,
+                    trace.summary()
+                ),
+                (Some(trace), false) => format!(
+                    "Metal window open; PresentX frame produced, not yet presented; first {}",
+                    trace.summary()
+                ),
+                (None, _) => "Metal window open; no PresentX frame yet".to_owned(),
+            }
+        } else {
+            match &status.first_present {
+                Some(trace) => format!("offscreen Metal drawable; first {}", trace.summary()),
+                None => match &status.last_present_error {
+                    Some(error) => format!("not presented (last error: {error})"),
+                    None => "not presented".to_owned(),
+                },
+            }
+        };
         gfx_line = match (status.create_calls, status.created, status.last_create_hresult) {
             (0, _, _) => match &metal_info {
                 Some(info) => format!(
@@ -2555,7 +2787,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}{frame_clock}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{pipeline_states}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}{frame_clock}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
@@ -2563,22 +2795,16 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_method_hresult.unwrap_or(0),
                 status.present_attempts,
                 status.presents,
-                match &status.first_present {
-                    Some(trace) => format!("offscreen Metal drawable; first {}", trace.summary()),
-                    None => "not presented".to_owned(),
-                }
+                presenter_text
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}{frame_clock}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{pipeline_states}{residency}{pressure_error}{queues}{fences}{allocators}{command_lists}{frame_clock}; console PresentX plane attempts={} presented_frame(s)={} presenter={}",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
                 status.last_method_hresult.unwrap_or(0),
                 status.present_attempts,
                 status.presents,
-                match &status.first_present {
-                    Some(trace) => format!("offscreen Metal drawable; first {}", trace.summary()),
-                    None => "not presented".to_owned(),
-                }
+                presenter_text
             ),
             (_, _, Some(hresult)) => format!(
                 "H GFX: BLOCKED — D3D12XboxCreateDevice failed with hr=0x{hresult:08x} after {} call(s); no device object was published; 0 frame(s)",
@@ -2588,7 +2814,19 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         };
     }
     let mut stop_line = None;
-    let (entry_state, start_state, detail) = if session_stopped {
+    let (entry_state, start_state, detail) = if window_stopped {
+        (
+            "PARTIAL",
+            "STOPPED",
+            if session {
+                format!(
+                    "native session stopped by window close after {executed} instruction(s); no sustained startup"
+                )
+            } else {
+                format!("window closed after {executed} instruction(s); no sustained startup")
+            },
+        )
+    } else if session_stopped {
         (
             "PARTIAL",
             "STOPPED",
@@ -2615,8 +2853,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 },
                 "STOPPED",
                 format!(
-                    "entry returned after {} instruction(s); no completed game startup",
-                    if session { executed } else { run.instructions }
+                    "entry returned after {executed} instruction(s); no completed game startup"
                 ),
             ),
             Some(Err(CpuError::InstructionLimit(budget))) => (
@@ -2653,7 +2890,20 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     }
     println!("{gfx_line}");
     println!("{asset_line}");
-    println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
+    if window_frames > 0 {
+        let (width, height) = window_last_size.unwrap_or((0, 0));
+        println!(
+            "J RENDER: PARTIAL — presented {window_frames} frame(s) in the Metal window (last {width}x{height}); no frame FPS or full compatibility claim"
+        );
+    } else if window && window_first_present {
+        println!(
+            "J RENDER: BLOCKED — PresentX frame produced but not yet presented in the Metal window; 0 frame(s)"
+        );
+    } else if window {
+        println!("J RENDER: BLOCKED — Metal window open; waiting for a PresentX frame; 0 frame(s)");
+    } else {
+        println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
+    }
     println!(
         "{}",
         format_run_metrics(&RunMetrics {
@@ -2667,10 +2917,16 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             heap_peak: guest_heap_peak(&dispatch),
         })
     );
-    println!("K START: {start_state} — {detail}; 0 frame(s)");
+    let frame_count = if window { window_frames } else { 0 };
+    println!("K START: {start_state} — {detail}; {frame_count} frame(s)");
     if session && tls_failure.is_none() {
         println!(
             "session: ended — slices={session_slices} instructions={executed} stopped_by_request={session_stopped}"
+        );
+    }
+    if window {
+        println!(
+            "window: presented {window_frames} frame(s), dropped {window_dropped}, closed={window_closed}"
         );
     }
     if let Some(stop) = stop_line {
@@ -2679,8 +2935,22 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             print_start_guest_state(state);
         }
     }
-    println!("frame: none — this start presented no frame");
-    println!("verdict: native start attempted; {detail}; no frame presented");
+    if window_frames > 0 {
+        let (width, height) = window_last_size.unwrap_or((0, 0));
+        println!("frame: {width}x{height} — last frame presented in the Metal window");
+    } else if window && window_first_present {
+        println!("frame: none — PresentX frame produced but not yet presented in the Metal window");
+    } else if window {
+        println!("frame: none — Metal window open; no PresentX frame yet");
+    } else {
+        println!("frame: none — this start presented no frame");
+    }
+    let verdict_frames = if window_frames > 0 {
+        format!("{window_frames} frame(s) presented in the Metal window")
+    } else {
+        "no frame presented".to_owned()
+    };
+    println!("verdict: native start attempted; {detail}; {verdict_frames}");
 
     let unsupported = dispatch
         .calls()
@@ -3738,6 +4008,86 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
             eprintln!("ARCANE: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct XboxWindowPresenter {
+    presenter: MetalPresenter,
+    sink: Arc<arcane_xbox::gdk::XboxFrameSink>,
+    /// Latest frame not yet shown. It is kept across drawable misses and retried on the next
+    /// refresh instead of being silently lost.
+    pending: Option<arcane_xbox::gdk::XboxPresentedFrame>,
+    presented: u64,
+    /// Frames lost before display: a pending frame replaced by a newer one or failed to present.
+    dropped: u64,
+    last_size: Option<(u32, u32)>,
+    closed: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl XboxWindowPresenter {
+    fn open(backend: Arc<MetalBackend>, title: String) -> Result<Self, String> {
+        let config = MetalPresenterConfig {
+            width: 1280,
+            height: 720,
+            title,
+            vsync: true,
+            activate_application: true,
+        };
+        let presenter = MetalPresenter::new(backend, &config).map_err(|error| error.to_string())?;
+        Ok(Self {
+            presenter,
+            sink: Arc::new(arcane_xbox::gdk::XboxFrameSink::new()),
+            pending: None,
+            presented: 0,
+            dropped: 0,
+            last_size: None,
+            closed: false,
+        })
+    }
+
+    /// Pump AppKit, then present the newest frame that `PresentX` delivered. Returns `Ok(false)`
+    /// when the user closed the window. A frame that cannot be presented yet stays pending and
+    /// is retried on the next refresh; only a replaced or failed pending frame counts as dropped.
+    fn refresh(&mut self) -> Result<bool, String> {
+        if self.closed {
+            return Ok(false);
+        }
+        if !self.presenter.pump_events() {
+            self.closed = true;
+            return Ok(false);
+        }
+        if let Some(frame) = self.sink.take_latest() {
+            if self.pending.is_some() {
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.pending = Some(frame);
+        }
+        if let Some(frame) = self.pending.take() {
+            let outcome =
+                match self
+                    .presenter
+                    .present_frame(frame.width, frame.height, &frame.pixels)
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        self.dropped = self.dropped.saturating_add(1);
+                        return Err(error.to_string());
+                    }
+                };
+            if outcome.presented {
+                self.presented = self.presented.saturating_add(1);
+                self.last_size = Some((frame.width, frame.height));
+            } else {
+                self.pending = Some(frame);
+            }
+        }
+        Ok(true)
+    }
+
+    fn wait_all(&mut self) -> Result<(), String> {
+        self.presenter.wait_all().map_err(|error| error.to_string())
     }
 }
 

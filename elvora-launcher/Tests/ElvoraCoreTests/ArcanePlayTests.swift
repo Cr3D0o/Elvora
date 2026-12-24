@@ -263,7 +263,7 @@ final class ArcanePlayTests: XCTestCase {
             echo "wrong command: $1" >&2
             exit 9
         fi
-        if [ "$2" != "\(title.path)" ] || [ "$3" != "--execute" ] || [ "$4" != "12345" ] || [ "$5" != "--session" ]; then
+        if [ "$2" != "\(title.path)" ] || [ "$3" != "--execute" ] || [ "$4" != "12345" ] || [ "$5" != "--session" ] || [ "$6" != "--window" ]; then
             echo "wrong arguments: $*" >&2
             exit 10
         fi
@@ -309,7 +309,7 @@ final class ArcanePlayTests: XCTestCase {
         let engine = root.appendingPathComponent("arcane")
         let script = """
         #!/bin/sh
-        if [ "$1" != "xbox-start" ] || [ "$3" != "--execute" ] || [ "$5" != "--session" ]; then
+        if [ "$1" != "xbox-start" ] || [ "$3" != "--execute" ] || [ "$5" != "--session" ] || [ "$6" != "--window" ]; then
             echo "wrong arguments: $*" >&2
             exit 10
         fi

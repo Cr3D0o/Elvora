@@ -26,11 +26,75 @@ const MAX_BOUNDED: usize = 1 << 20;
 const MAX_ATEXIT: usize = 1024;
 /// Maximum distinct guest mutex addresses tracked by the single-threaded lock handlers.
 const MAX_MUTEXES: usize = 4096;
-/// POSIX-style error numbers returned by the pthread mutex entry points (0 means success).
+/// Maximum distinct opaque pthread attribute handles tracked by the attribute handlers.
+const MAX_PTHREAD_ATTRS: usize = 4096;
+/// POSIX-style error numbers returned by the pthread entry points (0 means success).
 const PTHREAD_EPERM: u64 = 1;
 const PTHREAD_EAGAIN: u64 = 11;
 const PTHREAD_ENOMEM: u64 = 12;
 const PTHREAD_EINVAL: u64 = 22;
+/// Public pthread detach states accepted by `scePthreadAttrSetdetachstate`.
+const PTHREAD_CREATE_JOINABLE: i32 = 0;
+const PTHREAD_CREATE_DETACHED: i32 = 1;
+/// Public pthread scheduling-inheritance states accepted by `scePthreadAttrSetinheritsched`.
+const PTHREAD_INHERIT_SCHED: i32 = 0;
+const PTHREAD_EXPLICIT_SCHED: i32 = 1;
+/// First opaque aligned handle written by `scePthreadAttrInit`. The guest receives an 8-byte
+/// handle, not a host pointer, and passes it back to libkernel attribute calls.
+const PTHREAD_ATTR_HANDLE_BASE: u64 = 0x4154_5452_0000_0000;
+
+/// Detach state stored for an initialized attribute handle. The enum makes any value other
+/// than the two public pthread states unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PthreadDetachState {
+    Joinable,
+    Detached,
+}
+
+/// Scheduling-inheritance state stored for an initialized attribute handle. The enum makes any
+/// value other than the two public pthread states unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PthreadInheritSched {
+    Inherit,
+    Explicit,
+}
+
+/// Attribute fields kept for one initialized handle. A fresh attribute starts joinable and
+/// scheduling-inheriting, as the public pthread defaults specify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PthreadAttrState {
+    detach: PthreadDetachState,
+    inherit_sched: PthreadInheritSched,
+}
+
+impl Default for PthreadAttrState {
+    fn default() -> Self {
+        Self {
+            detach: PthreadDetachState::Joinable,
+            inherit_sched: PthreadInheritSched::Inherit,
+        }
+    }
+}
+
+/// Shared state for the opaque handles written by `scePthreadAttrInit`. The guest attribute
+/// object holds only the 8-byte handle; the detach and scheduling-inheritance states are kept
+/// here so the attribute setters can update them without writing past the handle the guest
+/// expects. The table is bounded.
+struct PthreadAttrTable {
+    next_handle: u64,
+    attrs: HashMap<u64, PthreadAttrState>,
+}
+
+impl Default for PthreadAttrTable {
+    fn default() -> Self {
+        Self {
+            next_handle: PTHREAD_ATTR_HANDLE_BASE,
+            attrs: HashMap::new(),
+        }
+    }
+}
+
+type SharedAttrTable = Arc<Mutex<PthreadAttrTable>>;
 
 /// Shared state for `scePthreadMutexLock` and `scePthreadMutexUnlock`. ARCANE's bring-up
 /// interpreter is single-threaded, so a nesting count per guest mutex address models a real
@@ -116,6 +180,29 @@ pub fn register_builtins(hle: &mut Hle) -> usize {
         LIBKERNEL_MODULE_CODE,
         Box::new(LibcBuiltin::PthreadMutexUnlock { mutexes }),
     );
+    let attrs: SharedAttrTable = Arc::new(Mutex::new(PthreadAttrTable::default()));
+    hle.register_named(
+        "scePthreadAttrInit",
+        LIBKERNEL_LIBRARY_CODE,
+        LIBKERNEL_MODULE_CODE,
+        Box::new(LibcBuiltin::PthreadAttrInit {
+            attrs: Arc::clone(&attrs),
+        }),
+    );
+    hle.register_named(
+        "scePthreadAttrSetdetachstate",
+        LIBKERNEL_LIBRARY_CODE,
+        LIBKERNEL_MODULE_CODE,
+        Box::new(LibcBuiltin::PthreadAttrSetdetachstate {
+            attrs: Arc::clone(&attrs),
+        }),
+    );
+    hle.register_named(
+        "scePthreadAttrSetinheritsched",
+        LIBKERNEL_LIBRARY_CODE,
+        LIBKERNEL_MODULE_CODE,
+        Box::new(LibcBuiltin::PthreadAttrSetinheritsched { attrs }),
+    );
     hle.len().saturating_sub(before)
 }
 
@@ -157,6 +244,22 @@ fn readable_bytes(
         )
     })?;
     Ok(bytes)
+}
+
+/// Reads an 8-byte little-endian guest integer. A short or unreadable region is a host error,
+/// not a fabricated zero.
+fn read_u64(memory: &dyn Memory, address: u64, function: &str) -> Result<u64, CpuError> {
+    if address == 0 {
+        return Err(host_error(function, "null integer pointer"));
+    }
+    let mut bytes = [0_u8; 8];
+    memory.read(address, &mut bytes).map_err(|_| {
+        host_error(
+            function,
+            format!("unreadable guest memory at 0x{address:x} for 8 byte(s)"),
+        )
+    })?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn writeable_bytes(
@@ -305,6 +408,15 @@ enum LibcBuiltin {
     PthreadMutexUnlock {
         mutexes: SharedMutexTable,
     },
+    PthreadAttrInit {
+        attrs: SharedAttrTable,
+    },
+    PthreadAttrSetdetachstate {
+        attrs: SharedAttrTable,
+    },
+    PthreadAttrSetinheritsched {
+        attrs: SharedAttrTable,
+    },
 }
 
 impl LibcBuiltin {
@@ -326,6 +438,9 @@ impl LibcBuiltin {
             Self::Bcmp => "bcmp",
             Self::PthreadMutexLock { .. } => "scePthreadMutexLock",
             Self::PthreadMutexUnlock { .. } => "scePthreadMutexUnlock",
+            Self::PthreadAttrInit { .. } => "scePthreadAttrInit",
+            Self::PthreadAttrSetdetachstate { .. } => "scePthreadAttrSetdetachstate",
+            Self::PthreadAttrSetinheritsched { .. } => "scePthreadAttrSetinheritsched",
         }
     }
 }
@@ -551,6 +666,78 @@ impl HostCall for LibcBuiltin {
                 }
                 set_result(state, 0);
             }
+            Self::PthreadAttrInit { attrs } => {
+                let attr = argument(state, 0);
+                if attr == 0 {
+                    set_result(state, PTHREAD_EINVAL);
+                    return Ok(());
+                }
+                let mut table = attrs
+                    .lock()
+                    .map_err(|_| host_error(function, "attribute table is poisoned"))?;
+                if table.attrs.len() >= MAX_PTHREAD_ATTRS {
+                    set_result(state, PTHREAD_ENOMEM);
+                    return Ok(());
+                }
+                let handle = table.next_handle;
+                let Some(next) = handle.checked_add(8) else {
+                    return Err(host_error(function, "attribute handle counter overflow"));
+                };
+                writeable_bytes(memory, attr, &handle.to_le_bytes(), function)?;
+                table.next_handle = next;
+                table.attrs.insert(handle, PthreadAttrState::default());
+                set_result(state, 0);
+            }
+            Self::PthreadAttrSetdetachstate { attrs } => {
+                let attr = argument(state, 0);
+                if attr == 0 {
+                    set_result(state, PTHREAD_EINVAL);
+                    return Ok(());
+                }
+                let detach_state = match argument(state, 1) as u32 as i32 {
+                    PTHREAD_CREATE_JOINABLE => PthreadDetachState::Joinable,
+                    PTHREAD_CREATE_DETACHED => PthreadDetachState::Detached,
+                    _ => {
+                        set_result(state, PTHREAD_EINVAL);
+                        return Ok(());
+                    }
+                };
+                let handle = read_u64(memory, attr, function)?;
+                let mut table = attrs
+                    .lock()
+                    .map_err(|_| host_error(function, "attribute table is poisoned"))?;
+                let Some(current) = table.attrs.get_mut(&handle) else {
+                    set_result(state, PTHREAD_EINVAL);
+                    return Ok(());
+                };
+                current.detach = detach_state;
+                set_result(state, 0);
+            }
+            Self::PthreadAttrSetinheritsched { attrs } => {
+                let attr = argument(state, 0);
+                if attr == 0 {
+                    set_result(state, PTHREAD_EINVAL);
+                    return Ok(());
+                }
+                let inherit_sched = match argument(state, 1) as u32 as i32 {
+                    PTHREAD_INHERIT_SCHED => PthreadInheritSched::Inherit,
+                    PTHREAD_EXPLICIT_SCHED => PthreadInheritSched::Explicit,
+                    _ => {
+                        set_result(state, PTHREAD_EINVAL);
+                        return Ok(());
+                    }
+                };
+                let handle = read_u64(memory, attr, function)?;
+                let mut table = attrs
+                    .lock()
+                    .map_err(|_| host_error(function, "attribute table is poisoned"))?;
+                let Some(current) = table.attrs.get_mut(&handle) else {
+                    set_result(state, PTHREAD_EINVAL);
+                    return Ok(());
+                };
+                current.inherit_sched = inherit_sched;
+                set_result(state, 0);
+            }
         }
         Ok(())
     }
@@ -647,13 +834,35 @@ mod tests {
     #[test]
     fn builtin_registration_uses_the_observed_clean_room_identities() {
         let mut hle = Hle::new();
-        assert_eq!(register_builtins(&mut hle), 16);
+        assert_eq!(register_builtins(&mut hle), 19);
         assert_eq!(Nid::for_name("_init_env").as_str(), "bzQExy189ZI");
         assert_eq!(Nid::for_name("atexit").as_str(), "8G2LB+A3rzg");
         assert_eq!(Nid::for_name("__cxa_atexit").as_str(), "tsvEmnenz48");
         assert_eq!(Nid::for_name("strlen").as_str(), "j4ViWNHEgww");
         assert_eq!(Nid::for_name("strcmp").as_str(), "Ovb2dSJOAuE");
         assert_eq!(Nid::for_name("__stack_chk_guard").as_str(), "f7uOxY9mM1U");
+        assert_eq!(Nid::for_name("scePthreadAttrInit").as_str(), "nsYoNRywwNg");
+        assert_eq!(
+            Nid::for_name("scePthreadAttrSetdetachstate").as_str(),
+            "-Wreprtu0Qs"
+        );
+        assert_eq!(
+            Nid::for_name("scePthreadAttrSetinheritsched").as_str(),
+            "eXbUSpEaTsA"
+        );
+        for name in [
+            "scePthreadAttrInit",
+            "scePthreadAttrSetdetachstate",
+            "scePthreadAttrSetinheritsched",
+        ] {
+            assert!(hle
+                .token(&crate::ImportName::new(
+                    Nid::for_name(name),
+                    LIBKERNEL_LIBRARY_CODE,
+                    LIBKERNEL_MODULE_CODE
+                ))
+                .is_some());
+        }
         assert_eq!(register_data_builtins(&mut hle, 0x80), 1);
         assert_eq!(
             hle.data_address(&crate::ImportName::new(
@@ -760,6 +969,232 @@ mod tests {
         let mut state = state_with(&[4096]);
         let error = call(&mut lock, &mut state, &mut memory).unwrap_err();
         assert!(error.to_string().contains("unreadable guest mutex"));
+    }
+
+    #[test]
+    fn pthread_attr_init_writes_distinct_opaque_handles_and_rejects_bad_output() {
+        let mut memory = TestMemory::with(&[0_u8; 64]);
+        let attrs: SharedAttrTable = Arc::new(Mutex::new(PthreadAttrTable::default()));
+        let mut init = LibcBuiltin::PthreadAttrInit {
+            attrs: Arc::clone(&attrs),
+        };
+        let mut state = state_with(&[16]);
+        call(&mut init, &mut state, &mut memory).expect("attr init");
+        assert_eq!(state.rax(), 0);
+        let first = u64::from_le_bytes(memory.bytes[16..24].try_into().expect("handle"));
+        assert_ne!(first, 0);
+        assert_eq!(first % 8, 0);
+        assert_eq!(
+            attrs.lock().expect("attrs").attrs.get(&first),
+            Some(&PthreadAttrState::default())
+        );
+
+        let mut state = state_with(&[32]);
+        call(&mut init, &mut state, &mut memory).expect("second attr init");
+        assert_eq!(state.rax(), 0);
+        let second = u64::from_le_bytes(memory.bytes[32..40].try_into().expect("handle"));
+        assert_ne!(second, first);
+        assert_eq!(second, first + 8);
+
+        let mut state = state_with(&[0]);
+        call(&mut init, &mut state, &mut memory).expect("null attr");
+        assert_eq!(state.rax(), PTHREAD_EINVAL);
+
+        let mut state = state_with(&[4096]);
+        let error = call(&mut init, &mut state, &mut TestMemory::with(&[0_u8; 16])).unwrap_err();
+        assert!(error.to_string().contains("unwritable guest memory"));
+
+        let full: SharedAttrTable = Arc::new(Mutex::new(PthreadAttrTable {
+            next_handle: PTHREAD_ATTR_HANDLE_BASE,
+            attrs: (0..MAX_PTHREAD_ATTRS as u64)
+                .map(|index| {
+                    (
+                        PTHREAD_ATTR_HANDLE_BASE + index * 8,
+                        PthreadAttrState::default(),
+                    )
+                })
+                .collect(),
+        }));
+        let mut full_init = LibcBuiltin::PthreadAttrInit { attrs: full };
+        let mut memory = TestMemory::with(&[0_u8; 64]);
+        let mut state = state_with(&[16]);
+        call(&mut full_init, &mut state, &mut memory).expect("full table");
+        assert_eq!(state.rax(), PTHREAD_ENOMEM);
+        assert_eq!(&memory.bytes[16..24], &[0_u8; 8]);
+    }
+
+    #[test]
+    fn pthread_attr_setdetachstate_updates_known_handles_and_validates_arguments() {
+        let mut memory = TestMemory::with(&[0_u8; 64]);
+        let attrs: SharedAttrTable = Arc::new(Mutex::new(PthreadAttrTable::default()));
+        let mut init = LibcBuiltin::PthreadAttrInit {
+            attrs: Arc::clone(&attrs),
+        };
+        let mut set = LibcBuiltin::PthreadAttrSetdetachstate {
+            attrs: Arc::clone(&attrs),
+        };
+        let mut state = state_with(&[16]);
+        call(&mut init, &mut state, &mut memory).expect("attr init");
+        let handle = u64::from_le_bytes(memory.bytes[16..24].try_into().expect("handle"));
+
+        let mut state = state_with(&[16, PTHREAD_CREATE_DETACHED as u64]);
+        call(&mut set, &mut state, &mut memory).expect("set detached");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            attrs.lock().expect("attrs").attrs.get(&handle),
+            Some(&PthreadAttrState {
+                detach: PthreadDetachState::Detached,
+                ..PthreadAttrState::default()
+            })
+        );
+
+        let mut state = state_with(&[16, 0xffff_ffff_0000_0000]);
+        call(&mut set, &mut state, &mut memory).expect("set joinable");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            attrs.lock().expect("attrs").attrs.get(&handle),
+            Some(&PthreadAttrState::default())
+        );
+
+        // Only the low 32 bits of the int argument are part of the ABI.
+        let mut state = state_with(&[16, 0xffff_ffff_0000_0001]);
+        call(&mut set, &mut state, &mut memory).expect("set detached with upper bits");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            attrs.lock().expect("attrs").attrs.get(&handle),
+            Some(&PthreadAttrState {
+                detach: PthreadDetachState::Detached,
+                ..PthreadAttrState::default()
+            })
+        );
+
+        for invalid in [2_u64, u64::MAX] {
+            let mut state = state_with(&[16, invalid]);
+            call(&mut set, &mut state, &mut memory).expect("invalid state");
+            assert_eq!(state.rax(), PTHREAD_EINVAL);
+            assert_eq!(
+                attrs.lock().expect("attrs").attrs.get(&handle),
+                Some(&PthreadAttrState {
+                    detach: PthreadDetachState::Detached,
+                    ..PthreadAttrState::default()
+                })
+            );
+        }
+
+        let mut state = state_with(&[0, 0]);
+        call(&mut set, &mut state, &mut memory).expect("null attr");
+        assert_eq!(state.rax(), PTHREAD_EINVAL);
+
+        // Zeroed attribute memory holds handle 0, which `scePthreadAttrInit` never issued.
+        let mut state = state_with(&[32, 1]);
+        call(&mut set, &mut state, &mut memory).expect("unknown zero handle");
+        assert_eq!(state.rax(), PTHREAD_EINVAL);
+
+        // A nonzero handle is also unknown unless `scePthreadAttrInit` issued it.
+        memory.write_at(40, &(handle + 8).to_le_bytes());
+        let mut state = state_with(&[40, 1]);
+        call(&mut set, &mut state, &mut memory).expect("unknown nonzero handle");
+        assert_eq!(state.rax(), PTHREAD_EINVAL);
+
+        let mut state = state_with(&[4096, 0]);
+        let error = call(&mut set, &mut state, &mut TestMemory::with(&[0_u8; 16])).unwrap_err();
+        assert!(error.to_string().contains("unreadable guest memory"));
+    }
+
+    #[test]
+    fn pthread_attr_setinheritsched_updates_known_handles_and_validates_arguments() {
+        let mut memory = TestMemory::with(&[0_u8; 64]);
+        let attrs: SharedAttrTable = Arc::new(Mutex::new(PthreadAttrTable::default()));
+        let mut init = LibcBuiltin::PthreadAttrInit {
+            attrs: Arc::clone(&attrs),
+        };
+        let mut set = LibcBuiltin::PthreadAttrSetinheritsched {
+            attrs: Arc::clone(&attrs),
+        };
+        let mut set_detach = LibcBuiltin::PthreadAttrSetdetachstate {
+            attrs: Arc::clone(&attrs),
+        };
+        let mut state = state_with(&[16]);
+        call(&mut init, &mut state, &mut memory).expect("attr init");
+        let handle = u64::from_le_bytes(memory.bytes[16..24].try_into().expect("handle"));
+        assert_eq!(
+            attrs.lock().expect("attrs").attrs.get(&handle),
+            Some(&PthreadAttrState::default())
+        );
+
+        // Setting one attribute field keeps the other field of the same handle.
+        let mut state = state_with(&[16, PTHREAD_CREATE_DETACHED as u64]);
+        call(&mut set_detach, &mut state, &mut memory).expect("set detached");
+        assert_eq!(state.rax(), 0);
+        let mut state = state_with(&[16, PTHREAD_EXPLICIT_SCHED as u64]);
+        call(&mut set, &mut state, &mut memory).expect("set explicit");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            attrs.lock().expect("attrs").attrs.get(&handle),
+            Some(&PthreadAttrState {
+                detach: PthreadDetachState::Detached,
+                inherit_sched: PthreadInheritSched::Explicit,
+            })
+        );
+
+        let mut state = state_with(&[16, PTHREAD_INHERIT_SCHED as u64]);
+        call(&mut set, &mut state, &mut memory).expect("set inherit");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            attrs.lock().expect("attrs").attrs.get(&handle),
+            Some(&PthreadAttrState {
+                detach: PthreadDetachState::Detached,
+                inherit_sched: PthreadInheritSched::Inherit,
+            })
+        );
+
+        // Only the low 32 bits of the int argument are part of the ABI.
+        let mut state = state_with(&[16, 0xffff_ffff_0000_0001]);
+        call(&mut set, &mut state, &mut memory).expect("set explicit with upper bits");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            attrs
+                .lock()
+                .expect("attrs")
+                .attrs
+                .get(&handle)
+                .map(|state| state.inherit_sched),
+            Some(PthreadInheritSched::Explicit)
+        );
+
+        for invalid in [2_u64, u64::MAX] {
+            let mut state = state_with(&[16, invalid]);
+            call(&mut set, &mut state, &mut memory).expect("invalid state");
+            assert_eq!(state.rax(), PTHREAD_EINVAL);
+            assert_eq!(
+                attrs
+                    .lock()
+                    .expect("attrs")
+                    .attrs
+                    .get(&handle)
+                    .map(|state| state.inherit_sched),
+                Some(PthreadInheritSched::Explicit)
+            );
+        }
+
+        let mut state = state_with(&[0, 0]);
+        call(&mut set, &mut state, &mut memory).expect("null attr");
+        assert_eq!(state.rax(), PTHREAD_EINVAL);
+
+        // Zeroed attribute memory holds handle 0, which `scePthreadAttrInit` never issued.
+        let mut state = state_with(&[32, 1]);
+        call(&mut set, &mut state, &mut memory).expect("unknown zero handle");
+        assert_eq!(state.rax(), PTHREAD_EINVAL);
+
+        // A nonzero handle is also unknown unless `scePthreadAttrInit` issued it.
+        memory.write_at(40, &(handle + 8).to_le_bytes());
+        let mut state = state_with(&[40, 1]);
+        call(&mut set, &mut state, &mut memory).expect("unknown nonzero handle");
+        assert_eq!(state.rax(), PTHREAD_EINVAL);
+
+        let mut state = state_with(&[4096, 0]);
+        let error = call(&mut set, &mut state, &mut TestMemory::with(&[0_u8; 16])).unwrap_err();
+        assert!(error.to_string().contains("unreadable guest memory"));
     }
 
     #[test]

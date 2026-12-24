@@ -662,6 +662,50 @@ impl MetalPresenter {
         Ok(())
     }
 
+    /// Present one tightly packed RGBA8 frame with arbitrary dimensions. When the dimensions
+    /// differ from the current source textures, pending frames complete and both source textures
+    /// are reallocated for the new size; the window keeps its drawable and scales the frame.
+    pub fn present_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<PresentOutcome, GpuError> {
+        let expected = rgba8_byte_len(width, height)?;
+        if pixels.len() != expected {
+            return Err(GpuError::Resource(format!(
+                "presenter frame has {} bytes; a {}x{} RGBA8 frame needs {expected}",
+                pixels.len(),
+                width,
+                height
+            )));
+        }
+        if (width, height) != (self.width, self.height) {
+            self.wait_all()?;
+            let spec = MetalTextureSpec {
+                texture_type: MetalTextureType::D2,
+                width,
+                height,
+                depth: 1,
+                mip_levels: 1,
+                array_length: 1,
+                sample_count: 1,
+                pixel_format: metal::MTLPixelFormat::RGBA8Unorm,
+                storage: MetalResourceStorage::Shared,
+                render_target: false,
+                shader_write: false,
+            };
+            let source_a = self._backend.allocate_texture(&spec)?;
+            let source_b = self._backend.allocate_texture(&spec)?;
+            self.sources = [source_a, source_b];
+            self.next_slot = 0;
+            self.width = width;
+            self.height = height;
+            self.stats.texture_allocations = self.stats.texture_allocations.saturating_add(2);
+        }
+        self.present(pixels)
+    }
+
     /// Upload one tightly packed RGBA8 frame and present it. Returns `presented = false` when
     /// the window has no drawable or zero size; that frame is counted as dropped, not an error.
     pub fn present(&mut self, pixels: &[u8]) -> Result<PresentOutcome, GpuError> {

@@ -105,6 +105,14 @@ pub struct MetalTextureSpec {
 pub struct MetalTexture {
     texture: metal::Texture,
     storage: MetalResourceStorage,
+    render_target: bool,
+}
+
+/// One full-view render-target clear encoded into a batched Metal render command buffer.
+#[derive(Clone, Copy)]
+pub struct MetalRenderTargetClear<'a> {
+    pub texture: &'a MetalTexture,
+    pub color: [f32; 4],
 }
 
 impl MetalTexture {
@@ -142,6 +150,37 @@ impl MetalTexture {
 
     pub fn is_shared(&self) -> bool {
         self.storage == MetalResourceStorage::Shared
+    }
+
+    /// True when the texture was allocated with the Metal render-target usage bit.
+    pub fn is_render_target(&self) -> bool {
+        self.render_target
+    }
+
+    /// True when a full-view render pass can clear this texture: a non-empty 2D target with
+    /// the render-target usage bit and a Metal-renderable pixel format. The D3D12 layer's
+    /// `clear_format_supported` accepts exactly the D3D12 formats that map onto this list.
+    pub fn supports_clear(&self) -> bool {
+        self.render_target
+            && self.texture.texture_type() == metal::MTLTextureType::D2
+            && self.width() > 0
+            && self.height() > 0
+            && self.sample_count() == 1
+            && matches!(
+                self.pixel_format(),
+                metal::MTLPixelFormat::RGBA8Unorm
+                    | metal::MTLPixelFormat::RGBA8Unorm_sRGB
+                    | metal::MTLPixelFormat::BGRA8Unorm
+                    | metal::MTLPixelFormat::BGRA8Unorm_sRGB
+                    | metal::MTLPixelFormat::RGBA16Float
+                    | metal::MTLPixelFormat::RGBA32Float
+                    | metal::MTLPixelFormat::RGB10A2Unorm
+                    | metal::MTLPixelFormat::RG16Float
+                    | metal::MTLPixelFormat::RG32Float
+                    | metal::MTLPixelFormat::R8Unorm
+                    | metal::MTLPixelFormat::R16Float
+                    | metal::MTLPixelFormat::R32Float
+            )
     }
 
     pub(crate) fn texture_ref(&self) -> &metal::TextureRef {
@@ -676,6 +715,81 @@ impl MetalCommandQueue {
                     if guard.is_none() {
                         *guard = Some(format!(
                             "Metal buffer copy command buffer did not complete: {status:?}"
+                        ));
+                    }
+                }
+            }
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = &queue;
+        })
+        .copy();
+        command_buffer.add_completed_handler(&handler);
+        command_buffer.commit();
+        Ok(MetalSubmission {
+            status: command_buffer.status().into(),
+            committed: true,
+        })
+    }
+
+    /// Encode several full-view render-target clears in one render command buffer, each as a
+    /// real render pass with load action Clear and store action Store, and commit it without
+    /// blocking the CPU. Every target is checked before Metal sees it, and the queue's pending
+    /// counter stays raised until Metal invokes the completion handler so a guest resource or
+    /// queue release cannot race the in-flight clear.
+    pub fn submit_render_target_clears(
+        &self,
+        clears: &[MetalRenderTargetClear<'_>],
+    ) -> Result<MetalSubmission, GpuError> {
+        if clears.is_empty() {
+            return Err(GpuError::Submission(
+                "a clear submission needs at least one render-target clear".to_owned(),
+            ));
+        }
+        for clear in clears {
+            if !clear.texture.supports_clear() {
+                return Err(GpuError::Submission(format!(
+                    "texture {}x{} format={:?} render_target={} cannot be cleared by a Metal render pass",
+                    clear.texture.width(),
+                    clear.texture.height(),
+                    clear.texture.pixel_format(),
+                    clear.texture.is_render_target()
+                )));
+            }
+            if !clear.color.iter().all(|value| value.is_finite()) {
+                return Err(GpuError::Submission(
+                    "render-target clear colour is not finite".to_owned(),
+                ));
+            }
+        }
+        let command_buffer = self.queue.new_command_buffer();
+        for clear in clears {
+            let pass = metal::RenderPassDescriptor::new();
+            let attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
+                GpuError::Submission("clear pass has no colour attachment 0".to_owned())
+            })?;
+            attachment.set_texture(Some(clear.texture.texture_ref()));
+            attachment.set_load_action(metal::MTLLoadAction::Clear);
+            attachment.set_store_action(metal::MTLStoreAction::Store);
+            attachment.set_clear_color(metal::MTLClearColor::new(
+                f64::from(clear.color[0]),
+                f64::from(clear.color[1]),
+                f64::from(clear.color[2]),
+                f64::from(clear.color[3]),
+            ));
+            let encoder = command_buffer.new_render_command_encoder(pass);
+            encoder.end_encoding();
+        }
+        let pending = Arc::clone(&self.pending);
+        let last_error = Arc::clone(&self.last_error);
+        let queue = self.queue.clone();
+        pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handler = block::ConcreteBlock::new(move |command_buffer: &metal::CommandBufferRef| {
+            let status = MetalCommandStatus::from(command_buffer.status());
+            if !status.is_completed() {
+                if let Ok(mut guard) = last_error.lock() {
+                    if guard.is_none() {
+                        *guard = Some(format!(
+                            "Metal render-target clear command buffer did not complete: {status:?}"
                         ));
                     }
                 }
@@ -1259,10 +1373,19 @@ fragment float4 present_fragment(PresentOut in [[stage_in]],
                                  sampler samp [[sampler(0)]]) {
     return image.sample(samp, in.uv);
 }
+
+fragment float4 present_over_fragment(PresentOut in [[stage_in]],
+                                      texture2d<float> image [[texture(0)]],
+                                      sampler samp [[sampler(0)]]) {
+    // The overlay plane carries premultiplied colour, so the one/one-minus-source-alpha
+    // blend state on this pipeline composites it directly over the plane below.
+    return image.sample(samp, in.uv);
+}
 "#;
 
 struct MetalPresentPipeline {
     pipeline: metal::RenderPipelineState,
+    over_pipeline: metal::RenderPipelineState,
     sampler: metal::SamplerState,
 }
 
@@ -1518,6 +1641,9 @@ impl MetalBackend {
         let fragment = library
             .get_function("present_fragment", None)
             .map_err(|error| GpuError::Shader(format!("missing present_fragment: {error}")))?;
+        let over_fragment = library
+            .get_function("present_over_fragment", None)
+            .map_err(|error| GpuError::Shader(format!("missing present_over_fragment: {error}")))?;
         let descriptor = metal::RenderPipelineDescriptor::new();
         descriptor.set_vertex_function(Some(&vertex));
         descriptor.set_fragment_function(Some(&fragment));
@@ -1529,6 +1655,29 @@ impl MetalBackend {
             .device
             .new_render_pipeline_state(&descriptor)
             .map_err(|error| GpuError::Shader(format!("present pipeline failed: {error}")))?;
+        let over_descriptor = metal::RenderPipelineDescriptor::new();
+        over_descriptor.set_vertex_function(Some(&vertex));
+        over_descriptor.set_fragment_function(Some(&over_fragment));
+        let over_attachment = over_descriptor
+            .color_attachments()
+            .object_at(0)
+            .ok_or_else(|| {
+                GpuError::Shader("present overlay pipeline has no colour attachment 0".to_owned())
+            })?;
+        over_attachment.set_pixel_format(metal::MTLPixelFormat::RGBA8Unorm);
+        over_attachment.set_blending_enabled(true);
+        over_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::One);
+        over_attachment
+            .set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+        over_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
+        over_attachment
+            .set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+        let over_pipeline_state = self
+            .device
+            .new_render_pipeline_state(&over_descriptor)
+            .map_err(|error| {
+                GpuError::Shader(format!("present overlay pipeline failed: {error}"))
+            })?;
         let sampler_descriptor = metal::SamplerDescriptor::new();
         sampler_descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
         sampler_descriptor.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
@@ -1538,6 +1687,7 @@ impl MetalBackend {
         let sampler = self.device.new_sampler(&sampler_descriptor);
         let pipeline = Arc::new(MetalPresentPipeline {
             pipeline: pipeline_state,
+            over_pipeline: over_pipeline_state,
             sampler,
         });
         let mut cache = self
@@ -1559,19 +1709,70 @@ impl MetalBackend {
         queue: &MetalCommandQueue,
         source: &MetalTexture,
     ) -> Result<MetalPresentedFrame, GpuError> {
-        if !source.supports_presentation() {
+        self.present_planes_offscreen(queue, source, None)
+    }
+
+    /// Present a base plane with a second plane drawn over it. The overlay uses premultiplied
+    /// alpha (one over one-minus-source-alpha) and may name a fractional placement rectangle
+    /// `[left, top, right, bottom]`; it fills the drawable when the placement is `None`.
+    pub fn present_two_planes_offscreen(
+        &self,
+        queue: &MetalCommandQueue,
+        first: &MetalTexture,
+        second: &MetalTexture,
+        placement: Option<[f32; 4]>,
+    ) -> Result<MetalPresentedFrame, GpuError> {
+        self.present_planes_offscreen(queue, first, Some((second, placement)))
+    }
+
+    fn present_planes_offscreen(
+        &self,
+        queue: &MetalCommandQueue,
+        first: &MetalTexture,
+        second: Option<(&MetalTexture, Option<[f32; 4]>)>,
+    ) -> Result<MetalPresentedFrame, GpuError> {
+        if !first.supports_presentation() {
             return Err(GpuError::Resource(format!(
                 "texture {}x{}x{} array={} samples={} format={:?} cannot be presented",
-                source.width(),
-                source.height(),
-                source.depth(),
-                source.array_length(),
-                source.sample_count(),
-                source.pixel_format()
+                first.width(),
+                first.height(),
+                first.depth(),
+                first.array_length(),
+                first.sample_count(),
+                first.pixel_format()
             )));
         }
-        let width = source.width();
-        let height = source.height();
+        if let Some((overlay, placement)) = second {
+            if !overlay.supports_presentation() {
+                return Err(GpuError::Resource(format!(
+                    "overlay texture {}x{}x{} array={} samples={} format={:?} cannot be presented",
+                    overlay.width(),
+                    overlay.height(),
+                    overlay.depth(),
+                    overlay.array_length(),
+                    overlay.sample_count(),
+                    overlay.pixel_format()
+                )));
+            }
+            if let Some([left, top, right, bottom]) = placement {
+                let valid = [left, top, right, bottom]
+                    .iter()
+                    .all(|value| value.is_finite())
+                    && (0.0..=1.0).contains(&left)
+                    && (0.0..=1.0).contains(&top)
+                    && (0.0..=1.0).contains(&right)
+                    && (0.0..=1.0).contains(&bottom)
+                    && left < right
+                    && top < bottom;
+                if !valid {
+                    return Err(GpuError::Resource(format!(
+                        "overlay placement ({left},{top},{right},{bottom}) is not a valid fractional rectangle"
+                    )));
+                }
+            }
+        }
+        let width = first.width();
+        let height = first.height();
         let target = self.allocate_texture(&MetalTextureSpec {
             texture_type: MetalTextureType::D2,
             width,
@@ -1597,9 +1798,25 @@ impl MetalBackend {
         let command_buffer = queue.raw().new_command_buffer();
         let encoder = command_buffer.new_render_command_encoder(pass);
         encoder.set_render_pipeline_state(&pipeline.pipeline);
-        encoder.set_fragment_texture(0, Some(source.texture_ref()));
+        encoder.set_fragment_texture(0, Some(first.texture_ref()));
         encoder.set_fragment_sampler_state(0, Some(&pipeline.sampler));
         encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+        if let Some((overlay, placement)) = second {
+            encoder.set_render_pipeline_state(&pipeline.over_pipeline);
+            encoder.set_fragment_texture(0, Some(overlay.texture_ref()));
+            encoder.set_fragment_sampler_state(0, Some(&pipeline.sampler));
+            if let Some([left, top, right, bottom]) = placement {
+                encoder.set_viewport(metal::MTLViewport {
+                    originX: f64::from(left) * f64::from(width),
+                    originY: f64::from(top) * f64::from(height),
+                    width: f64::from(right - left) * f64::from(width),
+                    height: f64::from(bottom - top) * f64::from(height),
+                    znear: 0.0,
+                    zfar: 1.0,
+                });
+            }
+            encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+        }
         encoder.end_encoding();
         command_buffer.commit();
         command_buffer.wait_until_completed();
@@ -2088,6 +2305,44 @@ impl MetalBackend {
         }))
     }
 
+    /// Wrap caller-owned page-aligned memory in a no-copy shared `MTLBuffer`. This is how a
+    /// guest range mapped from a shared backing file becomes a native GPU resource without a
+    /// snapshot copy: Metal reads and writes the same physical pages as the guest. The caller
+    /// must keep the mapping alive for the lifetime of the returned buffer.
+    pub fn wrap_shared_buffer(
+        &self,
+        pointer: *mut std::ffi::c_void,
+        length: u64,
+    ) -> Result<MetalBuffer, GpuError> {
+        let limit = self.device.max_buffer_length();
+        if pointer.is_null() || length == 0 {
+            return Err(GpuError::Resource(
+                "a wrapped Metal buffer needs a non-null pointer and a non-zero length".to_owned(),
+            ));
+        }
+        if length > limit {
+            return Err(GpuError::Resource(format!(
+                "wrapped buffer length {length} exceeds this Metal device's maximum {limit}"
+            )));
+        }
+        let buffer = self.device.new_buffer_with_bytes_no_copy(
+            pointer.cast_const(),
+            length,
+            metal::MTLResourceOptions::StorageModeShared,
+            None,
+        );
+        let actual = buffer.length();
+        if actual != length || buffer.gpu_address() == 0 || buffer.contents().is_null() {
+            return Err(GpuError::Resource(format!(
+                "Metal refused a no-copy {length}-byte buffer over the guest mapping (allocated {actual} bytes)"
+            )));
+        }
+        Ok(MetalBuffer {
+            buffer,
+            storage: MetalResourceStorage::Shared,
+        })
+    }
+
     /// Allocate a real Metal buffer. A zero or over-device-size request is refused before Metal is
     /// called; a nil or short allocation is refused after it, so no caller receives a fake
     /// resource.
@@ -2114,8 +2369,8 @@ impl MetalBackend {
         let buffer = self.device.new_buffer(length, options);
         let actual = buffer.length();
         if actual == 0 || actual < length {
-            return Err(GpuError::Resource(format!(
-                "Metal refused a {length}-byte buffer (allocated {actual} bytes)"
+            return Err(GpuError::OutOfMemory(format!(
+                "Metal could not allocate a {length}-byte buffer (allocated {actual} bytes)"
             )));
         }
         if buffer.gpu_address() == 0 {
@@ -2185,8 +2440,8 @@ impl MetalBackend {
 
         let texture = self.device.new_texture(&descriptor);
         if texture.width() == 0 || texture.pixel_format() == metal::MTLPixelFormat::Invalid {
-            return Err(GpuError::Resource(format!(
-                "Metal refused a {}x{}x{} texture with {:?}",
+            return Err(GpuError::OutOfMemory(format!(
+                "Metal could not allocate a {}x{}x{} texture with {:?}",
                 spec.width, spec.height, spec.depth, spec.pixel_format
             )));
         }
@@ -2218,6 +2473,7 @@ impl MetalBackend {
         Ok(MetalTexture {
             texture,
             storage: spec.storage,
+            render_target: spec.render_target,
         })
     }
 
@@ -3073,6 +3329,42 @@ kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
             .present_texture_offscreen(&queue, &source)
             .expect("second present");
         assert_eq!(first.checksum, frame.checksum);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn present_two_planes_offscreen_blends_the_overlay_with_optional_placement() {
+        let backend = backend();
+        let queue = backend.create_command_queue().expect("presentation queue");
+        let mut spec = rgba8_spec();
+        spec.width = 2;
+        spec.height = 2;
+        spec.storage = MetalResourceStorage::Shared;
+        let base = backend.allocate_texture(&spec).expect("base texture");
+        base.upload_rgba8(&[0, 255, 0, 255].repeat(4))
+            .expect("upload base");
+        let overlay = backend.allocate_texture(&spec).expect("overlay texture");
+        // Premultiplied red at half alpha covers all four texels.
+        overlay
+            .upload_rgba8(&[128, 0, 0, 128].repeat(4))
+            .expect("upload overlay");
+        let full = backend
+            .present_two_planes_offscreen(&queue, &base, &overlay, None)
+            .expect("two-plane present");
+        for pixel in full.pixels.as_chunks::<4>().0 {
+            assert!(pixel[0] >= 126 && pixel[0] <= 130, "red {pixel:?}");
+            assert!(pixel[1] >= 125 && pixel[1] <= 130, "green {pixel:?}");
+            assert!(pixel[2] <= 2, "blue {pixel:?}");
+            assert!(pixel[3] >= 253, "alpha {pixel:?}");
+        }
+        // A quarter-width placement at the left shows the overlay only in the left column.
+        let placed = backend
+            .present_two_planes_offscreen(&queue, &base, &overlay, Some([0.0, 0.0, 0.5, 1.0]))
+            .expect("placed two-plane present");
+        let left = &placed.pixels[0..4];
+        let right = &placed.pixels[4..8];
+        assert!(left[0] >= 126 && left[1] <= 130, "left {left:?}");
+        assert_eq!(right, &[0, 255, 0, 255], "right {right:?}");
     }
 
     #[cfg(target_os = "macos")]

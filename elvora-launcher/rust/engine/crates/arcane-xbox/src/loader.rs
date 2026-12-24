@@ -26,9 +26,12 @@ use xbox_detect::pe;
 /// Bytes reserved beyond the image for TLS, thread stacks and the GDK heap.
 const EXTRA_SPACE: u64 = 0x2_0000;
 
-/// The GDK heap reserved inside the guest space when an image is loaded. Allocations the guest
-/// receives from `XMemVirtualAlloc` live here, so the guest can dereference them directly.
-pub const DEFAULT_GDK_HEAP: u64 = 8 * 1024 * 1024;
+/// The GDK heap reserved inside the guest space when an image is loaded. Ordinary `XMemVirtualAlloc`
+/// allocations live here, so the guest can dereference them directly. The range is lazily reserved
+/// at 256 MiB, enough for a 185 MiB heap allocation without making the whole heap resident. The
+/// title's observed 185 MiB request is a `MEM_RESERVE_PLACEHOLDER`, which takes the separate lazy
+/// guest-space reservation path in `gdk`.
+pub const DEFAULT_GDK_HEAP: u64 = 256 * 1024 * 1024;
 /// Virtual address space kept free for the two GPU virtual-memory reservations the Xbox D3D12
 /// startup contract requests (2 x 24 GiB). It is reserved, never committed in bulk; pages become
 /// readable and writable when the guest actually allocates a GPU resource in the range.
@@ -67,6 +70,27 @@ fn watch_min() -> Option<usize> {
         };
         (length > 0).then_some(length)
     })
+}
+
+/// Report a guest write that hits the optional `ARCANE_WATCH` or `ARCANE_WATCH_MIN` probes.
+/// Shared by the loader memory adapter and the worker-thread memory adapters.
+pub(crate) fn watch_write(address: u64, bytes: &[u8]) {
+    let length = bytes.len();
+    if let Some((start, end)) = watch_range() {
+        let write_end = address.saturating_add(length as u64);
+        if address < end && write_end > start {
+            eprintln!(
+                "[WATCH] write 0x{address:x} len={length} bytes={:02x?}",
+                &bytes[..bytes.len().min(32)]
+            );
+        }
+    }
+    if watch_min().is_some_and(|minimum| length >= minimum) {
+        eprintln!(
+            "[WATCH-LARGE] write 0x{address:x} len={length} bytes={:02x?}",
+            &bytes[..bytes.len().min(64)]
+        );
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -178,7 +202,7 @@ struct FetchWindow {
 pub struct LoadedXbox {
     /// The one guest space, shared with every guest thread.
     pub space: Arc<SharedSpace>,
-    /// The GDK heap region, reserved read-write at load time.
+    /// The GDK heap region, lazily reserved read-write at load time.
     pub heap: Region,
     /// The guest TEB synthesised for this image. Windows x64 reads it through `gs:`.
     pub teb: u64,
@@ -796,21 +820,7 @@ impl Memory for LoadedXbox {
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
         let length = bytes.len();
-        if let Some((start, end)) = watch_range() {
-            let write_end = address.saturating_add(length as u64);
-            if address < end && write_end > start {
-                eprintln!(
-                    "[WATCH] write 0x{address:x} len={length} bytes={:02x?}",
-                    &bytes[..bytes.len().min(32)]
-                );
-            }
-        }
-        if watch_min().is_some_and(|minimum| length >= minimum) {
-            eprintln!(
-                "[WATCH-LARGE] write 0x{address:x} len={length} bytes={:02x?}",
-                &bytes[..bytes.len().min(64)]
-            );
-        }
+        watch_write(address, bytes);
         let written = self.space.with(|space| space.write(address, bytes));
         match written {
             Ok(Ok(())) => Ok(()),
@@ -1083,8 +1093,10 @@ fn load_with_file(
     // The GDK heap is part of this space from the start: a pointer XMemVirtualAlloc returns is
     // an address the CPU and every guest thread can read and write like any other guest page.
     // XMemVirtualAlloc exposes 64 KiB allocation granularity. Reserve the heap on that boundary
-    // so every returned pointer, not just every offset, meets the contract.
-    let heap = space.allocate(
+    // so every returned pointer, not just every offset, meets the contract. The reservation is
+    // lazy: host pages are committed only when the guest first touches them, so a large heap
+    // bound costs address space, not resident memory, until it is used.
+    let heap = space.allocate_lazy(
         DEFAULT_GDK_HEAP,
         crate::gdk::ALLOCATION_GRANULARITY,
         Protection::ReadWrite,
