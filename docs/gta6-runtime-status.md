@@ -19,7 +19,8 @@ produces two-plane `PresentX` frames offscreen (checksum only; `xbox-start --win
 latest presented frame in a Metal window). Command-list state recording, render-target clears,
 value writes, pipeline-state creation with native GFX10 stage decoding, and DirectStorage queue
 requests now run; guest draw lowering, GFX10→MSL shader translation and execution, and a title
-boot-screen or complete game frame still do not exist.
+boot-screen or complete game frame still do not exist. Earlier dated sections below are
+historical; the newest section above states the current boundary.
 
 ## Two-plane `PresentX` frame, high-byte register fix and R8_UINT format (2026-12-22)
 
