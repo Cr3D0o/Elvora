@@ -678,6 +678,12 @@ pub(crate) enum CommandOp {
         resource: u64,
         color: [f32; 4],
     },
+    /// A lowered `DrawInstanced`: the index names one owned snapshot in the command list's
+    /// `draws` table. The snapshot carries the pipeline, targets, vertex view and root table
+    /// that were current at the draw call so later setters cannot change its meaning.
+    DrawInstanced {
+        index: u32,
+    },
     /// Bottom-of-pipe 32/64-bit GPU value write performed when the list executes. `flags` 1
     /// stores the GPU timestamp and 2 the system timestamp instead of `value`.
     WriteValue {
@@ -778,6 +784,7 @@ pub(crate) const COMMAND_LIST_METHODS: [&str; COMMAND_LIST_SLOT_COUNT] = {
     // The console command list matches the desktop `ID3D12GraphicsCommandList` order through
     // slot 26. Slots 27-30 are console-only insertions, so later desktop slots shift by four.
     methods[11] = "D3D12CommandListClearState";
+    methods[12] = "D3D12CommandListDrawInstanced";
     methods[15] = "D3D12CommandListCopyBufferRegion";
     methods[17] = "D3D12CommandListCopyResource";
     methods[20] = "D3D12CommandListIASetPrimitiveTopology";
@@ -876,6 +883,7 @@ pub(crate) fn command_list_argument_count(function: &str) -> Option<usize> {
         "D3D12CommandListGetDevice" => 3,
         "D3D12CommandListReset" => 3,
         "D3D12CommandListResetX" => 4,
+        "D3D12CommandListDrawInstanced" => 8,
         function if function.starts_with("D3D12CommandListSlot") => 8,
         "D3D12CommandListUnsupported" => 8,
         _ => return None,
@@ -1597,6 +1605,36 @@ pub(crate) struct PipelineStateRecord {
     /// Decoded native GFX10 stages shared with every pipeline state that carries the same
     /// program bytes. None when a stage container has no native program or failed to decode.
     pub native: Option<Arc<crate::native_shader::NativeProgram>>,
+    /// Real Metal pipeline compiled from the verified native program pair. None until a
+    /// lowering succeeds; a state without one keeps every draw refused.
+    pub lowered: Option<Arc<LoweredPipeline>>,
+    /// Why lowering refused this state, for diagnostics and draw refusal reporting.
+    pub lowered_refusal: Option<String>,
+}
+
+/// One lowered native program paired with its compiled `MTLRenderPipelineState` and the
+/// binding facts draw execution needs.
+pub(crate) struct LoweredPipeline {
+    pub(crate) program: crate::native_lower::LoweredProgram,
+    pub(crate) pipeline: Arc<arcane_platform::gpu::MetalGuestRenderPipeline>,
+}
+
+/// One `DrawInstanced` call captured at record time. The pipeline, attachments, root table,
+/// vertex view, viewport and scissor are the values that were current at the draw call.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DrawInstancedRecord {
+    pub pipeline_state: u64,
+    pub render_target: u64,
+    pub root_table_handle: u64,
+    pub vertex_buffer_location: u64,
+    pub vertex_buffer_size: u32,
+    pub vertex_buffer_stride: u32,
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub start_vertex: u32,
+    pub start_instance: u32,
+    pub viewport: ViewportRecord,
+    pub scissor: ScissorRectRecord,
 }
 
 /// One guest-visible `ID3D12CommandAllocator`. The guest object is backed by a bounded guest
@@ -1751,6 +1789,8 @@ pub(crate) struct CommandListRecord {
     pub commands: Vec<RecordedCommand>,
     /// Validated operations that execute in order when the list is submitted.
     pub operations: Vec<CommandOp>,
+    /// Snapshots referenced by `CommandOp::DrawInstanced` indices.
+    pub draws: Vec<DrawInstancedRecord>,
     pub dropped_commands: u64,
     /// Validated render state set by the observed command-list setters.
     pub state: CommandListState,
@@ -2195,6 +2235,54 @@ fn removed_totals(removed: &[Kept<ResourceCacheKey, NativeResource>]) -> (u64, u
     (removed.len() as u64, bytes)
 }
 
+/// Stable resource id for the external spill store: a hash of the full cache key (kind,
+/// descriptor, heap properties, storage mode). Never zero, so it cannot collide with an
+/// empty slot. The same key gives the same id in a later session, which is how a resource
+/// spilled before a restart is found again.
+#[cfg(target_os = "macos")]
+fn spill_id(key: &ResourceCacheKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    /// FNV-1a: a fixed hash whose values stay the same across Rust releases, so ids
+    /// written to the store in one build are found again by a later build.
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.0 ^= u64::from(byte);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+    }
+    let mut hasher = Fnv(0xCBF2_9CE4_8422_2325);
+    key.hash(&mut hasher);
+    hasher.finish() | 1
+}
+
+/// The one external spill manager of this process, opened on the first eviction or restore
+/// with thresholds derived from the Metal device. None when `ELVORA_GPU_SPILL=0`.
+#[cfg(target_os = "macos")]
+fn engine_spill_manager(metal: &Arc<MetalBackend>) -> Option<Arc<arcane_platform::spill::SpillManager>> {
+    static MANAGER: std::sync::OnceLock<Option<Arc<arcane_platform::spill::SpillManager>>> =
+        std::sync::OnceLock::new();
+    MANAGER
+        .get_or_init(|| {
+            use arcane_platform::spill::{SpillConfig, SpillManager};
+            let info = metal.info();
+            let config = SpillConfig::detect(info.recommended_max_working_set_size, 0);
+            if !config.enabled {
+                return None;
+            }
+            let manager = SpillManager::new(config);
+            // Publish a live status snapshot (with the real device facts) for the dashboard.
+            manager.set_device(&info.name, info.unified_memory);
+            Some(manager)
+        })
+        .clone()
+}
+
 /// Drop every idle cached native allocation under system memory pressure. The lock is released
 /// before the native objects are dropped; the pressure totals are updated in the same locked
 /// snapshot as the cache and stay separate from LRU/limit eviction counters.
@@ -2354,8 +2442,15 @@ pub(crate) struct State {
     pub(crate) native_shader_stages: u64,
     pub(crate) native_shader_decode_failures: u64,
     pub(crate) last_native_shader_error: Option<String>,
+    /// Pipeline states holding a compiled Metal pipeline from the verified lowering.
+    pub(crate) metal_lowered_pipeline_states: u64,
+    pub(crate) last_lowered_error: Option<String>,
+    /// Compiled lowered pipelines shared by every PSO with the same MSL source.
+    pub(crate) lowered_pipelines: HashMap<u64, Arc<LoweredPipeline>>,
     /// Decoded native programs shared by pipeline states whose shader stages decode equal.
     pub(crate) native_programs: HashMap<u64, Arc<crate::native_shader::NativeProgram>>,
+    /// Number of pipeline states that resolve to each distinct native program.
+    pub(crate) native_program_uses: HashMap<u64, u64>,
     pub(crate) fences: HashMap<u64, FenceRecord>,
     pub(crate) free_fence_objects: Vec<u64>,
     pub(crate) fence_creates: u64,
@@ -2413,6 +2508,9 @@ pub(crate) struct State {
     pub(crate) clear_commands_recorded: u64,
     pub(crate) clear_commands_executed: u64,
     pub(crate) clear_batches_submitted: u64,
+    pub(crate) draw_commands_recorded: u64,
+    pub(crate) draw_commands_executed: u64,
+    pub(crate) draw_batches_submitted: u64,
     pub(crate) value_writes_executed: u64,
     pub(crate) value_waits_satisfied: u64,
     pub(crate) value_waits_deferred: u64,
@@ -2523,7 +2621,11 @@ impl State {
             native_shader_stages: 0,
             native_shader_decode_failures: 0,
             last_native_shader_error: None,
+            metal_lowered_pipeline_states: 0,
+            last_lowered_error: None,
+            lowered_pipelines: HashMap::new(),
             native_programs: HashMap::new(),
+            native_program_uses: HashMap::new(),
             fences: HashMap::new(),
             free_fence_objects: Vec::new(),
             fence_creates: 0,
@@ -2570,6 +2672,9 @@ impl State {
             clear_commands_recorded: 0,
             clear_commands_executed: 0,
             clear_batches_submitted: 0,
+            draw_commands_recorded: 0,
+            draw_commands_executed: 0,
+            draw_batches_submitted: 0,
             value_writes_executed: 0,
             value_waits_satisfied: 0,
             value_waits_deferred: 0,
@@ -2864,11 +2969,81 @@ impl State {
         key: &ResourceCacheKey,
     ) -> Option<(NativeResource, u64)> {
         self.expire_idle_resources();
-        let (native, bytes) = lock_resource_cache(&self.resource_cache)
+        if let Some((native, bytes)) = lock_resource_cache(&self.resource_cache)
             .entries
-            .take(key)?;
-        self.residency.record_reuse();
-        Some((native, bytes))
+            .take(key)
+        {
+            self.residency.record_reuse();
+            return Some((native, bytes));
+        }
+        // A miss in unified memory: an earlier eviction may have left the exact allocation
+        // on the Samsung T7. Restore it (worker read + CRC, then Metal upload from staging).
+        #[cfg(target_os = "macos")]
+        if let Some((native, bytes)) = self.restore_spilled_buffer(key) {
+            self.residency.record_reuse();
+            return Some((native, bytes));
+        }
+        None
+    }
+
+    /// Spill idle cached buffers to the T7 (`ELVORA_GPU_SPILL=1`, macOS): GPU readback through
+    /// a Metal blit into a shared staging buffer, then an asynchronous write on the spill
+    /// worker. Only buffers in the size window and while the T7 is available are taken; at
+    /// most 512 MiB is read back per call so a trim never holds the title thread for long.
+    #[cfg(target_os = "macos")]
+    fn spill_evicted_buffers(&mut self, evicted: &[Kept<ResourceCacheKey, NativeResource>]) {
+        use arcane_platform::spill::{IMPORTANCE_NORMAL, KIND_BUFFER};
+        const READBACK_BUDGET: u64 = 512 << 20;
+        let Some(metal) = self.metal.clone() else {
+            return;
+        };
+        let Some(manager) = engine_spill_manager(&metal) else {
+            return;
+        };
+        if !manager.can_spill() {
+            return;
+        }
+        let min = manager.config().min_resource_bytes;
+        let max = manager.config().max_resource_bytes;
+        let mut budget = READBACK_BUDGET;
+        for entry in evicted {
+            let NativeResource::Buffer(buffer) = &entry.value else {
+                continue;
+            };
+            let bytes = buffer.len();
+            if bytes < min || bytes > max || bytes > budget {
+                continue;
+            }
+            let id = spill_id(&entry.key);
+            manager.register(id, id, bytes, KIND_BUFFER, IMPORTANCE_NORMAL);
+            match metal.read_buffer_bytes(buffer) {
+                Ok(data) if data.len() as u64 == bytes => {
+                    budget = budget.saturating_sub(bytes);
+                    manager.spill_async(id, data);
+                }
+                _ => manager.release(id),
+            }
+        }
+    }
+
+    /// Bring one buffer back from the T7 store when its exact cache key was spilled.
+    #[cfg(target_os = "macos")]
+    fn restore_spilled_buffer(&mut self, key: &ResourceCacheKey) -> Option<(NativeResource, u64)> {
+        if key.kind != ResourceKind::Buffer {
+            return None;
+        }
+        let metal = self.metal.clone()?;
+        let manager = engine_spill_manager(&metal)?;
+        let id = spill_id(key);
+        if !manager.is_evicted(id) {
+            return None;
+        }
+        let data = manager.restore(id).ok().flatten()?;
+        let bytes = data.len() as u64;
+        match metal.allocate_buffer_with_bytes(bytes, key.storage, &data) {
+            Ok(buffer) => Some((NativeResource::Buffer(buffer), bytes)),
+            Err(_) => None,
+        }
     }
 
     /// Trim idle cached resources before a fresh allocation of `incoming_bytes`.
@@ -2891,16 +3066,33 @@ impl State {
             key, native, bytes, ..
         } = record;
         let limit = self.residency.cache_room();
+        // Under system memory pressure or a high pressure tier an idle native object is
+        // released immediately instead of being cached; on macOS an eligible buffer is
+        // offered to the T7 spill store first (the cache lock is not held for that).
+        let mut direct: Option<Kept<ResourceCacheKey, NativeResource>> = None;
         let evicted = {
             let mut cache = lock_resource_cache(&self.resource_cache);
             if cache.pressure_active || limit == 0 {
-                // Under system memory pressure or a high pressure tier an idle native object
-                // is released immediately instead of being cached.
-                drop(native);
-                return;
+                direct = Some(Kept { key, value: native, bytes });
+                None
+            } else {
+                cache.entries.insert(key, native, bytes, limit)
             }
-            cache.entries.insert(key, native, bytes, limit)
         };
+        if let Some(entry) = direct {
+            // Not counted as an LRU eviction or a pressure trim: the policy tests keep
+            // those counters separate. On macOS the buffer may still go to the T7 store.
+            #[cfg(target_os = "macos")]
+            {
+                let kept = [entry];
+                self.spill_evicted_buffers(&kept);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                drop(entry);
+            }
+            return;
+        }
         if let Some(evicted) = evicted {
             self.record_evictions(evicted);
         }
@@ -2922,6 +3114,8 @@ impl State {
         }
         let (count, bytes) = removed_totals(&evicted);
         self.residency.record_evictions(count, bytes);
+        #[cfg(target_os = "macos")]
+        self.spill_evicted_buffers(&evicted);
         drop(evicted);
     }
 
@@ -3250,6 +3444,7 @@ impl State {
             compute_pipeline_states_created: self.compute_pipeline_state_creates,
             pipeline_states_live: self.pipeline_states.len() as u64,
             pipeline_state_releases: self.pipeline_state_releases,
+            metal_lowered: self.metal_lowered_pipeline_states,
             query_heaps_created: self.query_heap_creates,
             query_heaps_live: self.query_heaps.len() as u64,
             query_heap_releases: self.query_heap_releases,
@@ -3316,6 +3511,9 @@ impl State {
             copy_commands_recorded: self.copy_commands_recorded,
             copy_commands_executed: self.copy_commands_executed,
             copy_batches_submitted: self.copy_batches_submitted,
+            draw_commands_recorded: self.draw_commands_recorded,
+            draw_commands_executed: self.draw_commands_executed,
+            draw_batches_submitted: self.draw_batches_submitted,
             gpu_va_ranges: self.gpu_va_ranges.len() as u64,
             gpu_va_bytes: self.gpu_va_bytes,
             present_attempts: self.present_attempts,
@@ -3585,6 +3783,7 @@ pub struct Status {
     pub compute_pipeline_states_created: u64,
     pub pipeline_states_live: u64,
     pub pipeline_state_releases: u64,
+    pub metal_lowered: u64,
     pub query_heaps_created: u64,
     pub query_heaps_live: u64,
     pub query_heap_releases: u64,
@@ -3635,6 +3834,9 @@ pub struct Status {
     pub copy_commands_recorded: u64,
     pub copy_commands_executed: u64,
     pub copy_batches_submitted: u64,
+    pub draw_commands_recorded: u64,
+    pub draw_commands_executed: u64,
+    pub draw_batches_submitted: u64,
     pub gpu_va_ranges: u64,
     pub gpu_va_bytes: u64,
     pub present_attempts: u64,

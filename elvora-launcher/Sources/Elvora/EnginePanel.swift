@@ -92,6 +92,10 @@ extension AppModel {
                              symbol: toolkit == nil ? "exclamationmark.triangle" : "wrench.and.screwdriver",
                              kind: .info(toolkit.map { Toolkit.shortVersion($0.version) } ?? "—"),
                              wraps: toolkit == nil))
+        rows.append(PanelRow(id: "engineGpuMemory", title: "GPU Memory",
+                             detail: "Unified memory, active Metal resources, the external spill store on the Samsung T7 and the spill self-test.",
+                             symbol: "memorychip",
+                             kind: .action(destructive: false) { Task { @MainActor in GPUMemoryPanel.show() } }))
         return rows
     }
 

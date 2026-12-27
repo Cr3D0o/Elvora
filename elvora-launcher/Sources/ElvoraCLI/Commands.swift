@@ -32,6 +32,12 @@ func dispatch(context: inout Context) throws -> CLIOutcome {
         return try gameStop(context: context)
     case "game test":
         return try gameTest(context: context)
+    case "gpu-memory status":
+        return try gpuMemoryStatus()
+    case "gpu-memory self-test":
+        return try gpuMemorySelfTest()
+    case "gpu-memory benchmark":
+        return try gpuMemoryBenchmark()
     case "performance list":
         return performanceList(context: context)
     case "performance compare":
@@ -241,6 +247,9 @@ func commandOutputSchema(_ name: String) -> [String: Any] {
     case "controller inspect": keys = ["available", "device", "id"]
     case "controller sessions": keys = ["sessions", "available", "reason"]
     case "updates check", "updates": keys = ["current", "channel", "update", "tag", "version", "page", "download", "app_bundle"]
+    case "gpu-memory status", "gpu-memory": keys = ["enabled", "device", "physical", "managed", "store", "throughput", "latency", "counters", "liveSession", "sessionUpdatedAt"]
+    case "gpu-memory self-test": keys = ["passed", "checks", "storePath", "resources", "bytes", "writeMiBPerSecond", "readMiBPerSecond", "restoreMs"]
+    case "gpu-memory benchmark": keys = ["storePath", "noSpill", "withSpill"]
     case "self-test": keys = ["passed", "checks", "failed", "warnings"]
     case "test core", "test backend", "test engine", "test game-library", "test all": keys = ["passed", "groups"]
     case "test simulation": keys = ["simulation_only", "real_game_launch", "description", "run", "exit_code"]

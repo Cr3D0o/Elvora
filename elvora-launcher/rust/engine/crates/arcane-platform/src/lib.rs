@@ -14,8 +14,12 @@ pub mod input;
 pub mod memory_pressure;
 pub mod residency;
 pub mod shader_cache;
+#[cfg(unix)]
+pub mod spill;
 
 #[cfg(target_os = "macos")]
 mod metal_backend;
+#[cfg(target_os = "macos")]
+pub mod spill_metal;
 #[cfg(target_os = "macos")]
 pub mod presenter;

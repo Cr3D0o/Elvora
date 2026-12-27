@@ -21,3 +21,5 @@ elvora-self = { path = "../engine/crates/elvora-self" }
 elvora-codecs = { path = "../codecs" }
 # The VORTEX cache identity, hashing and quarantine logic.
 elvora-vortex = { path = "../vortex" }
+# The ARCANE platform layer: Metal device facts and the external GPU spill store.
+arcane-platform = { path = "../engine/crates/arcane-platform" }

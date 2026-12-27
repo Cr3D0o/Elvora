@@ -8,6 +8,7 @@ covers the project overview and build steps.
 | [elvora-xbox-runtime.md](elvora-xbox-runtime.md) | Xbox host mapper, x86-64 interpreter subset, GDK HLE modules, D3D12.X command lowering, Metal shader emission and the exact remaining gaps |
 | [elvora-custom-runtime.md](elvora-custom-runtime.md) | Custom runtime GPU page manager (64 KiB pages, buddy allocator, GPU VA aliasing, soft-budget logical residency) and RDNA decode-to-IR optimization passes with limits |
 | [elvora-gpu-residency.md](elvora-gpu-residency.md) | GPU working-set budget, soft cap overflow telemetry and bounded exact-match idle cache |
+| [elvora-external-gpu-spill.md](elvora-external-gpu-spill.md) | External GPU spill to the Samsung T7: store format, policy, Metal staging, ARCANE D3D12 hook, dashboard, measured self-test/benchmark and limits |
 | [xbox-import-dispatch.md](xbox-import-dispatch.md) | Import token → host handler pipeline, coverage matrix and dispatch invariants |
 | [xbox-support-dlls.md](xbox-support-dlls.md) | Support-DLL mapping, export-directory parsing, guest-export and dynamic resolution, measured import counts and limits |
 | [elvora-xbox-memory.md](elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory comparison, the implemented plan and the runtime boundary |
@@ -24,6 +25,7 @@ covers the project overview and build steps.
 | [victory-elvora-engineering-audit-2026-12-03.md](victory-elvora-engineering-audit-2026-12-03.md) | VIctory-macOS architecture and licensing audit, Elvora comparison, four-system map and the measured XMem/ASTRIX implementation |
 | [xbox-architecture-alignment-2026-12-03.md](xbox-architecture-alignment-2026-12-03.md) | VIctory source status after the takedown, exact loader/runtime/GPU comparison, process-wide TLS registry, host-execution decision, licensing and current blockers |
 | [releases/0.14.0-rc.1.md](releases/0.14.0-rc.1.md) | 0.14.0-rc.1 release notes: two-plane PresentX frames, window delivery, command-list and pipeline-state recording, native GFX10 stage decoding, GPU residency policy and PS5 pthread attributes |
+| [releases/0.15.0-rc.1.md](releases/0.15.0-rc.1.md) | 0.15.0-rc.1 release notes: external GPU memory spill on the Samsung T7, Metal staging readback/upload, D3D12 idle-buffer spill and restore, GPU Memory dashboard, CLI and measured self-test/benchmark |
 | [releases/0.13.0-rc.1.md](releases/0.13.0-rc.1.md) | 0.13.0-rc.1 release notes: native ARCANE Xbox Play only, logical frame clock and fatal worker wake-up, clean-room PS5 path and canary page, and Xbox memory benchmarks |
 | [releases/0.12.0-rc.1.md](releases/0.12.0-rc.1.md) | 0.12.0-rc.1 release notes: expanded VORTEX Rust ownership, persisted prebuild store, VODKA-inspired slow report-window diagnostics, safe cache-layout fallback, and an Open Road Clippy/MSRV cleanup |
 | [releases/0.11.0-rc.1.md](releases/0.11.0-rc.1.md) | 0.11.0-rc.1 release notes: Rust backend and VORTEX crate migration, pure-Rust ATRAC9 theme songs, removal of the vendored VIctory tree and bridge, and ARCANE's Metal window presenter |

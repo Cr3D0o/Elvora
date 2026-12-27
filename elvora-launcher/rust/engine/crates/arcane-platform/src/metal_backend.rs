@@ -69,6 +69,42 @@ impl MetalBuffer {
         self.storage == MetalResourceStorage::Shared
     }
 
+    /// Copy bytes into a shared buffer at `offset`. Private buffers have no CPU mapping and are
+    /// refused; a range outside the real Metal allocation is refused before any write.
+    pub fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), GpuError> {
+        let Some(contents) = self.contents() else {
+            return Err(GpuError::Resource(
+                "cannot write a private Metal buffer from the CPU".to_owned(),
+            ));
+        };
+        let Some(end) = offset.checked_add(bytes.len() as u64) else {
+            return Err(GpuError::Resource(
+                "Metal buffer write offset overflows".to_owned(),
+            ));
+        };
+        if end > self.len() {
+            return Err(GpuError::Resource(format!(
+                "Metal buffer write {offset}..{end} exceeds the {}-byte buffer",
+                self.len()
+            )));
+        }
+        if !bytes.is_empty() {
+            let offset = usize::try_from(offset).map_err(|_| {
+                GpuError::Resource("Metal buffer write offset is too large".to_owned())
+            })?;
+            // SAFETY: `contents` is the CPU-visible mapping of this live shared MTLBuffer and
+            // the range `offset..offset + bytes.len()` was checked against its real length.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    contents.cast::<u8>().add(offset),
+                    bytes.len(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn buffer_ref(&self) -> &metal::BufferRef {
         &self.buffer
     }
@@ -113,6 +149,95 @@ pub struct MetalTexture {
 pub struct MetalRenderTargetClear<'a> {
     pub texture: &'a MetalTexture,
     pub color: [f32; 4],
+}
+
+/// A real `MTLRenderPipelineState` compiled from guest-lowered Metal Shading Language. Only
+/// pipelines whose MSL was produced by the bounded native lowering are created through this
+/// type; a compiler failure never gives back a placeholder object.
+pub struct MetalGuestRenderPipeline {
+    pipeline: metal::RenderPipelineState,
+    pixel_format: metal::MTLPixelFormat,
+}
+
+impl MetalGuestRenderPipeline {
+    pub fn pixel_format(&self) -> metal::MTLPixelFormat {
+        self.pixel_format
+    }
+
+    pub(crate) fn pipeline_ref(&self) -> &metal::RenderPipelineStateRef {
+        &self.pipeline
+    }
+}
+
+/// D3D12 colour-target blend state for one lowered draw pipeline. The fields hold
+/// `D3D12_BLEND` and `D3D12_BLEND_OP` enum values; lowering validates them before compile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetalDrawBlend {
+    pub enabled: bool,
+    pub source_rgb: u32,
+    pub destination_rgb: u32,
+    pub operation_rgb: u32,
+    pub source_alpha: u32,
+    pub destination_alpha: u32,
+    pub operation_alpha: u32,
+}
+
+/// A validated D3D12 viewport mapped onto a Metal viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetalDrawViewport {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub znear: f64,
+    pub zfar: f64,
+}
+
+/// A validated pixel scissor rectangle in attachment coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalDrawScissor {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+/// The shader stage a constant buffer binding belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalDrawStage {
+    Vertex,
+    Fragment,
+}
+
+/// One constant buffer binding for a guest draw. `length` is the number of bytes the shader
+/// reads from the binding; it is validated against the real Metal buffer length.
+#[derive(Clone, Copy)]
+pub struct MetalDrawConstant<'a> {
+    pub stage: MetalDrawStage,
+    pub index: u64,
+    pub buffer: &'a MetalBuffer,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// One lowered guest draw: a real triangle-list instanced draw into one colour attachment.
+/// The target is loaded (not cleared), so a clear encoded earlier on the same queue stays in
+/// effect. The vertex stream is read up to `vertex_input_end` bytes per vertex at
+/// `stride_floats` float intervals.
+pub struct MetalGuestDraw<'a> {
+    pub pipeline: &'a MetalGuestRenderPipeline,
+    pub target: &'a MetalTexture,
+    pub vertex_buffer: &'a MetalBuffer,
+    pub vertex_buffer_offset: u64,
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub start_vertex: u32,
+    pub start_instance: u32,
+    pub stride_floats: u32,
+    pub vertex_input_end: u32,
+    pub viewport: MetalDrawViewport,
+    pub scissor: MetalDrawScissor,
+    pub constants: &'a [MetalDrawConstant<'a>],
 }
 
 impl MetalTexture {
@@ -790,6 +915,216 @@ impl MetalCommandQueue {
                     if guard.is_none() {
                         *guard = Some(format!(
                             "Metal render-target clear command buffer did not complete: {status:?}"
+                        ));
+                    }
+                }
+            }
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = &queue;
+        })
+        .copy();
+        command_buffer.add_completed_handler(&handler);
+        command_buffer.commit();
+        Ok(MetalSubmission {
+            status: command_buffer.status().into(),
+            committed: true,
+        })
+    }
+
+    /// Encode several lowered guest draws in one render command buffer and commit it without
+    /// blocking the CPU. Every draw is validated against its real Metal objects first: colour
+    /// format, scissor bounds, vertex-buffer range and constant-buffer ranges. Any failure
+    /// leaves Metal untouched. Each draw uses a Load/Store render pass on its target, so the
+    /// clear submitted earlier on this queue is preserved and the draw result is kept.
+    pub fn submit_guest_draws(&self, draws: &[MetalGuestDraw<'_>]) -> Result<MetalSubmission, GpuError> {
+        if draws.is_empty() {
+            return Err(GpuError::Submission(
+                "a guest draw submission needs at least one draw".to_owned(),
+            ));
+        }
+        for draw in draws {
+            if draw.vertex_count == 0 || draw.instance_count == 0 || draw.stride_floats == 0 {
+                return Err(GpuError::Submission(
+                    "a guest draw needs non-zero vertex, instance and stride counts".to_owned(),
+                ));
+            }
+            if draw.vertex_input_end == 0 {
+                return Err(GpuError::Submission(
+                    "a guest draw fetches no vertex bytes".to_owned(),
+                ));
+            }
+            let target = draw.target;
+            if !target.is_render_target()
+                || target.texture.texture_type() != metal::MTLTextureType::D2
+                || target.width() == 0
+                || target.height() == 0
+                || target.sample_count() != 1
+            {
+                return Err(GpuError::Submission(format!(
+                    "texture {}x{} format={:?} cannot be a Metal colour attachment",
+                    target.width(),
+                    target.height(),
+                    target.pixel_format()
+                )));
+            }
+            if target.pixel_format() != draw.pipeline.pixel_format() {
+                return Err(GpuError::Submission(format!(
+                    "pipeline colour format {:?} does not match target format {:?}",
+                    draw.pipeline.pixel_format(),
+                    target.pixel_format()
+                )));
+            }
+            let vp = draw.viewport;
+            if ![vp.x, vp.y, vp.width, vp.height, vp.znear, vp.zfar]
+                .iter()
+                .all(|value| value.is_finite())
+                || vp.width <= 0.0
+                || vp.height <= 0.0
+            {
+                return Err(GpuError::Submission(
+                    "guest draw viewport is not finite and positive".to_owned(),
+                ));
+            }
+            let scissor = draw.scissor;
+            if scissor.width == 0
+                || scissor.height == 0
+                || scissor
+                    .x
+                    .checked_add(scissor.width)
+                    .is_none_or(|end| end > u64::from(target.width()))
+                || scissor
+                    .y
+                    .checked_add(scissor.height)
+                    .is_none_or(|end| end > u64::from(target.height()))
+            {
+                return Err(GpuError::Submission(format!(
+                    "guest draw scissor {}x{}+{}+{} is outside the {}x{} target",
+                    scissor.width, scissor.height, scissor.x, scissor.y, target.width(), target.height()
+                )));
+            }
+            if !draw.vertex_buffer_offset.is_multiple_of(4) {
+                return Err(GpuError::Submission(
+                    "guest draw vertex-buffer offset is not 4-byte aligned".to_owned(),
+                ));
+            }
+            let stride = u64::from(draw.stride_floats).checked_mul(4).ok_or_else(|| {
+                GpuError::Submission("guest draw vertex stride overflows".to_owned())
+            })?;
+            let last_vertex = u64::from(draw.start_vertex)
+                .checked_add(u64::from(draw.vertex_count) - 1)
+                .ok_or_else(|| GpuError::Submission("guest draw vertex range overflows".to_owned()))?;
+            let vertex_end = last_vertex
+                .checked_mul(stride)
+                .and_then(|value| value.checked_add(u64::from(draw.vertex_input_end)))
+                .and_then(|value| draw.vertex_buffer_offset.checked_add(value))
+                .ok_or_else(|| GpuError::Submission("guest draw vertex range overflows".to_owned()))?;
+            if vertex_end > draw.vertex_buffer.len() {
+                return Err(GpuError::Submission(format!(
+                    "guest draw vertex range ends at {vertex_end}, beyond the {}-byte Metal vertex buffer",
+                    draw.vertex_buffer.len()
+                )));
+            }
+            if u64::from(draw.start_vertex)
+                .checked_add(u64::from(draw.vertex_count))
+                .is_none_or(|end| end > u64::from(u32::MAX) + 1)
+            {
+                return Err(GpuError::Submission(
+                    "guest draw vertex id range exceeds 32 bits".to_owned(),
+                ));
+            }
+            for constant in draw.constants {
+                if constant.index > 30 {
+                    return Err(GpuError::Submission(format!(
+                        "guest draw constant buffer index {} exceeds Metal's argument table",
+                        constant.index
+                    )));
+                }
+                if constant.length == 0 || !constant.offset.is_multiple_of(4) {
+                    return Err(GpuError::Submission(
+                        "guest draw constant binding has a zero length or unaligned offset"
+                            .to_owned(),
+                    ));
+                }
+                if constant
+                    .offset
+                    .checked_add(constant.length)
+                    .is_none_or(|end| end > constant.buffer.len())
+                {
+                    return Err(GpuError::Submission(format!(
+                        "guest draw constant binding {}+{} exceeds the {}-byte Metal buffer",
+                        constant.offset,
+                        constant.length,
+                        constant.buffer.len()
+                    )));
+                }
+            }
+        }
+        let command_buffer = self.queue.new_command_buffer();
+        for draw in draws {
+            let pass = metal::RenderPassDescriptor::new();
+            let attachment = pass.color_attachments().object_at(0).ok_or_else(|| {
+                GpuError::Submission("guest draw pass has no colour attachment 0".to_owned())
+            })?;
+            attachment.set_texture(Some(draw.target.texture_ref()));
+            attachment.set_load_action(metal::MTLLoadAction::Load);
+            attachment.set_store_action(metal::MTLStoreAction::Store);
+            let encoder = command_buffer.new_render_command_encoder(pass);
+            encoder.set_render_pipeline_state(draw.pipeline.pipeline_ref());
+            encoder.set_viewport(metal::MTLViewport {
+                originX: draw.viewport.x,
+                originY: draw.viewport.y,
+                width: draw.viewport.width,
+                height: draw.viewport.height,
+                znear: draw.viewport.znear,
+                zfar: draw.viewport.zfar,
+            });
+            encoder.set_scissor_rect(metal::MTLScissorRect {
+                x: draw.scissor.x,
+                y: draw.scissor.y,
+                width: draw.scissor.width,
+                height: draw.scissor.height,
+            });
+            encoder.set_vertex_buffer(1, Some(draw.vertex_buffer.buffer_ref()), draw.vertex_buffer_offset);
+            let stride_floats = draw.stride_floats;
+            encoder.set_vertex_bytes(
+                2,
+                std::mem::size_of::<u32>() as u64,
+                (&stride_floats as *const u32).cast(),
+            );
+            for constant in draw.constants {
+                match constant.stage {
+                    MetalDrawStage::Vertex => encoder.set_vertex_buffer(
+                        constant.index,
+                        Some(constant.buffer.buffer_ref()),
+                        constant.offset,
+                    ),
+                    MetalDrawStage::Fragment => encoder.set_fragment_buffer(
+                        constant.index,
+                        Some(constant.buffer.buffer_ref()),
+                        constant.offset,
+                    ),
+                }
+            }
+            encoder.draw_primitives_instanced_base_instance(
+                metal::MTLPrimitiveType::Triangle,
+                u64::from(draw.start_vertex),
+                u64::from(draw.vertex_count),
+                u64::from(draw.instance_count),
+                u64::from(draw.start_instance),
+            );
+            encoder.end_encoding();
+        }
+        let pending = Arc::clone(&self.pending);
+        let last_error = Arc::clone(&self.last_error);
+        let queue = self.queue.clone();
+        pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handler = block::ConcreteBlock::new(move |command_buffer: &metal::CommandBufferRef| {
+            let status = MetalCommandStatus::from(command_buffer.status());
+            if !status.is_completed() {
+                if let Ok(mut guard) = last_error.lock() {
+                    if guard.is_none() {
+                        *guard = Some(format!(
+                            "Metal guest draw command buffer did not complete: {status:?}"
                         ));
                     }
                 }
@@ -1551,6 +1886,99 @@ impl MetalBackend {
             .lock()
             .map(|mut cache| cache.clear())
             .unwrap_or((0, 0))
+    }
+
+    /// Compile one real `MTLRenderPipelineState` from guest-lowered MSL for an RGBA8 colour
+    /// attachment. Both entry points must exist in the single library; a compile or link
+    /// failure is returned as a shader error, never replaced by a placeholder pipeline.
+    pub fn compile_guest_render_pipeline(
+        &self,
+        source: &str,
+        vertex_entry: &str,
+        fragment_entry: &str,
+        blend: MetalDrawBlend,
+    ) -> Result<MetalGuestRenderPipeline, GpuError> {
+        fn blend_factor(value: u32) -> Result<metal::MTLBlendFactor, GpuError> {
+            Ok(match value {
+                1 => metal::MTLBlendFactor::Zero,
+                2 => metal::MTLBlendFactor::One,
+                3 => metal::MTLBlendFactor::SourceColor,
+                4 => metal::MTLBlendFactor::OneMinusSourceColor,
+                5 => metal::MTLBlendFactor::SourceAlpha,
+                6 => metal::MTLBlendFactor::OneMinusSourceAlpha,
+                7 => metal::MTLBlendFactor::DestinationAlpha,
+                8 => metal::MTLBlendFactor::OneMinusDestinationAlpha,
+                9 => metal::MTLBlendFactor::DestinationColor,
+                10 => metal::MTLBlendFactor::OneMinusDestinationColor,
+                11 => metal::MTLBlendFactor::SourceAlphaSaturated,
+                16 => metal::MTLBlendFactor::Source1Color,
+                17 => metal::MTLBlendFactor::OneMinusSource1Color,
+                18 => metal::MTLBlendFactor::Source1Alpha,
+                19 => metal::MTLBlendFactor::OneMinusSource1Alpha,
+                other => {
+                    return Err(GpuError::Shader(format!(
+                        "unsupported D3D12 blend factor {other}"
+                    )))
+                }
+            })
+        }
+        fn blend_operation(value: u32) -> Result<metal::MTLBlendOperation, GpuError> {
+            Ok(match value {
+                1 => metal::MTLBlendOperation::Add,
+                2 => metal::MTLBlendOperation::Subtract,
+                3 => metal::MTLBlendOperation::ReverseSubtract,
+                4 => metal::MTLBlendOperation::Min,
+                5 => metal::MTLBlendOperation::Max,
+                other => {
+                    return Err(GpuError::Shader(format!(
+                        "unsupported D3D12 blend operation {other}"
+                    )))
+                }
+            })
+        }
+        let options = metal::CompileOptions::new();
+        let library = self
+            .device
+            .new_library_with_source(source, &options)
+            .map_err(|error| {
+                GpuError::Shader(format!("Metal rejected the lowered shader pair: {error}"))
+            })?;
+        let vertex = library.get_function(vertex_entry, None).map_err(|error| {
+            GpuError::Shader(format!("no lowered vertex entry {vertex_entry}: {error}"))
+        })?;
+        let fragment = library.get_function(fragment_entry, None).map_err(|error| {
+            GpuError::Shader(format!("no lowered fragment entry {fragment_entry}: {error}"))
+        })?;
+        let descriptor = metal::RenderPipelineDescriptor::new();
+        descriptor.set_vertex_function(Some(&vertex));
+        descriptor.set_fragment_function(Some(&fragment));
+        let attachment = descriptor.color_attachments().object_at(0).ok_or_else(|| {
+            GpuError::Shader("the lowered pipeline has no colour attachment 0".to_owned())
+        })?;
+        let pixel_format = metal::MTLPixelFormat::RGBA8Unorm;
+        attachment.set_pixel_format(pixel_format);
+        if blend.enabled {
+            attachment.set_blending_enabled(true);
+            attachment.set_source_rgb_blend_factor(blend_factor(blend.source_rgb)?);
+            attachment.set_destination_rgb_blend_factor(blend_factor(blend.destination_rgb)?);
+            attachment.set_rgb_blend_operation(blend_operation(blend.operation_rgb)?);
+            attachment.set_source_alpha_blend_factor(blend_factor(blend.source_alpha)?);
+            attachment
+                .set_destination_alpha_blend_factor(blend_factor(blend.destination_alpha)?);
+            attachment.set_alpha_blend_operation(blend_operation(blend.operation_alpha)?);
+        }
+        let pipeline = self
+            .device
+            .new_render_pipeline_state(&descriptor)
+            .map_err(|error| {
+                GpuError::Shader(format!(
+                    "Metal could not create the lowered render pipeline: {error}"
+                ))
+            })?;
+        Ok(MetalGuestRenderPipeline {
+            pipeline,
+            pixel_format,
+        })
     }
 
     /// How many times this backend actually compiled the bring-up render pipeline. A second
@@ -2384,6 +2812,94 @@ impl MetalBackend {
             ));
         }
         Ok(MetalBuffer { buffer, storage })
+    }
+
+    /// Copy one whole buffer to another with a Metal blit command buffer on a private
+    /// queue, and wait for it. Used for the CPU staging copies of the external spill path:
+    /// GPU -> shared staging (readback) and shared staging -> GPU (restore).
+    fn blit_copy_buffers(&self, from: &metal::BufferRef, to: &metal::BufferRef, length: u64) -> Result<(), GpuError> {
+        if length == 0 || from.length() < length || to.length() < length {
+            return Err(GpuError::Resource(
+                "Metal blit copy is outside the source or destination buffer".to_owned(),
+            ));
+        }
+        let queue = self.device.new_command_queue();
+        let command_buffer = queue.new_command_buffer();
+        let encoder = command_buffer.new_blit_command_encoder();
+        encoder.copy_from_buffer(from, 0, to, 0, length);
+        encoder.end_encoding();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+        match command_buffer.status() {
+            metal::MTLCommandBufferStatus::Completed => Ok(()),
+            status => Err(GpuError::Submission(format!(
+                "Metal blit for the spill staging copy did not complete: {status:?}"
+            ))),
+        }
+    }
+
+    /// Read every byte of a Metal buffer into CPU memory. A shared buffer is copied from
+    /// its CPU mapping; a private buffer is first copied by a Metal blit into a shared
+    /// staging buffer, then read. This is the GPU readback step of the spill path.
+    pub fn read_buffer_bytes(&self, buffer: &MetalBuffer) -> Result<Vec<u8>, GpuError> {
+        let length = buffer.len();
+        let size = usize::try_from(length)
+            .map_err(|_| GpuError::Resource("Metal buffer is too large to read".to_owned()))?;
+        let mut bytes = vec![0u8; size];
+        if let Some(contents) = buffer.contents() {
+            // SAFETY: `contents` is this live shared buffer's CPU mapping of `length` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(contents.cast::<u8>(), bytes.as_mut_ptr(), size) };
+            return Ok(bytes);
+        }
+        let staging = self
+            .device
+            .new_buffer(length, metal::MTLResourceOptions::StorageModeShared);
+        if staging.length() < length || staging.contents().is_null() {
+            return Err(GpuError::Resource(
+                "Metal could not make a shared staging buffer for spill readback".to_owned(),
+            ));
+        }
+        self.blit_copy_buffers(&buffer.buffer, &staging, length)?;
+        // SAFETY: the blit completed and `staging` is a live shared buffer of `length` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(staging.contents().cast::<u8>(), bytes.as_mut_ptr(), size) };
+        Ok(bytes)
+    }
+
+    /// Make a Metal buffer from CPU bytes. A shared buffer is filled through its CPU
+    /// mapping; a private buffer is filled by a Metal blit from a shared staging buffer.
+    /// This is the GPU upload step of the restore path.
+    pub fn allocate_buffer_with_bytes(
+        &self,
+        length: u64,
+        storage: MetalResourceStorage,
+        bytes: &[u8],
+    ) -> Result<MetalBuffer, GpuError> {
+        if bytes.len() as u64 != length {
+            return Err(GpuError::Resource(format!(
+                "Metal buffer upload has {} bytes for a {length}-byte buffer",
+                bytes.len()
+            )));
+        }
+        let buffer = self.allocate_buffer(length, storage)?;
+        let size = usize::try_from(length)
+            .map_err(|_| GpuError::Resource("Metal buffer is too large to upload".to_owned()))?;
+        if let Some(contents) = buffer.contents() {
+            // SAFETY: `contents` is this live shared buffer's mapping of `length` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), size) };
+            return Ok(buffer);
+        }
+        let staging = self
+            .device
+            .new_buffer(length, metal::MTLResourceOptions::StorageModeShared);
+        if staging.length() < length || staging.contents().is_null() {
+            return Err(GpuError::Resource(
+                "Metal could not make a shared staging buffer for spill upload".to_owned(),
+            ));
+        }
+        // SAFETY: `staging` has a CPU mapping of `length` bytes and `bytes` has `length` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.contents().cast::<u8>(), size) };
+        self.blit_copy_buffers(&staging, &buffer.buffer, length)?;
+        Ok(buffer)
     }
 
     /// Allocate a real Metal texture. The descriptor is validated before creation and every

@@ -112,8 +112,10 @@ final class DesktopParityTests: XCTestCase {
 
     func testSettingsNamesArcaneForPlayStationAndTheNativeXboxLauncher() throws {
         let engine = try rows(try LauncherFixture.model(), "engine")
-        XCTAssertEqual(engine.map(\.id), ["engineArcane", "engineVX", "engineToolkit"])
+        XCTAssertEqual(engine.map(\.id), ["engineArcane", "engineVX", "engineToolkit", "engineGpuMemory"])
         XCTAssertEqual(try row(engine, "engineArcane").title, "ARCANE")
+        XCTAssertEqual(try row(engine, "engineGpuMemory").title, "GPU Memory")
+        guard case .action(false, _) = try row(engine, "engineGpuMemory").kind else { return XCTFail("GPU Memory opens the dashboard") }
         XCTAssertEqual(try row(engine, "engineArcane").detail, TE.text(.engineArcaneDetail))
         XCTAssertEqual(try row(engine, "engineVX").title, "ARCANE · Xbox")
         XCTAssertEqual(try row(engine, "engineVX").detail, TE.text(.engineVXDetail))

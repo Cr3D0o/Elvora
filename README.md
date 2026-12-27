@@ -284,3 +284,7 @@ Permission requests go through the project's repository: [github.com/Cr3D0o/Elvo
 <div align="center">
 <sub>Made by <a href="https://github.com/Cr3D0o">Credo</a>. Not affiliated with Sony Interactive Entertainment or Microsoft. Elvora ships no third-party game files; Elvora: Open Road is an original title built from this repository.</sub>
 </div>
+
+## External GPU memory spill
+
+Elvora 0.15.0-rc.1 adds a disk-backed spill store on the Samsung T7 Shield (`/Volumes/T7 Shield/PS5/elvora_gpu_spill.bin`) for idle GPU resources Elvora owns. See [docs/elvora-external-gpu-spill.md](docs/elvora-external-gpu-spill.md). Run the in-app self-test from Settings -> Engine -> GPU Memory, or `elvora gpu-memory self-test`.

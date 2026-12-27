@@ -97,8 +97,11 @@ name = "arcane-platform"
 version = "0.1.0"
 dependencies = [
  "block",
+ "libc",
  "metal",
  "objc",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -281,6 +284,7 @@ dependencies = [
 name = "elvora-backend"
 version = "0.1.0"
 dependencies = [
+ "arcane-platform",
  "elvora-codecs",
  "elvora-self",
  "elvora-vortex",

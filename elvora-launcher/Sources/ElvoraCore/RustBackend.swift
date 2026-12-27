@@ -1454,3 +1454,16 @@ public enum RustBackend {
         }
     }
 }
+
+/// The external GPU memory spill store on the Samsung T7 (ARCANE's `arcane-platform::spill` layer).
+extension RustBackend {
+    /// Runs one `gpu-spill` backend action: `status` (live measurements and store state),
+    /// `self-test` (real Metal buffers spilled to the T7 and restored, checked byte for byte) or
+    /// `benchmark` (one Metal workload kept in memory and the same workload spilled through the T7).
+    public static func gpuSpill(_ action: String) throws -> [String: Any] {
+        guard let object = try jsonCommand("gpu-spill", payload: ["action": action]) as? [String: Any] else {
+            throw Failure("the Rust backend returned an invalid gpu-spill result for \(action)")
+        }
+        return object
+    }
+}

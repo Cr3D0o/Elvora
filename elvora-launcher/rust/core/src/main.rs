@@ -10,6 +10,7 @@ mod cache_cmd;
 mod common;
 mod containers;
 mod evidence_cmd;
+mod gpu_spill_cmd;
 mod launch_cmd;
 mod logs_cmd;
 mod macho;
@@ -231,6 +232,7 @@ fn main() -> ExitCode {
         [command] if command == "vx-evidence-latest-pair" => {
             evidence_cmd::vx_evidence_latest_pair_command()
         }
+        [command] if command == "gpu-spill" => gpu_spill_cmd::gpu_spill_command(),
         [command] if command == "vx-ab-evaluate" => evidence_cmd::vx_ab_evaluate_command(),
         [command] if command == "vx-ab-bootstrap" => evidence_cmd::vx_ab_bootstrap_command(),
         [command] if command == "vx-single-lever-evaluate" => {
