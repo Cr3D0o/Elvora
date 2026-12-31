@@ -201,11 +201,29 @@ extension AppModel {
             body = "…"
         }
         var rows: [PanelRow] = []
-        let anyRuntimeLive = xboxNative?.isLive == true
+        let anyRuntimeLive = xboxVX?.isLive == true || xboxNative?.isLive == true
         if let game = selectedGame {
             let native = xboxNative?.gameID == game.id ? xboxNative : nil
+            let vx = xboxVX?.gameID == game.id ? xboxVX : nil
             let arcane = xboxArcane?.gameID == game.id ? xboxArcane : nil
-            if let native, native.isLive {
+            if let vx, vx.isLive {
+                let title: String
+                switch vx.phase {
+                case .starting: title = T.text(.xboxPlayStarting)
+                case .stopping: title = T.text(.xboxPlayStopping)
+                default: title = T.text(.xboxPlayRunning)
+                }
+                rows.append(PanelRow(id: "xbox-vx-status", title: title,
+                                     detail: xboxVXDetail(vx, title: title), symbol: "play.fill", kind: .info(""),
+                                     wraps: true, monospaced: true, previewLines: 10))
+                if vx.phase != .stopping {
+                    rows.append(PanelRow(id: "xbox-vx-stop", title: T.text(.xboxPlayStop),
+                                         detail: T.text(.xboxPlayStopDetail), symbol: "stop.fill",
+                                         kind: .action(destructive: true) { [weak self] in
+                                             self?.stopVX(game)
+                                         }))
+                }
+            } else if let native, native.isLive {
                 let title: String
                 switch native.phase {
                 case .starting: title = T.text(.xboxPlayNativeStarting)
@@ -233,6 +251,13 @@ extension AppModel {
                     rows.append(PanelRow(id: "xbox-native-status", title: title,
                                          detail: xboxNativeDetail(native, title: title),
                                          symbol: native.phase == .failed ? "exclamationmark.triangle" : "stop.circle",
+                                         kind: .info(""), wraps: true, monospaced: true, previewLines: 10))
+                }
+                if let vx {
+                    let title = vx.phase == .failed ? T.text(.xboxPlayFailed) : T.text(.xboxPlayStopped)
+                    rows.append(PanelRow(id: "xbox-vx-status", title: title,
+                                         detail: xboxVXDetail(vx, title: ""),
+                                         symbol: vx.phase == .failed ? "exclamationmark.triangle" : "stop.circle",
                                          kind: .info(""), wraps: true, monospaced: true, previewLines: 10))
                 }
             }
@@ -291,6 +316,19 @@ extension AppModel {
         let status = headline == title ? nil : headline
         let output = Self.xboxSessionTail(native.output)
         let parts = [status, output].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// The detail of a VORTEX session row: its performance summary, a headline that differs from
+    /// the row title, then the last lines of the runtime's output.
+    private func xboxVXDetail(_ vx: XboxVXState, title: String) -> String? {
+        let headline = vx.status
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        let status = headline == title ? nil : headline
+        let output = Self.xboxSessionTail(vx.output, lines: 6)
+        let parts = [vx.performance, status, output].compactMap { $0 }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 

@@ -1402,6 +1402,97 @@ impl Gdk {
         self.d3d12.status()
     }
 
+    /// Writes every distinct decoded native shader program, with its pipeline-state use count,
+    /// when `ARCANE_DUMP_GFX10_PROGRAMS` names an output file. The file is a deterministic
+    /// one-program-per-line JSON dump for offline opcode census and lowering-subset analysis.
+    #[cfg(target_os = "macos")]
+    pub fn dump_native_programs_if_requested(&self) {
+        let Ok(path) = std::env::var("ARCANE_DUMP_GFX10_PROGRAMS") else {
+            return;
+        };
+        let mut keys: Vec<u64> = self.d3d12.native_programs.keys().copied().collect();
+        keys.sort_unstable();
+        let mut output = String::new();
+        for key in &keys {
+            let Some(program) = self.d3d12.native_programs.get(key) else {
+                continue;
+            };
+            let uses = self.d3d12.native_program_uses.get(key).copied().unwrap_or(0);
+            output.push_str(&format!("{{\"key\":\"{key:016x}\",\"uses\":{uses},\"stages\":["));
+            for (index, stage) in program.stages.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                let code: Vec<String> = stage.code.iter().map(|word| format!("{word:08x}")).collect();
+                let data: String = stage
+                    .stage_data
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let root: Vec<String> = stage
+                    .root_params
+                    .iter()
+                    .map(|param| {
+                        format!(
+                            "[{},{},{},{},{},{}]",
+                            param.root_type,
+                            param.table_offset_dwords,
+                            param.user_sgprs,
+                            param.base_register,
+                            param.user_data_dword,
+                            param.root_slot
+                        )
+                    })
+                    .collect();
+                let used: Vec<String> = stage
+                    .used_resources
+                    .iter()
+                    .map(|resource| {
+                        format!(
+                            "[{},{},{},{},{},{},{},{}]",
+                            resource.resource_type,
+                            resource.root_type,
+                            resource.table_offset_dwords,
+                            resource.lower_bound,
+                            resource.stride,
+                            resource.descriptor_dwords,
+                            resource.user_data_dword,
+                            resource.root_slot
+                        )
+                    })
+                    .collect();
+                output.push_str(&format!(
+                    "{{\"kind\":\"{}\",\"wave32\":{},\"vgprs\":{},\"sgprs\":{},\"lds\":{},\"inputs\":{},\"outputs\":{},\"patches\":{},\"endpgm\":{},\"code\":\"{}\",\"data\":\"{}\",\"root\":[{}],\"used\":[{}]}}",
+                    stage.stage.label(),
+                    stage.wave32,
+                    stage.vgprs,
+                    stage.sgprs,
+                    stage.lds_bytes,
+                    stage.inputs,
+                    stage.outputs,
+                    stage.export_patches,
+                    stage
+                        .endpgm_word
+                        .map_or_else(|| "null".to_owned(), |word| word.to_string()),
+                    code.join(" "),
+                    data,
+                    root.join(","),
+                    used.join(",")
+                ));
+            }
+            output.push_str("]}\n");
+        }
+        match std::fs::write(&path, output) {
+            Ok(()) => eprintln!(
+                "[D3D12] native program dump: {} distinct program(s) -> {path}",
+                keys.len()
+            ),
+            Err(error) => eprintln!(
+                "[D3D12] native program dump to {path} failed: {error}"
+            ),
+        }
+    }
+
     /// Records the command-list slot dispatch resolved from the host token, so a shared fallback
     /// symbol still reports the exact unobserved method.
     #[cfg(target_os = "macos")]
@@ -3587,6 +3678,7 @@ impl Gdk {
                 closed: false,
                 commands: Vec::new(),
                 operations: Vec::new(),
+                draws: Vec::new(),
                 dropped_commands: 0,
                 state: crate::d3d12::CommandListState::default(),
             },
@@ -8560,6 +8652,8 @@ impl Gdk {
                 }],
                 compute: true,
                 native: None,
+                lowered: None,
+                lowered_refusal: None,
             },
         );
         self.d3d12.pipeline_state_creates = self.d3d12.pipeline_state_creates.saturating_add(1);
@@ -8659,9 +8753,14 @@ impl Gdk {
         let mut at = 0_usize;
         let mut stages: Vec<crate::d3d12::PipelineShaderStage> = Vec::new();
         let mut shader_blobs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut input_layout: Vec<crate::native_lower::InputLayoutElement> = Vec::new();
         let mut root_signature = 0_u64;
         let mut has_compute = false;
         let mut has_graphics = false;
+        let mut blend_state: Option<arcane_platform::gpu::MetalDrawBlend> = None;
+        let mut blend_error: Option<String> = None;
+        let mut depth_stencil_disabled = false;
+        let mut depth_stencil_error: Option<String> = None;
         while at + 8 <= stream.len() {
             let kind = u32::from_le_bytes(stream[at..at + 4].try_into().expect("kind"));
             let Some(size) = pipeline_subobject_bytes(kind) else {
@@ -8729,6 +8828,31 @@ impl Gdk {
                         );
                     }
                     root_signature = named;
+                }
+            } else if kind == 12 {
+                let pointer = u64::from_le_bytes(data[8..16].try_into().expect("input layout"));
+                let count = u32::from_le_bytes(data[16..20].try_into().expect("input count"));
+                if let Some(elements) = read_pipeline_input_layout(memory, pointer, count) {
+                    input_layout = elements;
+                }
+            } else if kind == 8 {
+                match parse_pipeline_blend_state(data) {
+                    Ok(state) => blend_state = Some(state),
+                    Err(reason) => {
+                        blend_state = None;
+                        blend_error = Some(reason);
+                    }
+                }
+            } else if kind == 11 || kind == 21 {
+                match parse_pipeline_depth_stencil_disabled(data, kind == 21) {
+                    Ok(disabled) => {
+                        depth_stencil_disabled = disabled;
+                        depth_stencil_error = None;
+                    }
+                    Err(reason) => {
+                        depth_stencil_disabled = false;
+                        depth_stencil_error = Some(reason);
+                    }
                 }
             }
             at += size;
@@ -8813,17 +8937,159 @@ impl Gdk {
             None
         } else {
             let program = crate::native_shader::NativeProgram::from_stages(native_stages);
+            let stage_words: Vec<usize> = program
+                .stages
+                .iter()
+                .map(|stage| stage.code.len())
+                .collect();
+            if std::env::var_os("ARCANE_DUMP_NATIVE_SHADERS").is_some()
+                && root_signature == 0x14bb20000
+                && matches!(stage_words.as_slice(), [64, 64] | [64, 80])
+            {
+                static TARGET_DUMPED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                static DRAW_DUMPED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                let flag = if stage_words == [64, 64] {
+                    &TARGET_DUMPED
+                } else {
+                    &DRAW_DUMPED
+                };
+                if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let hex: String = stream.iter().map(|byte| format!("{byte:02x}")).collect();
+                    eprintln!(
+                        "[D3D12] dump pso stream words={stage_words:?} hex={hex}"
+                    );
+                    eprintln!(
+                        "[D3D12] dump pso state words={stage_words:?} blend={blend_state:?} blend_error={blend_error:?} depth_disabled={depth_stencil_disabled} depth_error={depth_stencil_error:?} input_layout={input_layout:?}"
+                    );
+                    for stage in &program.stages {
+                        let code: Vec<String> = stage
+                            .code
+                            .iter()
+                            .map(|word| format!("{word:08x}"))
+                            .collect();
+                        let data: String = stage
+                            .stage_data
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect();
+                        eprintln!(
+                            "[D3D12] native dump root=0x{root_signature:x} {} code={} data={} roots={:?} used={:?}",
+                            stage.stage.label(),
+                            code.join(" "),
+                            data,
+                            stage.root_params,
+                            stage.used_resources
+                        );
+                    }
+                }
+            }
             let key = program.fingerprint();
             match self.d3d12.native_programs.get(&key) {
-                Some(cached) if cached.stages == program.stages => Some(Arc::clone(cached)),
-                Some(_) => Some(Arc::new(program)),
+                Some(cached) if cached.stages == program.stages => {
+                    *self.d3d12.native_program_uses.entry(key).or_insert(0) += 1;
+                    Some(Arc::clone(cached))
+                }
+                Some(_) => {
+                    *self.d3d12.native_program_uses.entry(key).or_insert(0) += 1;
+                    Some(Arc::new(program))
+                }
                 None => {
                     let shared = Arc::new(program);
                     self.d3d12.native_programs.insert(key, Arc::clone(&shared));
+                    self.d3d12.native_program_uses.insert(key, 1);
                     Some(shared)
                 }
             }
         };
+        // The 102 pipeline states built on root signature 0x14bb20000 share the verified
+        // 64-word VS + 64-word PS pair. Lower that pair to MSL and compile one real Metal
+        // pipeline per MSL source; any other program keeps `lowered = None` and its draws
+        // stay refused.
+        let mut lowered: Option<Arc<crate::d3d12::LoweredPipeline>> = None;
+        let mut lowered_refusal: Option<String> = None;
+        if !has_compute && root_signature == 0x14bb20000 {
+            if let Some(program) = native.as_ref() {
+                let state_check: Result<arcane_platform::gpu::MetalDrawBlend, String> =
+                    match blend_state {
+                        Some(blend) if depth_stencil_disabled => Ok(blend),
+                        Some(_) => Err(format!(
+                            "pipeline depth/stencil state is not the verified disabled state{}",
+                            depth_stencil_error
+                                .as_deref()
+                                .map_or_else(String::new, |reason| format!(": {reason}"))
+                        )),
+                        None => Err(format!(
+                            "pipeline blend state is not the verified lowered state{}",
+                            blend_error
+                                .as_deref()
+                                .map_or_else(String::new, |reason| format!(": {reason}"))
+                        )),
+                    };
+                let lowered_result = state_check.and_then(|blend| {
+                    crate::native_lower::lower_native_program(program, &input_layout)
+                        .map(|program| (program, blend))
+                });
+                match lowered_result {
+                    Ok((program, blend)) => {
+                        let mut key_bytes = program.source.as_bytes().to_vec();
+                        for value in [
+                            u32::from(blend.enabled),
+                            blend.source_rgb,
+                            blend.destination_rgb,
+                            blend.operation_rgb,
+                            blend.source_alpha,
+                            blend.destination_alpha,
+                            blend.operation_alpha,
+                        ] {
+                            key_bytes.extend_from_slice(&value.to_le_bytes());
+                        }
+                        let key = crate::shader::fnv1a64(&key_bytes);
+                        let compiled = match self.d3d12.lowered_pipelines.get(&key).cloned() {
+                            Some(pipeline) => Ok(pipeline),
+                            None => match self.d3d12.metal.clone() {
+                                Some(metal) => metal
+                                    .compile_guest_render_pipeline(
+                                        &program.source,
+                                        program.vertex_entry,
+                                        program.fragment_entry,
+                                        blend,
+                                    )
+                                    .map(|compiled| {
+                                        Arc::new(crate::d3d12::LoweredPipeline {
+                                            program: program.clone(),
+                                            pipeline: Arc::new(compiled),
+                                        })
+                                    })
+                                    .map_err(|error| format!("Metal compile: {error}")),
+                                None => Err("no Metal backend is installed".to_owned()),
+                            },
+                        };
+                        match compiled {
+                            Ok(pipeline) => {
+                                self.d3d12.lowered_pipelines.insert(key, Arc::clone(&pipeline));
+                                lowered = Some(pipeline);
+                            }
+                            Err(reason) => {
+                                self.d3d12.last_lowered_error = Some(reason.clone());
+                                lowered_refusal = Some(reason.clone());
+                                if tracing {
+                                    eprintln!("[D3D12] native lowering failed: {reason}");
+                                }
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        self.d3d12.last_lowered_error = Some(reason.clone());
+                        lowered_refusal = Some(reason.clone());
+                        if tracing {
+                            eprintln!("[D3D12] native lowering refused: {reason}");
+                        }
+                    }
+                }
+            }
+        }
         if tracing {
             match native.as_deref() {
                 Some(program) => {
@@ -8897,8 +9163,33 @@ impl Gdk {
                 stages,
                 compute: has_compute,
                 native,
+                lowered,
+                lowered_refusal,
             },
         );
+        if tracing && root_signature == 0x14bb20000 {
+            let is_lowered = self
+                .d3d12
+                .pipeline_states
+                .get(&storage)
+                .is_some_and(|record| record.lowered.is_some());
+            eprintln!(
+                "[D3D12] pipeline state storage=0x{storage:x} lowered={is_lowered} refusal={:?}",
+                self.d3d12
+                    .pipeline_states
+                    .get(&storage)
+                    .and_then(|record| record.lowered_refusal.as_deref())
+            );
+        }
+        if self
+            .d3d12
+            .pipeline_states
+            .get(&storage)
+            .is_some_and(|record| record.lowered.is_some())
+        {
+            self.d3d12.metal_lowered_pipeline_states =
+                self.d3d12.metal_lowered_pipeline_states.saturating_add(1);
+        }
         self.d3d12.pipeline_state_creates = self.d3d12.pipeline_state_creates.saturating_add(1);
         if has_compute {
             self.d3d12.compute_pipeline_state_creates =
@@ -9861,6 +10152,32 @@ impl Gdk {
         self.d3d12.note(function, 0);
     }
 
+    /// Resolves a shader-visible CBV/SRV/UAV descriptor-table handle to the CPU address of its
+    /// descriptor memory. The big title heap publishes the same start for CPU and GPU handles;
+    /// the small runtime heaps publish a CPU handle only.
+    #[cfg(target_os = "macos")]
+    fn d3d12_root_table_cpu(&self, handle: u64) -> Option<u64> {
+        let increment = u64::from(crate::d3d12::descriptor_increment(0)?);
+        for heap in self.d3d12.descriptor_heaps.values() {
+            if heap.heap_type != 0 {
+                continue;
+            }
+            let bytes = u64::from(heap.num_descriptors).checked_mul(increment)?;
+            if handle >= heap.cpu_handle
+                && handle < heap.cpu_handle.checked_add(bytes)?
+            {
+                return Some(handle);
+            }
+            if heap.gpu_handle != 0 && handle >= heap.gpu_handle {
+                let offset = handle - heap.gpu_handle;
+                if offset < bytes {
+                    return Some(heap.cpu_handle.checked_add(offset)?);
+                }
+            }
+        }
+        None
+    }
+
     /// Resolves an attachment-view descriptor handle (a CPU handle inside a live RTV or DSV
     /// heap) to the live resource named by the record `CreateRenderTargetView` /
     /// `CreateDepthStencilView` wrote there: 4-byte tag (`RTV1` / `DSV1`), validity flag, then
@@ -10191,6 +10508,7 @@ impl Gdk {
                 record.closed = false;
                 record.commands.clear();
                 record.operations.clear();
+                record.draws.clear();
                 record.dropped_commands = 0;
                 record.state.clear();
                 self.d3d12.command_list_resets = self.d3d12.command_list_resets.saturating_add(1);
@@ -10838,6 +11156,40 @@ impl Gdk {
                     self.d3d12.note(function, E_INVALIDARG as u32);
                     return Ok((E_INVALIDARG, GdkStatus::Success));
                 }
+                if std::env::var_os("ARCANE_DUMP_DRAW").is_some() {
+                    static TABLE_DUMPED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !TABLE_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let increment = u64::from(crate::d3d12::descriptor_increment(0).unwrap_or(32));
+                        let mut resolved = None;
+                        for heap in self.d3d12.descriptor_heaps.values() {
+                            if heap.heap_type != 0 {
+                                continue;
+                            }
+                            let bytes = u64::from(heap.num_descriptors).saturating_mul(increment);
+                            if handle >= heap.cpu_handle && handle < heap.cpu_handle.saturating_add(bytes) {
+                                resolved = Some(handle);
+                                break;
+                            }
+                            if heap.gpu_handle != 0
+                                && handle >= heap.gpu_handle
+                                && handle < heap.gpu_handle.saturating_add(bytes)
+                            {
+                                resolved = Some(heap.cpu_handle + (handle - heap.gpu_handle));
+                                break;
+                            }
+                        }
+                        let mut bytes = [0_u8; 128];
+                        let read = resolved.is_some_and(|cpu| memory.read(cpu, &mut bytes).is_ok());
+                        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                        let mut cbv = [0_u8; 32];
+                        let cbv_read = memory.read(0x14b7d01e0, &mut cbv).is_ok();
+                        let cbv_hex: String = cbv.iter().map(|byte| format!("{byte:02x}")).collect();
+                        eprintln!(
+                            "[D3D12] dump table root={root_index} handle=0x{handle:x} cpu={resolved:?} read={read} bytes={hex} cbv_read={cbv_read} cbv={cbv_hex}"
+                        );
+                    }
+                }
                 self.d3d12
                     .command_list_mut(this)
                     .expect("checked command list")
@@ -10959,6 +11311,18 @@ impl Gdk {
                         views.push(view);
                     }
                 }
+                if std::env::var_os("ARCANE_DUMP_DRAW").is_some() {
+                    static VB_DUMPED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !VB_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        for view in &views {
+                            eprintln!(
+                                "[D3D12] dump vb start={start} loc=0x{:x} size={} stride={}",
+                                view.buffer_location, view.size_bytes, view.stride_in_bytes
+                            );
+                        }
+                    }
+                }
                 let state = &mut self
                     .d3d12
                     .command_list_mut(this)
@@ -11047,6 +11411,26 @@ impl Gdk {
                         }
                     }
                 };
+                if std::env::var_os("ARCANE_DUMP_DRAW").is_some() {
+                    static RT_DUMPED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !RT_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        for (index, handle) in handles.iter().enumerate() {
+                            eprintln!(
+                                "[D3D12] dump rtv slot={index} handle=0x{handle:x} resource=0x{:x} desc={:?}",
+                                render_targets.get(index).copied().unwrap_or(0),
+                                render_targets
+                                    .get(index)
+                                    .and_then(|resource| self.d3d12.resource(*resource))
+                                    .map(|record| record.desc)
+                            );
+                        }
+                        eprintln!(
+                            "[D3D12] dump depth pointer=0x{depth_pointer:x} target=0x{depth_target:x} desc={:?}",
+                            self.d3d12.resource(depth_target).map(|record| record.desc)
+                        );
+                    }
+                }
                 let state = &mut self
                     .d3d12
                     .command_list_mut(this)
@@ -11362,6 +11746,175 @@ impl Gdk {
                 if !self.command_list_recording(this, function) {
                     return Ok((E_FAIL, GdkStatus::Success));
                 }
+                self.note_command_list_accepted(function);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CommandListDrawInstanced" => {
+                if !self.command_list_recording(this, function) {
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                let raw: [u64; 4] = [
+                    arguments.get(1).copied().unwrap_or(0),
+                    arguments.get(2).copied().unwrap_or(0),
+                    arguments.get(3).copied().unwrap_or(0),
+                    arguments.get(4).copied().unwrap_or(0),
+                ];
+                let refusal: Result<crate::d3d12::DrawInstancedRecord, String> = (|| {
+                    if raw.iter().any(|value| *value > u64::from(u32::MAX)) {
+                        return Err("draw arguments exceed 32 bits".to_owned());
+                    }
+                    let list = self
+                        .d3d12
+                        .command_list(this)
+                        .expect("checked command list");
+                    let state = &list.state;
+                    let Some(pso) = self.d3d12.pipeline_states.get(&state.pipeline_state) else {
+                        return Err("draw has no live pipeline state".to_owned());
+                    };
+                    if pso.lowered.is_none() {
+                        return Err(format!(
+                            "pipeline state 0x{:x} has no verified Metal lowering{}",
+                            state.pipeline_state,
+                            pso.lowered_refusal
+                                .as_deref()
+                                .map_or_else(String::new, |reason| format!(": {reason}"))
+                        ));
+                    }
+                    if state.topology != Some(0x11) {
+                        return Err(format!(
+                            "primitive topology {:?} is not the console triangle list 0x11",
+                            state.topology
+                        ));
+                    }
+                    if state.render_targets.len() != 1 || state.render_targets[0] == 0 {
+                        return Err("draw needs exactly one render target".to_owned());
+                    }
+                    if state.viewports.len() != 1 || state.scissor_rects.len() != 1 {
+                        return Err("draw needs exactly one viewport and one scissor rect".to_owned());
+                    }
+                    let vertex_view = state
+                        .vertex_buffers
+                        .iter()
+                        .find(|(slot, _)| *slot == 0)
+                        .map(|(_, view)| *view)
+                        .ok_or_else(|| "draw has no vertex buffer at input slot 0".to_owned())?;
+                    let root_table_handle = state
+                        .root_tables
+                        .iter()
+                        .find(|(index, _)| *index == 0)
+                        .map(|(_, handle)| *handle)
+                        .ok_or_else(|| "draw has no root descriptor table at root parameter 0".to_owned())?;
+                    if root_table_handle == 0 {
+                        return Err("draw root descriptor table handle is null".to_owned());
+                    }
+                    Ok(crate::d3d12::DrawInstancedRecord {
+                        pipeline_state: state.pipeline_state,
+                        render_target: state.render_targets[0],
+                        root_table_handle,
+                        vertex_buffer_location: vertex_view.buffer_location,
+                        vertex_buffer_size: vertex_view.size_bytes,
+                        vertex_buffer_stride: vertex_view.stride_in_bytes,
+                        vertex_count: raw[0] as u32,
+                        instance_count: raw[1] as u32,
+                        start_vertex: raw[2] as u32,
+                        start_instance: raw[3] as u32,
+                        viewport: state.viewports[0],
+                        scissor: state.scissor_rects[0],
+                    })
+                })();
+                let record = match refusal {
+                    Ok(record) => record,
+                    Err(reason) => {
+                        if std::env::var_os("ARCANE_DUMP_DRAW").is_some() {
+                            static SHOWN: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                                let state_info = self.d3d12.command_list(this).map(|list| {
+                                    let state = &list.state;
+                                    (
+                                        state.pipeline_state,
+                                        state.topology,
+                                        state.render_targets.len(),
+                                        state.viewports.len(),
+                                        state.scissor_rects.len(),
+                                        state.vertex_buffers.len(),
+                                        state.root_tables.len(),
+                                    )
+                                });
+                                let pso = state_info.map(|info| info.0).unwrap_or(0);
+                                let info = self.d3d12.pipeline_states.get(&pso).map(|record| {
+                                    (
+                                        record.root_signature,
+                                        record.lowered.is_some(),
+                                        record.lowered_refusal.clone(),
+                                    )
+                                });
+                                eprintln!(
+                                    "[D3D12] draw refused state={state_info:?} pso_info={info:?} reason={reason}"
+                                );
+                            }
+                        }
+                        self.record_command_list_call(this, function, arguments);
+                        self.d3d12.note_command_list_error(format!(
+                            "{function} has no verified Metal lowering ({reason}); no GPU work was submitted"
+                        ));
+                        self.d3d12.note(function, E_NOTIMPL as u32);
+                        return Ok((E_NOTIMPL, GdkStatus::Success));
+                    }
+                };
+                if std::env::var_os("ARCANE_DUMP_DRAW").is_some() {
+                    static DRAW_DUMPED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !DRAW_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        if let Some(cpu) = self.d3d12_root_table_cpu(record.root_table_handle) {
+                            let start = cpu.saturating_sub(0x40);
+                            let mut bytes = [0_u8; 0xe0];
+                            let read = memory.read(start, &mut bytes).is_ok();
+                            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                            eprintln!(
+                                "[D3D12] dump draw table handle=0x{:x} cpu=0x{cpu:x} start=0x{start:x} read={read} bytes={hex}",
+                                record.root_table_handle
+                            );
+                            for delta in [-0x20_i64, 0, 0x20, 0x40] {
+                                let address = cpu.wrapping_add_signed(delta);
+                                let mut entry = [0_u8; 32];
+                                let decoded = if memory.read(address, &mut entry).is_ok() {
+                                    decode_table_cbv(&entry).map(|(va, size)| format!("va=0x{va:x} size={size}"))
+                                } else {
+                                    Err("read failed".to_owned())
+                                };
+                                eprintln!("[D3D12] dump draw table slot delta={delta:+#x} at=0x{address:x} decode={decoded:?}");
+                            }
+                        }
+                    }
+                }
+                let at_limit = {
+                    let list = self
+                        .d3d12
+                        .command_list(this)
+                        .expect("checked command list");
+                    list.operations.len() >= D3D12_MAX_COMMAND_LIST_OPERATIONS
+                        || list.draws.len() >= u32::MAX as usize
+                };
+                if at_limit {
+                    self.d3d12.note_command_list_error(format!(
+                        "{function} exceeds the bounded {D3D12_MAX_COMMAND_LIST_OPERATIONS}-operation command-list limit"
+                    ));
+                    self.d3d12.note(function, E_FAIL as u32);
+                    return Ok((E_FAIL, GdkStatus::Success));
+                }
+                {
+                    let list = self
+                        .d3d12
+                        .command_list_mut(this)
+                        .expect("checked command list");
+                    let index = list.draws.len() as u32;
+                    list.draws.push(record);
+                    list.operations
+                        .push(crate::d3d12::CommandOp::DrawInstanced { index });
+                }
+                self.d3d12.draw_commands_recorded =
+                    self.d3d12.draw_commands_recorded.saturating_add(1);
                 self.note_command_list_accepted(function);
                 Ok((0, GdkStatus::Success))
             }
@@ -12543,25 +13096,52 @@ impl Gdk {
         type ClearTarget = (u64, [f32; 4]);
         type ValueWrite = (u64, u64, u8, u32);
         type ValueWait = (u64, u8, u32, u64, u64);
+        struct ResolvedDraw {
+            pipeline_state: u64,
+            target: u64,
+            vertex: u64,
+            vertex_buffer_offset: u64,
+            vertex_count: u32,
+            instance_count: u32,
+            start_vertex: u32,
+            start_instance: u32,
+            stride_floats: u32,
+            input_end: u32,
+            viewport: crate::d3d12::ViewportRecord,
+            scissor_left: u64,
+            scissor_top: u64,
+            scissor_width: u64,
+            scissor_height: u64,
+            vs_slot: u32,
+            vs_len: u32,
+            vs_data: Vec<u8>,
+            ps_slot: u32,
+            ps_len: u32,
+            ps_data: Vec<u8>,
+        }
         struct ValidationOutcome {
             simulated: HashMap<u64, u32>,
             copies: Vec<CopyRange>,
             clears: Vec<ClearTarget>,
+            draws: Vec<ResolvedDraw>,
             writes: Vec<ValueWrite>,
             waits: Vec<ValueWait>,
             barrier_count: u64,
             copy_count: u64,
             clear_count: u64,
+            draw_count: u64,
         }
         let validation = (|| -> Result<ValidationOutcome, (String, u64)> {
             let mut simulated: HashMap<u64, u32> = HashMap::new();
             let mut copies = Vec::new();
             let mut clears = Vec::new();
+            let mut draws: Vec<ResolvedDraw> = Vec::new();
             let mut writes = Vec::new();
             let mut waits = Vec::new();
             let mut barrier_count = 0_u64;
             let mut copy_count = 0_u64;
             let mut clear_count = 0_u64;
+            let mut draw_count = 0_u64;
             let live_buffer = |handle: u64| {
                 self.d3d12.resource(handle).and_then(|record| {
                     record.buffer().map(|buffer| {
@@ -12892,6 +13472,350 @@ impl Gdk {
                             clears.push((resource, color));
                             clear_count = clear_count.saturating_add(1);
                         }
+                        crate::d3d12::CommandOp::DrawInstanced { index } => {
+                            let Some(draw) = record.draws.get(index as usize).cloned() else {
+                                return Err((
+                                    format!(
+                                        "{function} draw index {index} has no recorded snapshot"
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let Some(lowered) = self
+                                .d3d12
+                                .pipeline_states
+                                .get(&draw.pipeline_state)
+                                .and_then(|pso| pso.lowered.as_ref())
+                            else {
+                                return Err((
+                                    format!(
+                                        "{function} draw pipeline 0x{:x} has no verified Metal lowering",
+                                        draw.pipeline_state
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let program = &lowered.program;
+                            let Some(target_record) = self.d3d12.resource(draw.render_target) else {
+                                return Err((
+                                    format!(
+                                        "{function} draw target 0x{:x} is not a live resource",
+                                        draw.render_target
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let desc = target_record.desc;
+                            if desc.is_buffer()
+                                || desc.dimension != 3
+                                || desc.sample_count != 1
+                                || desc.flags & crate::d3d12::RESOURCE_FLAG_ALLOW_RENDER_TARGET == 0
+                            {
+                                return Err((
+                                    format!(
+                                        "{function} draw target 0x{:x} is not a single-sample 2D render target",
+                                        draw.render_target
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            if desc.format != 28 {
+                                return Err((
+                                    format!(
+                                        "{function} draw target format {} has no lowered RGBA8 pipeline",
+                                        desc.format
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            let crate::d3d12::NativeResource::Texture(texture) = &target_record.native
+                            else {
+                                return Err((
+                                    format!(
+                                        "{function} draw target 0x{:x} has no Metal texture",
+                                        draw.render_target
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            if !texture.supports_clear() {
+                                return Err((
+                                    format!(
+                                        "{function} draw target 0x{:x} cannot be a Metal render pass attachment",
+                                        draw.render_target
+                                    ),
+                                    E_FAIL,
+                                ));
+                            }
+                            if draw.vertex_count == 0 || draw.instance_count == 0 {
+                                return Err((
+                                    format!(
+                                        "{function} zero-vertex or zero-instance draws are not lowered"
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            if draw.vertex_buffer_stride == 0
+                                || !draw.vertex_buffer_stride.is_multiple_of(4)
+                            {
+                                return Err((
+                                    format!(
+                                        "{function} draw vertex stride {} is zero or not 4-byte aligned",
+                                        draw.vertex_buffer_stride
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            if draw.vertex_buffer_size == 0 {
+                                return Err((
+                                    format!("{function} draw vertex buffer view has zero size"),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            let Some(vertex_resource) = self.d3d12.gpu_resource_at(
+                                draw.vertex_buffer_location,
+                                u64::from(draw.vertex_buffer_size),
+                            ) else {
+                                return Err((
+                                    format!(
+                                        "{function} draw vertex buffer 0x{:x} size {} is not inside a live GPU resource",
+                                        draw.vertex_buffer_location, draw.vertex_buffer_size
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let Some(vertex_record) = self.d3d12.resource(vertex_resource) else {
+                                return Err((
+                                    format!(
+                                        "{function} draw vertex resource 0x{vertex_resource:x} is not live"
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let Some(vertex_buffer) = vertex_record.buffer() else {
+                                return Err((
+                                    format!(
+                                        "{function} draw vertex resource 0x{vertex_resource:x} is not a buffer"
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let base_va = vertex_record
+                                .placed_va
+                                .unwrap_or_else(|| vertex_buffer.gpu_address());
+                            let Some(vertex_buffer_offset) = draw
+                                .vertex_buffer_location
+                                .checked_sub(base_va)
+                                .and_then(|relative| {
+                                    relative.checked_add(vertex_record.buffer_offset)
+                                })
+                            else {
+                                return Err((
+                                    format!(
+                                        "{function} draw vertex buffer address 0x{:x} lies below its resource base 0x{base_va:x}",
+                                        draw.vertex_buffer_location
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            if vertex_buffer_offset
+                                .checked_add(u64::from(draw.vertex_buffer_size))
+                                .is_none_or(|end| end > vertex_buffer.len())
+                            {
+                                return Err((
+                                    format!(
+                                        "{function} draw vertex buffer range {}..+{} exceeds the {}-byte Metal buffer",
+                                        vertex_buffer_offset,
+                                        draw.vertex_buffer_size,
+                                        vertex_buffer.len()
+                                    ),
+                                    E_FAIL,
+                                ));
+                            }
+                            let stride = u64::from(draw.vertex_buffer_stride);
+                            let last_vertex = u64::from(draw.start_vertex)
+                                .checked_add(u64::from(draw.vertex_count) - 1)
+                                .ok_or_else(|| {
+                                    (
+                                        format!("{function} draw vertex id range overflows"),
+                                        E_INVALIDARG,
+                                    )
+                                })?;
+                            let fetched_end = last_vertex
+                                .checked_mul(stride)
+                                .and_then(|value| {
+                                    value.checked_add(u64::from(program.vs_input_end))
+                                })
+                                .ok_or_else(|| {
+                                    (
+                                        format!("{function} draw vertex byte range overflows"),
+                                        E_INVALIDARG,
+                                    )
+                                })?;
+                            if fetched_end > u64::from(draw.vertex_buffer_size) {
+                                return Err((
+                                    format!(
+                                        "{function} draw fetches up to byte {fetched_end} of a {}-byte vertex buffer view",
+                                        draw.vertex_buffer_size
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            let Some(table_cpu) =
+                                self.d3d12_root_table_cpu(draw.root_table_handle)
+                            else {
+                                return Err((
+                                    format!(
+                                        "{function} draw root table handle 0x{:x} is not inside a live CBV/SRV/UAV descriptor heap",
+                                        draw.root_table_handle
+                                    ),
+                                    E_FAIL,
+                                ));
+                            };
+                            let entry_address = |slot: u32| -> Result<u64, (String, u64)> {
+                                table_cpu
+                                    .checked_add(u64::from(slot).saturating_mul(32))
+                                    .ok_or_else(|| {
+                                        (
+                                            format!(
+                                                "{function} draw root table slot {slot} address overflows"
+                                            ),
+                                            E_FAIL,
+                                        )
+                                    })
+                            };
+                            let read_entry = |slot: u32| -> Result<[u8; 32], (String, u64)> {
+                                let mut entry = [0_u8; 32];
+                                if memory.read(entry_address(slot)?, &mut entry).is_err() {
+                                    return Err((
+                                        format!(
+                                            "{function} draw root table descriptor at slot {slot} is not readable"
+                                        ),
+                                        E_FAIL,
+                                    ));
+                                }
+                                Ok(entry)
+                            };
+                            let vs_data = if program.vs_constant_bytes > 0 {
+                                let vs_entry = read_entry(program.vs_table_slot)?;
+                                let (vs_va, vs_size) =
+                                    decode_table_cbv(&vs_entry).map_err(|reason| {
+                                        (
+                                            format!(
+                                                "{function} draw VS CBV descriptor: {reason}"
+                                            ),
+                                            E_FAIL,
+                                        )
+                                    })?;
+                                if vs_size < u64::from(program.vs_constant_bytes) {
+                                    return Err((
+                                        format!(
+                                            "{function} draw VS CBV size {vs_size} is below the needed {} bytes",
+                                            program.vs_constant_bytes
+                                        ),
+                                        E_INVALIDARG,
+                                    ));
+                                }
+                                let mut data = vec![0_u8; program.vs_constant_bytes as usize];
+                                if memory.read(vs_va, &mut data).is_err() {
+                                    return Err((
+                                        format!(
+                                            "{function} draw VS constant data at 0x{vs_va:x} is not readable"
+                                        ),
+                                        E_FAIL,
+                                    ));
+                                }
+                                data
+                            } else {
+                                Vec::new()
+                            };
+                            let ps_entry = read_entry(program.ps_table_slot)?;
+                            let (ps_va, ps_size) =
+                                decode_table_cbv(&ps_entry).map_err(|reason| {
+                                    (
+                                        format!(
+                                            "{function} draw PS CBV descriptor: {reason}"
+                                        ),
+                                        E_FAIL,
+                                    )
+                                })?;
+                            if ps_size < u64::from(program.ps_constant_bytes) {
+                                return Err((
+                                    format!(
+                                        "{function} draw PS CBV size {ps_size} is below the needed {} bytes",
+                                        program.ps_constant_bytes
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            let mut ps_data = vec![0_u8; program.ps_constant_bytes as usize];
+                            if memory.read(ps_va, &mut ps_data).is_err() {
+                                return Err((
+                                    format!(
+                                        "{function} draw PS constant data at 0x{ps_va:x} is not readable"
+                                    ),
+                                    E_FAIL,
+                                ));
+                            }
+                            let viewport = draw.viewport;
+                            if ![
+                                viewport.top_left_x,
+                                viewport.top_left_y,
+                                viewport.width,
+                                viewport.height,
+                                viewport.min_depth,
+                                viewport.max_depth,
+                            ]
+                            .iter()
+                            .all(|value| value.is_finite())
+                                || viewport.width <= 0.0
+                                || viewport.height <= 0.0
+                            {
+                                return Err((
+                                    format!("{function} draw viewport is not finite and positive"),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            let target_width = i64::try_from(desc.width).unwrap_or(i64::MAX);
+                            let target_height = i64::from(desc.height);
+                            let left = i64::from(draw.scissor.left).max(0);
+                            let top = i64::from(draw.scissor.top).max(0);
+                            let right = i64::from(draw.scissor.right).min(target_width);
+                            let bottom = i64::from(draw.scissor.bottom).min(target_height);
+                            if right <= left || bottom <= top {
+                                return Err((
+                                    format!(
+                                        "{function} draw scissor {}..{},{}..{} is empty inside the {target_width}x{target_height} target",
+                                        draw.scissor.left, draw.scissor.right, draw.scissor.top, draw.scissor.bottom
+                                    ),
+                                    E_INVALIDARG,
+                                ));
+                            }
+                            draws.push(ResolvedDraw {
+                                pipeline_state: draw.pipeline_state,
+                                target: draw.render_target,
+                                vertex: vertex_resource,
+                                vertex_buffer_offset,
+                                vertex_count: draw.vertex_count,
+                                instance_count: draw.instance_count,
+                                start_vertex: draw.start_vertex,
+                                start_instance: draw.start_instance,
+                                stride_floats: draw.vertex_buffer_stride / 4,
+                                input_end: program.vs_input_end,
+                                viewport,
+                                scissor_left: left as u64,
+                                scissor_top: top as u64,
+                                scissor_width: (right - left) as u64,
+                                scissor_height: (bottom - top) as u64,
+                                vs_slot: program.vs_table_slot,
+                                vs_len: program.vs_constant_bytes,
+                                vs_data,
+                                ps_slot: program.ps_table_slot,
+                                ps_len: program.ps_constant_bytes,
+                                ps_data,
+                            });
+                            draw_count = draw_count.saturating_add(1);
+                        }
                         crate::d3d12::CommandOp::WriteValue {
                             address,
                             value,
@@ -12946,22 +13870,26 @@ impl Gdk {
                 simulated,
                 copies,
                 clears,
+                draws,
                 writes,
                 waits,
                 barrier_count,
                 copy_count,
                 clear_count,
+                draw_count,
             })
         })();
         let ValidationOutcome {
             simulated: simulated_states,
             copies: copy_ops,
             clears: clear_ops,
+            draws: draw_ops,
             writes: value_writes,
             waits: value_waits,
             barrier_count,
             copy_count,
             clear_count,
+            draw_count,
         } = match validation {
             Ok(validated) => validated,
             Err((message, hresult)) => {
@@ -13090,6 +14018,169 @@ impl Gdk {
                 }
             }
         }
+        if !draw_ops.is_empty() {
+            // Lowered guest draws run after the clear batch on the same Metal queue. Each draw
+            // gets its own small constant buffer carrying the VS and PS CBV dwords read at
+            // submission validation; the vertex buffer is borrowed from its live resource.
+            let draws_result: Result<arcane_platform::gpu::MetalSubmission, (String, u64)> =
+                (|| -> Result<_, (String, u64)> {
+                    let native_queue =
+                        Arc::clone(&self.d3d12.queue(this).expect("checked queue").native);
+                    let Some(backend) = self.d3d12.metal.clone() else {
+                        return Err((
+                            format!("{function} draw submission has no Metal backend"),
+                            E_FAIL,
+                        ));
+                    };
+                    let mut constant_buffers = Vec::with_capacity(draw_ops.len());
+                    for draw in &draw_ops {
+                        let total = u64::from(draw.vs_len) + u64::from(draw.ps_len);
+                        let buffer = backend
+                            .allocate_buffer(
+                                total,
+                                arcane_platform::gpu::MetalResourceStorage::Shared,
+                            )
+                            .map_err(|error| {
+                                (
+                                    format!("Metal constant buffer allocation failed: {error}"),
+                                    E_OUTOFMEMORY,
+                                )
+                            })?;
+                        buffer.write(0, &draw.vs_data).map_err(|error| {
+                            (
+                                format!("Metal VS constant write failed: {error}"),
+                                E_FAIL,
+                            )
+                        })?;
+                        buffer
+                            .write(u64::from(draw.vs_len), &draw.ps_data)
+                            .map_err(|error| {
+                                (
+                                    format!("Metal PS constant write failed: {error}"),
+                                    E_FAIL,
+                                )
+                            })?;
+                        constant_buffers.push(buffer);
+                    }
+                    let mut binding_sets: Vec<
+                        Vec<arcane_platform::gpu::MetalDrawConstant<'_>>,
+                    > = Vec::with_capacity(draw_ops.len());
+                    for (index, draw) in draw_ops.iter().enumerate() {
+                        let constants = &constant_buffers[index];
+                        let mut bindings = Vec::new();
+                        if draw.vs_len > 0 {
+                            bindings.push(arcane_platform::gpu::MetalDrawConstant {
+                                stage: arcane_platform::gpu::MetalDrawStage::Vertex,
+                                index: u64::from(draw.vs_slot),
+                                buffer: constants,
+                                offset: 0,
+                                length: u64::from(draw.vs_len),
+                            });
+                        }
+                        if draw.ps_len > 0 {
+                            bindings.push(arcane_platform::gpu::MetalDrawConstant {
+                                stage: arcane_platform::gpu::MetalDrawStage::Fragment,
+                                index: u64::from(draw.ps_slot),
+                                buffer: constants,
+                                offset: u64::from(draw.vs_len),
+                                length: u64::from(draw.ps_len),
+                            });
+                        }
+                        binding_sets.push(bindings);
+                    }
+                    let mut guest_draws = Vec::with_capacity(draw_ops.len());
+                    for (index, draw) in draw_ops.iter().enumerate() {
+                        let Some(lowered) = self
+                            .d3d12
+                            .pipeline_states
+                            .get(&draw.pipeline_state)
+                            .and_then(|pso| pso.lowered.as_ref())
+                        else {
+                            return Err((
+                                format!(
+                                    "{function} draw pipeline 0x{:x} lost its Metal lowering",
+                                    draw.pipeline_state
+                                ),
+                                E_FAIL,
+                            ));
+                        };
+                        let Some(target_record) = self.d3d12.resource(draw.target) else {
+                            return Err((
+                                format!("{function} draw target 0x{:x} is no longer live", draw.target),
+                                E_FAIL,
+                            ));
+                        };
+                        let crate::d3d12::NativeResource::Texture(target) =
+                            &target_record.native
+                        else {
+                            return Err((
+                                format!("{function} draw target 0x{:x} has no Metal texture", draw.target),
+                                E_FAIL,
+                            ));
+                        };
+                        let Some(vertex_record) = self.d3d12.resource(draw.vertex) else {
+                            return Err((
+                                format!("{function} draw vertex resource 0x{:x} is no longer live", draw.vertex),
+                                E_FAIL,
+                            ));
+                        };
+                        let Some(vertex_buffer) = vertex_record.buffer() else {
+                            return Err((
+                                format!("{function} draw vertex resource 0x{:x} has no Metal buffer", draw.vertex),
+                                E_FAIL,
+                            ));
+                        };
+                        guest_draws.push(arcane_platform::gpu::MetalGuestDraw {
+                            pipeline: &lowered.pipeline,
+                            target,
+                            vertex_buffer,
+                            vertex_buffer_offset: draw.vertex_buffer_offset,
+                            vertex_count: draw.vertex_count,
+                            instance_count: draw.instance_count,
+                            start_vertex: draw.start_vertex,
+                            start_instance: draw.start_instance,
+                            stride_floats: draw.stride_floats,
+                            vertex_input_end: draw.input_end,
+                            viewport: arcane_platform::gpu::MetalDrawViewport {
+                                x: f64::from(draw.viewport.top_left_x),
+                                y: f64::from(draw.viewport.top_left_y),
+                                width: f64::from(draw.viewport.width),
+                                height: f64::from(draw.viewport.height),
+                                znear: f64::from(draw.viewport.min_depth),
+                                zfar: f64::from(draw.viewport.max_depth),
+                            },
+                            scissor: arcane_platform::gpu::MetalDrawScissor {
+                                x: draw.scissor_left,
+                                y: draw.scissor_top,
+                                width: draw.scissor_width,
+                                height: draw.scissor_height,
+                            },
+                            constants: &binding_sets[index],
+                        });
+                    }
+                    native_queue
+                        .submit_guest_draws(&guest_draws)
+                        .map_err(|error| {
+                            (
+                                format!("Metal guest draw submission failed: {error}"),
+                                E_FAIL,
+                            )
+                        })
+                })();
+            match draws_result {
+                Ok(submission) => {
+                    if submission.committed {
+                        committed_submissions = committed_submissions.saturating_add(1);
+                    }
+                    last_committed = Some(submission);
+                }
+                Err((message, hresult)) => {
+                    self.d3d12.last_queue_error = Some(message);
+                    self.d3d12.note(function, hresult as u32);
+                    return Ok((hresult, GdkStatus::Success));
+                }
+            }
+        }
         // Apply simulated state only after every check and native submission has succeeded.
         for (handle, state) in &simulated_states {
             if let Some(record) = self.d3d12.resource_mut(*handle) {
@@ -13174,9 +14265,19 @@ impl Gdk {
                 self.d3d12.clear_batches_submitted =
                     self.d3d12.clear_batches_submitted.saturating_add(1);
             }
+            if draw_count != 0 {
+                self.d3d12.draw_commands_executed = self
+                    .d3d12
+                    .draw_commands_executed
+                    .saturating_add(draw_count);
+                self.d3d12.draw_batches_submitted =
+                    self.d3d12.draw_batches_submitted.saturating_add(1);
+            }
             self.d3d12.last_queue_type = Some(queue_type);
             self.d3d12.last_queue_submission = Some(
-                if clear_count != 0 {
+                if draw_count != 0 {
+                    "MetalDrawBatch"
+                } else if clear_count != 0 {
                     "MetalClearBatch"
                 } else {
                     "MetalCopyBatch"
@@ -17522,6 +18623,94 @@ fn pipeline_shader_stage(kind: u32) -> Option<u32> {
     }
 }
 
+/// Reads the console blend subobject (kind 8) and keeps the colour-target-0 state the
+/// verified lowering can express in Metal. The console struct is a 4-byte kind, two
+/// BOOLs and eight 40-byte render-target blocks.
+fn parse_pipeline_blend_state(
+    data: &[u8],
+) -> Result<arcane_platform::gpu::MetalDrawBlend, String> {
+    fn word(data: &[u8], at: usize) -> Result<u32, String> {
+        data.get(at..at + 4)
+            .map(|slice| u32::from_le_bytes(slice.try_into().expect("four bytes")))
+            .ok_or_else(|| "blend state is truncated".to_owned())
+    }
+    if data.len() < 336 {
+        return Err("blend state is shorter than the console 336-byte form".to_owned());
+    }
+    if word(data, 4)? != 0 || word(data, 8)? != 0 {
+        return Err("alpha-to-coverage or independent blending is not lowered".to_owned());
+    }
+    let rt = &data[12..52];
+    let blend_enable = word(rt, 0)?;
+    if blend_enable > 1 || word(rt, 4)? != 0 {
+        return Err("RT0 logic-op blending is not lowered".to_owned());
+    }
+    if rt[36] != 0x0f {
+        return Err(format!(
+            "RT0 write mask 0x{:02x} is not all four channels",
+            rt[36]
+        ));
+    }
+    if blend_enable == 0 {
+        return Ok(arcane_platform::gpu::MetalDrawBlend::default());
+    }
+    let source_rgb = word(rt, 8)?;
+    let destination_rgb = word(rt, 12)?;
+    let operation_rgb = word(rt, 16)?;
+    let source_alpha = word(rt, 20)?;
+    let destination_alpha = word(rt, 24)?;
+    let operation_alpha = word(rt, 28)?;
+    let valid_factor = |value: u32| matches!(value, 1..=11 | 16..=19);
+    if !valid_factor(source_rgb)
+        || !valid_factor(destination_rgb)
+        || !valid_factor(source_alpha)
+        || !valid_factor(destination_alpha)
+        || !(1..=5).contains(&operation_rgb)
+        || !(1..=5).contains(&operation_alpha)
+    {
+        return Err(format!(
+            "RT0 blend factors/ops {source_rgb}/{destination_rgb}/{operation_rgb}/{source_alpha}/{destination_alpha}/{operation_alpha} are not lowered"
+        ));
+    }
+    Ok(arcane_platform::gpu::MetalDrawBlend {
+        enabled: true,
+        source_rgb,
+        destination_rgb,
+        operation_rgb,
+        source_alpha,
+        destination_alpha,
+        operation_alpha,
+    })
+}
+
+/// Returns whether a console depth-stencil subobject has depth, stencil and depth bounds all
+/// disabled, so the lowered pipeline can leave the depth attachment out of its Metal pass.
+fn parse_pipeline_depth_stencil_disabled(
+    data: &[u8],
+    has_depth_bounds: bool,
+) -> Result<bool, String> {
+    fn word(data: &[u8], at: usize) -> Result<u32, String> {
+        data.get(at..at + 4)
+            .map(|slice| u32::from_le_bytes(slice.try_into().expect("four bytes")))
+            .ok_or_else(|| "depth-stencil state is truncated".to_owned())
+    }
+    let depth_enable = word(data, 4)?;
+    let depth_write_mask = word(data, 8)?;
+    let stencil_enable = word(data, 16)?;
+    let depth_bounds = if has_depth_bounds {
+        word(data, 56)?
+    } else {
+        0
+    };
+    if depth_enable == 0 && depth_write_mask == 0 && stencil_enable == 0 && depth_bounds == 0 {
+        Ok(true)
+    } else {
+        Err(format!(
+            "depth_enable={depth_enable} depth_write_mask={depth_write_mask} stencil_enable={stencil_enable} depth_bounds={depth_bounds}"
+        ))
+    }
+}
+
 /// Evaluates a `D3D12_COMPARISON_FUNC` (1 NEVER through 8 ALWAYS) on an already masked guest
 /// value. An unknown comparison holds the wait so it never spins forever.
 fn comparison_holds(comparison: u32, value: u64, reference: u64) -> bool {
@@ -17536,6 +18725,79 @@ fn comparison_holds(comparison: u32, value: u64, reference: u64) -> bool {
         8 => true,
         _ => true,
     }
+}
+
+/// Reads the console input-layout subobject's `D3D12_INPUT_ELEMENT_DESC` array. Each element is
+/// 32 bytes: semantic-name pointer, semantic index, DXGI format, input slot, aligned offset,
+/// input slot class and instance step rate. A null or unreadable description yields None so
+/// the pipeline-state create keeps its existing behavior and lowering refuses it later.
+/// Decodes one 32-byte CBV/SRV/UAV table entry into the constant buffer's GPU address and
+/// byte size. The runtime's own tagged CBV record is accepted directly; the title's raw
+/// shader-visible heap holds the hardware buffer descriptor, whose first two dwords carry the
+/// 44-bit base address and whose third dword carries the record count.
+fn decode_table_cbv(entry: &[u8; 32]) -> Result<(u64, u64), String> {
+    if &entry[0..4] == b"CBV1" {
+        let va = u64::from_le_bytes(entry[8..16].try_into().expect("cbv address"));
+        let size = u64::from(u32::from_le_bytes(
+            entry[16..20].try_into().expect("cbv size"),
+        ));
+        if va == 0 || size == 0 {
+            return Err("tagged CBV record has a null buffer address or zero size".to_owned());
+        }
+        return Ok((va, size));
+    }
+    if entry.iter().all(|byte| *byte == 0) {
+        return Err("descriptor entry is all zero".to_owned());
+    }
+    let w0 = u32::from_le_bytes(entry[0..4].try_into().expect("descriptor word 0"));
+    let w1 = u32::from_le_bytes(entry[4..8].try_into().expect("descriptor word 1"));
+    let w2 = u32::from_le_bytes(entry[8..12].try_into().expect("descriptor word 2"));
+    let base = u64::from(w0) | (u64::from(w1 & 0xffff) << 32);
+    let size = u64::from(w2);
+    if base == 0 || size == 0 {
+        return Err(format!(
+            "hardware buffer descriptor has base=0x{base:x} size={size}"
+        ));
+    }
+    Ok((base, size))
+}
+
+fn read_pipeline_input_layout(
+    memory: &mut dyn Memory,
+    pointer: u64,
+    count: u32,
+) -> Option<Vec<crate::native_lower::InputLayoutElement>> {
+    const ELEMENT_BYTES: usize = 32;
+    if pointer == 0 || count == 0 || count > 32 {
+        return None;
+    }
+    let mut raw = vec![0_u8; count as usize * ELEMENT_BYTES];
+    memory.read(pointer, &mut raw).ok()?;
+    let mut elements = Vec::with_capacity(count as usize);
+    for chunk in raw.as_chunks::<ELEMENT_BYTES>().0 {
+        let name_pointer = u64::from_le_bytes(chunk[0..8].try_into().expect("name pointer"));
+        let mut name = Vec::new();
+        for offset in 0..32_u64 {
+            let mut byte = [0_u8; 1];
+            if memory.read(name_pointer.saturating_add(offset), &mut byte).is_err() {
+                return None;
+            }
+            if byte[0] == 0 {
+                break;
+            }
+            name.push(byte[0]);
+        }
+        elements.push(crate::native_lower::InputLayoutElement {
+            semantic_name: String::from_utf8_lossy(&name).into_owned(),
+            semantic_index: u32::from_le_bytes(chunk[8..12].try_into().expect("semantic index")),
+            format: u32::from_le_bytes(chunk[12..16].try_into().expect("format")),
+            input_slot: u32::from_le_bytes(chunk[16..20].try_into().expect("input slot")),
+            aligned_offset: u32::from_le_bytes(chunk[20..24].try_into().expect("aligned offset")),
+            slot_class: u32::from_le_bytes(chunk[24..28].try_into().expect("slot class")),
+            step_rate: u32::from_le_bytes(chunk[28..32].try_into().expect("step rate")),
+        });
+    }
+    Some(elements)
 }
 
 fn read_u64s(

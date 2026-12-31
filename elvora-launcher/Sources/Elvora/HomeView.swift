@@ -770,6 +770,13 @@ struct HeroInfo: View {
     }
 
     private func primaryTitle(_ state: GameState, game: Game) -> String {
+        if let vx = model.xboxVX, vx.gameID == game.id, vx.isLive {
+            switch vx.phase {
+            case .starting: return T.text(.xboxPlayStarting)
+            case .stopping: return T.text(.xboxPlayStopping)
+            default: return T.text(.xboxPlayRunning)
+            }
+        }
         if let native = model.xboxNative, native.gameID == game.id, native.isLive {
             switch native.phase {
             case .starting: return T.text(.xboxPlayNativeStarting)
@@ -779,7 +786,7 @@ struct HeroInfo: View {
         }
         switch state {
         case .installed: return game.executable == .native || ConsoleEngine.forGame(game) != .arcane ? T.text(.play) : T.text(.playArcane)
-        case .xbox: return T.text(.xboxPlayNative)
+        case .xbox: return T.text(.xboxPlayVX)
         case .locked, .unreadable: return T.text(.unlock)
         case .failed: return T.text(.retry)
         case .installing, .queued: return T.text(.cancel)

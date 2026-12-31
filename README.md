@@ -288,3 +288,10 @@ Permission requests go through the project's repository: [github.com/Cr3D0o/Elvo
 ## External GPU memory spill
 
 Elvora 0.15.0-rc.1 adds a disk-backed spill store on the Samsung T7 Shield (`/Volumes/T7 Shield/PS5/elvora_gpu_spill.bin`) for idle GPU resources Elvora owns. See [docs/elvora-external-gpu-spill.md](docs/elvora-external-gpu-spill.md). Run the in-app self-test from Settings -> Engine -> GPU Memory, or `elvora gpu-memory self-test`.
+
+## Launcher memory relief and swap-out tuning
+
+Elvora 0.16.0-rc.1 gives the launcher's own memory back to the Mac before and during an Xbox game
+(`MemoryRelief.swift`: URL cache, decoded artwork and allocator pages). Xbox Play runs through the
+installed victory-4gb VORTEX runtime, and the VORTEX tuning setting `swap_out` passes
+`VICTORY_SWAP_OUT=1` on the 8 GB ladder. See [docs/releases/0.16.0-rc.1.md](docs/releases/0.16.0-rc.1.md).

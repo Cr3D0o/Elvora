@@ -338,11 +338,19 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     } else {
         scene = tuning.scene ?? .unknown
     }
+    // GTA VI's first screen is its account picker, and VORTEX exposes one offline local user.
+    // Give the run a fresh key file so the launcher can confirm that one player with Enter.
+    let accountKeys = !context.options.has("record") && VXPlay.selectsOnlyPlayer(titleID: resolved.game.titleID)
+        ? FileManager.default.temporaryDirectory
+            .appendingPathComponent("Elvora", isDirectory: true)
+            .appendingPathComponent("vx-account-\(UUID().uuidString).keys")
+        : nil
     let plan = try VXPlay.preparePlay(executable: image.path,
                                       tuning: tuning,
                                       titleID: resolved.game.titleID,
                                       build: resolved.game.version,
                                       scene: scene,
+                                      accountKeys: accountKeys,
                                       lever: lever)
     guard !plan.performance.ceilingProbe else {
         throw CLIError.compatibility("The persisted CPU ceiling probe is armed; a ceiling launch has no representative first frame.")
@@ -363,6 +371,9 @@ func performancePlay(context: Context) throws -> CLIOutcome {
     var memory = VXMemorySampler(budgetMB: 8_192)
     var nextMemorySample = Date()
     var aheadPaused = false
+    var logTail = VXLogTail()
+    var userRequestedAt: Date?
+    var playerConfirmed = false
     let deadline = Date().addingTimeInterval(Double(seconds))
     while Date() < deadline, session.process.isRunning {
         if Date() >= nextMemorySample {
@@ -381,6 +392,15 @@ func performancePlay(context: Context) throws -> CLIOutcome {
                 }
             }
             nextMemorySample = Date().addingTimeInterval(1)
+        }
+        if accountKeys != nil {
+            _ = logTail.poll(plan.log)
+            if logTail.sawUserRequest, userRequestedAt == nil { userRequestedAt = Date() }
+            if let requested = userRequestedAt, !playerConfirmed,
+               Date().timeIntervalSince(requested) >= VXPlay.accountPickerConfirmDelay,
+               VXPlay.confirmDefaultPlayer(plan) {
+                playerConfirmed = true
+            }
         }
         Thread.sleep(forTimeInterval: 0.25)
     }

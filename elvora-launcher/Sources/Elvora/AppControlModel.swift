@@ -66,6 +66,12 @@ extension AppModel {
                                          name: running.game.name, pid: running.app.processIdentifier,
                                          stopping: stopping)
             }
+            if let vx = xboxVX, vx.isLive,
+               let game = games.first(where: { $0.id == vx.gameID }) {
+                return AppControlRunning(gameID: game.id, titleID: game.titleID, name: game.name,
+                                         pid: xboxVXSession?.process.processIdentifier ?? 0,
+                                         stopping: stopping || vx.phase == .stopping)
+            }
             guard let native = xboxNative, native.isLive,
                   let game = games.first(where: { $0.id == native.gameID }) else { return nil }
             return AppControlRunning(gameID: game.id, titleID: game.titleID, name: game.name,
@@ -80,12 +86,17 @@ extension AppModel {
                                  batteryPercent: pad.battery?.percent, charging: pad.battery?.charging, driver: pad.driver,
                                  playerOne: Controllers.shared.roster.playerOne == pad.id)
         }
-        let startingGameID = starting?.id ?? (xboxNative?.phase == .starting ? xboxNative?.gameID : nil)
-        let startingPID = starting != nil ? startingProcessPID : (xboxNative?.phase == .starting ? xboxNativeProcessIdentifier : nil)
+        let startingGameID = starting?.id
+            ?? (xboxVX?.phase == .starting ? xboxVX?.gameID : nil)
+            ?? (xboxNative?.phase == .starting ? xboxNative?.gameID : nil)
+        let startingPID = starting != nil ? startingProcessPID
+            : (xboxVX?.phase == .starting ? xboxVXSession?.process.processIdentifier : nil)
+            ?? (xboxNative?.phase == .starting ? xboxNativeProcessIdentifier : nil)
+        let xboxStopping = xboxNative?.phase == .stopping || xboxVX?.phase == .stopping
         return AppControlSnapshot(appVersion: AppModel.runningVersion, pid: getpid(), active: active, onboarded: preferences.onboarded,
                                   scanning: scanning, selectedGameID: selectedGame?.id, libraryFolders: preferences.libraryFolders,
                                   games: games, running: runningSnapshot, startingGameID: startingGameID,
-                                  stopping: stopping || xboxNative?.phase == .stopping, progress: progress,
+                                  stopping: stopping || xboxStopping, progress: progress,
                                   controllers: pads, engineVersion: ArcaneEngine.version, toolkitVersion: Toolkit.locate()?.version,
                                   startingPID: startingPID)
     }
@@ -108,20 +119,29 @@ extension AppModel {
                 return AppControlReply(success: false, error: "GAME_NOT_FOUND")
             }
             // Busy state comes first: a running game is installed, and saying otherwise is false.
-            guard running == nil, starting == nil, xboxNative?.isLive != true else {
+            guard running == nil, starting == nil, xboxNative?.isLive != true, xboxVX?.isLive != true else {
                 return AppControlReply(success: false, error: "Another game is already running or starting.")
             }
             guard !game.isDecoy else {
                 return AppControlReply(success: false, error: "This is a decoy build and cannot be launched.")
             }
-            // Elvora launch exception: an Xbox title can be launched through the native ARCANE
-            // session even though the launcher state is not a PlayStation-style installed copy.
-            if game.executable == .xbox, ArcanePlay.allowsNativeLaunchWithoutFullCompatibility {
-                guard playViaArcane(game) else {
-                    return AppControlReply(success: false,
-                                           error: xboxPlayFailure ?? "The Xbox session could not start.")
+            // Xbox titles use the installed victory-4gb VORTEX runtime. A title without an Xbox
+            // image falls back to the native ARCANE launch when that is allowed.
+            if game.executable == .xbox {
+                if game.xbox != nil {
+                    guard playViaVX(game) else {
+                        return AppControlReply(success: false,
+                                               error: xboxPlayFailure ?? "The Xbox session could not start.")
+                    }
+                    return AppControlReply(success: true, snapshot: controlSnapshot())
                 }
-                return AppControlReply(success: true, snapshot: controlSnapshot())
+                if ArcanePlay.allowsNativeLaunchWithoutFullCompatibility {
+                    guard playViaArcane(game) else {
+                        return AppControlReply(success: false,
+                                               error: xboxPlayFailure ?? "The Xbox session could not start.")
+                    }
+                    return AppControlReply(success: true, snapshot: controlSnapshot())
+                }
             }
             guard case .installed = state(of: game) else {
                 return AppControlReply(success: false, error: "The game is not installed; unlock it first.")
@@ -129,6 +149,10 @@ extension AppModel {
             play(game)
             return AppControlReply(success: true, snapshot: controlSnapshot())
         case .stop:
+            if let vx = xboxVX, vx.isLive, let game = games.first(where: { $0.id == vx.gameID }) {
+                stopVX(game)
+                return AppControlReply(success: true, snapshot: controlSnapshot())
+            }
             if let native = xboxNative, native.isLive, let game = games.first(where: { $0.id == native.gameID }) {
                 stopArcanePlay(game)
                 return AppControlReply(success: true, snapshot: controlSnapshot())

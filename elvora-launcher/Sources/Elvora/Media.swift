@@ -31,6 +31,13 @@ final class Artwork: ObservableObject {
     /// Entries currently held; internal so a focused test can verify the bound.
     var cachedCount: Int { cache.count }
 
+    /// Lets every cached decode go, for [`MemoryRelief`] before a game starts: the next view
+    /// decodes its artwork again as it appears.
+    func dropCache() {
+        cache.removeAll()
+        generation += 1
+    }
+
     /// Decoded bytes, not compressed file size: 4 bytes per pixel is the usual RGBA surface.
     /// `NSImage` from `decode` has one thumbnail representation; the fallback still gives a
     /// non-zero cost for a size-only image.
@@ -156,6 +163,11 @@ private final class ArtworkCache: NSObject, NSCacheDelegate {
 
     func cache(_ cache: NSCache<AnyObject, AnyObject>, willEvictObject obj: Any) {
         lock.withLock { entries = max(0, entries - 1) }
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+        lock.withLock { entries = 0 }
     }
 }
 

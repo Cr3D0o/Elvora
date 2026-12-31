@@ -2644,10 +2644,11 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             String::new()
         } else {
             format!(
-                "; pipeline states created={} compute={} live={} metal_lowered=0 released={}",
+                "; pipeline states created={} compute={} live={} metal_lowered={} released={}",
                 status.pipeline_states_created,
                 status.compute_pipeline_states_created,
                 status.pipeline_states_live,
+                status.metal_lowered,
                 status.pipeline_state_releases
             )
         };
@@ -2748,12 +2749,16 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 _ => "none",
             };
             format!(
-                "; queues created={} live={} submissions={} last_type={} last_submission={}",
+                "; queues created={} live={} submissions={} last_type={} last_submission={} draw_commands_recorded={} draw_commands_executed={} draw_batches_submitted={} error={}",
                 status.queues_created,
                 status.queues_live,
                 status.queue_submissions,
                 queue_type,
-                status.last_queue_submission.as_deref().unwrap_or("none")
+                status.last_queue_submission.as_deref().unwrap_or("none"),
+                status.draw_commands_recorded,
+                status.draw_commands_executed,
+                status.draw_batches_submitted,
+                status.last_queue_error.as_deref().unwrap_or("none")
             )
         };
         let presenter_text = if window {
@@ -2967,6 +2972,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             .map(|gdk| gdk.calls_dropped())
             .unwrap_or(0)
     );
+    if let Ok(gdk) = dispatch.gdk().lock() {
+        gdk.dump_native_programs_if_requested();
+    }
     ExitCode::SUCCESS
 }
 

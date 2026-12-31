@@ -13,11 +13,16 @@ public enum VXPlay {
     /// The environment switch a verified `VXRuntimeManager` record sets so the runtime script
     /// skips its own Cargo build. This is still a separate GPL runtime process under Wine.
     public static let runtimeSkipBuildKey = "VICTORY_SKIP_BUILD"
-    /// The checkout this user asked the launcher to drive: where the setup instructions clone
-    /// VIctory. `VICTORY_ROOT` overrides it. Elvora does not bundle a runtime.
+    /// The checkout the launcher drives: the installed Dathinel victory-4gb build when its
+    /// runtime script is there, else the older `~/Documents/VIctory-macOS` checkout.
+    /// `VICTORY_ROOT` overrides both. Elvora does not bundle a runtime.
     public static var userCheckout: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents/VIctory-macOS", isDirectory: true)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fork = home.appendingPathComponent("Documents/victory-4gb", isDirectory: true)
+        if FileManager.default.isExecutableFile(atPath: fork.appendingPathComponent("tools/macos/victory.sh").path) {
+            return fork
+        }
+        return home.appendingPathComponent("Documents/VIctory-macOS", isDirectory: true)
     }
 
     public static let supportedProfiles = ["16gb", "24gb", "m1max", "m5pro", "m5air-16gb", "fps30", "zerocopy"]

@@ -60,10 +60,18 @@ fn user_checkout(external_checkout: Option<&str>) -> PathBuf {
     external_checkout
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
-                .join("Documents/VIctory-macOS")
-        })
+        .unwrap_or_else(default_user_checkout)
+}
+
+/// The installed Dathinel victory-4gb build when its runtime script is there, else the older
+/// `~/Documents/VIctory-macOS` checkout. `external_checkout` / `VICTORY_ROOT` wins over both.
+fn default_user_checkout() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    let fork = home.join("Documents/victory-4gb");
+    if fork.join("tools/macos/victory.sh").is_file() {
+        return fork;
+    }
+    home.join("Documents/VIctory-macOS")
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -338,6 +346,10 @@ pub struct Tuning {
     pub ram_low: Option<f64>,
     #[serde(default)]
     pub ram_free: Option<f64>,
+    /// `VICTORY_SWAP_OUT=1`: cold CPU memory of the game process goes to the Mac's swap file while
+    /// RAM is low, so the card's resources keep the physical memory (the 8 GB Mac ladder).
+    #[serde(default)]
+    pub swap_out: bool,
     #[serde(default)]
     pub lever: Option<String>,
 }
@@ -375,6 +387,9 @@ impl Tuning {
         }
         if let Some(value) = self.ram_free {
             values.insert("VICTORY_RAM_FREE".to_owned(), scale_text(value));
+        }
+        if self.swap_out {
+            values.insert("VICTORY_SWAP_OUT".to_owned(), "1".to_owned());
         }
         values
     }
@@ -452,6 +467,7 @@ pub fn automatic_tuning(
         low_detail,
         ram_low: state.ram_low,
         ram_free: state.ram_free,
+        swap_out: true,
         lever: None,
     }
 }
@@ -2115,6 +2131,14 @@ pub fn launch_plan(request: &LaunchPlanRequest) -> Result<Value, LaunchPlanError
     });
     let profile = resolve_profile(profile_requested.as_deref(), &root, memory)?;
     environment.insert("VICTORY_SET".to_owned(), profile.clone());
+    // The installed victory-4gb build's Dathi profile owns its tuning; the old Mac-fork
+    // "optimised" defaults would replace its VICTORY_LEAVE_OUT and other switches. Default such
+    // a checkout to its profile unless the caller asks for another mode.
+    let default_mode = if root.join("tools/macos/sets/dathi4gb.txt").is_file() {
+        "checkout"
+    } else {
+        default_performance_mode(request.title_id.as_deref(), memory)
+    };
     let console = request.console.clone().unwrap_or_else(|| {
         if memory < (32_u64 << 30) {
             "series-s"
@@ -2142,10 +2166,10 @@ pub fn launch_plan(request: &LaunchPlanRequest) -> Result<Value, LaunchPlanError
         if stored == "optimised" || stored == "checkout" {
             stored.to_owned()
         } else {
-            default_performance_mode(request.title_id.as_deref(), memory).to_owned()
+            default_mode.to_owned()
         }
     } else {
-        default_performance_mode(request.title_id.as_deref(), memory).to_owned()
+        default_mode.to_owned()
     };
     let low_detail = if mode != "optimised" {
         false
@@ -2512,10 +2536,13 @@ mod tests {
         assert_eq!(eight.idle_release_seconds, Some(30));
         assert!(eight.shader_arena420_mib);
         assert!(eight.written_cache);
+        assert!(eight.swap_out, "the 8 GB ladder sends cold memory to swap");
         assert_eq!(
             eight.environment().get("VICTORY_TEXTURE_HEAP_MB").unwrap(),
             "16"
         );
+        assert_eq!(eight.environment().get("VICTORY_SWAP_OUT").unwrap(), "1");
+        assert!(!automatic_tuning(16, &state, false, None).swap_out);
         assert_eq!(scale_text(0.5), "0.5");
         assert_eq!(scale_text(0.75), "0.75");
         assert_eq!(scale_text(2.0 / 3.0), "0.667");
