@@ -297,11 +297,8 @@ pub(crate) fn deny_whole_buffers(memory: Option<[u64; 4]>) -> bool {
 /// while RAM is short; 1 near the target on a card that is not tight, none on
 /// a tight one; otherwise 1, or 2 on a card of 20 GiB and more
 /// (`VICTORY_HEAP_SPARES` overrides). With freed blocks not kept, the pool's
-/// own [`SPARE_BASE`].
+/// own [`SPARE_BASE`]; over target or RAM short drops every empty block first.
 pub(crate) fn texture_spares(f: Option<Figures>, keep_freed: bool, pressured: bool, ram_short: bool) -> usize {
-    if !keep_freed || pressured {
-        return SPARE_BASE;
-    }
     let Some(f) = f else {
         return SPARE_BASE;
     };
@@ -309,7 +306,10 @@ pub(crate) fn texture_spares(f: Option<Figures>, keep_freed: bool, pressured: bo
         return 0;
     }
     if f.near_target() || ram_short {
-        return usize::from(!f.tight_budget() && !ram_short);
+        return usize::from(!f.tight_budget() && !ram_short && keep_freed && !pressured);
+    }
+    if !keep_freed || pressured {
+        return SPARE_BASE;
     }
     if let Some(n) = heap_spares() {
         return n;
@@ -580,6 +580,12 @@ mod tests {
         assert_eq!(texture_spares(Some(f), false, false, false), SPARE_BASE);
         assert_eq!(texture_spares(Some(f), true, true, false), SPARE_BASE);
         assert_eq!(texture_spares(None, true, false, false), SPARE_BASE);
+        // Card pressure drops the cache first even when blocks are not kept
+        // or host memory is under pressure.
+        assert_eq!(texture_spares(Some(over), false, false, false), 0);
+        assert_eq!(texture_spares(Some(over), true, true, false), 0);
+        assert_eq!(texture_spares(Some(near), false, false, true), 0);
+        assert_eq!(texture_spares(Some(big_near), true, true, false), 0);
     }
 
     #[test]

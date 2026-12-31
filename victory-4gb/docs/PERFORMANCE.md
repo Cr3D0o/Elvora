@@ -72,6 +72,36 @@ This run alternated four configurations using `VICTORY_AB=6,VICTORY_RELAY_EACH,V
 
 FPS rows for this section, including capture and six-cycle A/B phase means, are in [`docs/data/fps_benchmarks.csv`](data/fps_benchmarks.csv). GPU command timing components are in [`docs/data/gpu_command_breakdown.csv`](data/gpu_command_breakdown.csv).
 
+## Part 10 · World-load stabilisation and validation (unreleased)
+
+Part 10 changes no benchmark setup and claims **no speedup**. The existing
+Part 9 measurements remain the latest performance baseline. New measurements
+are diagnostic and come from Wine/D3DMetal on the Apple M3 8 GB test machine:
+
+- **GTA VI direct launch (16 GB switch set, isolated data):** startup screen
+  held ~30 fps (30 frames in 1.01 s pulses); the final world-load pulse was
+  **0.076 fps, 13,176.9 ms/frame** with 1,208 draws/frame, 1,048 dropped
+  draws, 862 indirect calls, 6.48 s preparing (5.70 s copies, 391.1 MB) and
+  3.74 s waiting on the GPU. Cumulative indirect path counters at the last
+  window: `direct_cs=1597`, `indirect_cs=469`, `indirect_graphics=6107`,
+  `skipped_indirect=5175`.
+- **Memory at exit:** accounted host 4,191 MB (shadow 3,269 MB, host textures
+  857 MB, staging 64 MB), GPU 256 MB; 3,963 live shadow buffers (3,348,352
+  KiB ≈ 3,270 MiB; peak 3,708,800 KiB ≈ 3,622 MiB; largest 184,320 KiB =
+  180 MiB); 1,457 MB RAM short; card `currentWired 5315 MiB` against
+  `maxWired 5461 MiB`; 4,072/4,970 admissions admitted (898 policy refusals,
+  0 card refusals); 768 MB reclaimed in 8 passes.
+- **Validation overhead:** the `validate-part10.sh` suite is a Wine
+  unit/bookkeeping suite (15/15 checks, 0 failed; no live D3D12/Metal run,
+  WARP unavailable); its synthetic 2,000-submission tracker soak runs in about
+  0.01 s and is bookkeeping only. No frame-time or CPU utilisation benchmark
+  is claimed.
+
+The GTA VI run still ended at `Prestream` with a title `0xc0000005` and
+Metal 4 `Insufficient Memory`; see [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md)
+for the full comparison with the 14:24 baseline. No optimisation is adopted
+without a measured win and preserved correctness.
+
 ## Part 9 · World-load GPU recovery and wired-memory diagnostics (unreleased)
 
 Part 9 is in the working tree and has no release tag. It changes no benchmark
@@ -161,7 +191,7 @@ Planning costs 263 ns per 32-run request; host list creation about 29 µs each. 
 
 ### Synchronisation and failure guarantees
 
-All parts go to the same queue in original order; no signal sits between parts and one fence `Signal` follows the last. Command order, barriers, prelude transitions, resource states, indirect buffers, command signatures and `HostList`/`Detached`/`Flight` ownership are unchanged until the single fence completes. Part 6 reclamation uses the same submission watermark and never sees a split part as separate completion. Failed fence signal, event registration or wait calls call `host::fail` with the error; counters update first. Relay wait errors are counted and retried; device-removed landings fail with the count. Part 8 adds fence failure handling, cross-queue dependency tracking, timeout detection and L1–L4 recovery, described above. Part 9 working-tree changes keep this split/order/fence path unchanged; its world-load recovery remains incomplete and Part 10 is out of scope.
+All parts go to the same queue in original order; no signal sits between parts and one fence `Signal` follows the last. Command order, barriers, prelude transitions, resource states, indirect buffers, command signatures and `HostList`/`Detached`/`Flight` ownership are unchanged until the single fence completes. Part 6 reclamation uses the same submission watermark and never sees a split part as separate completion. Failed fence signal, event registration or wait calls call `host::fail` with the error; counters update first. Relay wait errors are counted and retried; device-removed landings fail with the count. Part 8 adds fence failure handling, cross-queue dependency tracking, timeout detection and L1–L4 recovery, described above. Part 9 and Part 10 changes keep this split/order/fence path unchanged; their world-load recovery remains incomplete (Part 10 still stops in `Prestream`).
 
 ## Part 6 · Adaptive memory management (v0.5.0)
 

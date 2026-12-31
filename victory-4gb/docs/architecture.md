@@ -254,6 +254,10 @@ was not reached in the Wine title run.
 
 ### Adaptive memory management (Part 6)
 
+> Part 10 adds unified-memory admission against the card target for host and
+> GPU reservations (see below), and drops empty texture-pool spares to zero
+> near/over the target or when RAM is short.
+
 `victory_gpu::mem` builds on Parts 4–5. It keeps a unified accounting of the
 memory the host already allocates, detects memory pressure in four states, and
 changes allocation and cache decisions with the state. Accounted bytes are the
@@ -745,6 +749,67 @@ followed by `0xc0000005`, exit code 5. Experimental caps
 loading screen for 420 s and are not defaults. Part 9 is not
 acceptance-complete; the full test list and caveats are in
 [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
+
+### World-load stabilisation and validation (Part 10, unreleased)
+
+Part 10 keeps the Parts 1–9 architecture and changes only bounded failure
+paths and diagnostics.
+
+- **Per-value fence producer tracking.** `sync::FenceRecord` stores
+  `producer_queues: BTreeMap<u64, QueueId>` beside the submission producer
+  map. `fence_producer`, `submit_with_fence`, `bind_fence` and successful or
+  duplicate `fence_signal` calls record the queue for that value, and the map
+  is bounded to 64 entries like `producers`. `stall_queue` now fails fence
+  waiters only when the stalled queue produces their expected value (or the
+  waiter is on that queue), instead of comparing against the last single
+  `producer_queue`. This prevents a stalled queue from falsely failing a
+  shared fence value another queue produced. Crash snapshots show
+  `producer_q=<value>:q<id>` for unresolved fence waiters, and
+  `evaluate_timeouts` copies `failed_fences` out of the local report returned
+  by `stall_queue`. D3D12 execution semantics, ordering and barriers are
+  unchanged; no barrier is removed.
+- **Unified memory admission.** `mem::Book::try_take` treats unified memory
+  as one shared pool: `Space::Host` and `Space::Gpu` both check the card
+  target when `Figures` are available, including `Need::Essential`/`Pending`
+  and peer reservations (`reserved_host + reserved_gpu`). The target is
+  `maxWired` minus the reserved headroom (1/16 of budget, 256 MiB–1 GiB; 341
+  MiB on the 5,461 MiB M3 card), never the raw `5,726,633,984`-byte limit.
+  Dedicated-GPU admission keeps its existing policy (ordinary work to target,
+  essential work to budget). The physical-memory soft/hard limits and
+  RAM-short pressure state remain in place. `cardmem`/`pool` also keep zero
+  empty texture-pool spares over the target or while RAM is short.
+- **Crash diagnostics.** `victory-loader/src/crash.rs` adds `rip`, `rflags`
+  and `mxcsr` to every report; `locate` prints executable anonymous mappings
+  as `dynamic code` with their range and unmapped addresses as `[unmapped]`;
+  `memory_at` reports a committed region's address range and walks back up to
+  1 MiB of pages to name the previous mapping when an access lands in free
+  memory; leaf stack unwinding follows a return address only when it points
+  into committed executable memory through an allocation-free `VirtualQuery`
+  check (safe on suspended threads). `victory-hle`'s unhandled filter
+  has a per-thread re-entry guard so a title WER/dbghelp fault cannot
+  recursively re-enter the filter; the guard returns
+  `EXCEPTION_CONTINUE_SEARCH`. Existing registers, stack walk, bounded
+  40-frame listing and minidump-save hooks are kept. Crashes are reported,
+  not masked.
+- **Validation and observed GTA VI.** `tools/macos/validate-part10.sh`
+  builds the Wine test binaries and runs 14 Wine unit/bookkeeping checks
+  mapped to the Part 10 areas (device setup table, queue/fence bookkeeping,
+  resource layout, host copies, compute clamp shader compile, ExecuteIndirect
+  units, CPU pipeline translation, cross-queue tracker, submission split
+  bookkeeping, completion tracker, reclaim, memory pressure, synthetic
+  long-duration soak) plus crash diagnostics. It fails a check whose filter
+  passes 0 tests. On this M3 it passes 15/15; it is **not a live
+  D3D12/D3DMetal or Metal run**, WARP is unavailable so WARP-assisted
+  indirect tests early-return, and the optional `tests/replay.rs`
+  D3D12/D3DMetal integration test still fails under Wine at a shader compile
+  (`E5017` unbounded resource arrays). The
+  GTA VI direct launch reached `Prestream`
+  (`fbk_stry000_FBK_STRY000_INTRO_min`), then recorded the title
+  `0xc0000005` at unmapped address `0x2126bd453` reading
+  `0x7feb6f800000` and finally D3DMetal's Metal 4 `Insufficient Memory` at
+  `currentWired 5315 MiB` against `maxWired 5461 MiB`. World loading does not
+  complete. Full metrics, timeline and limits are in
+  [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
 
 ## Shaders
 

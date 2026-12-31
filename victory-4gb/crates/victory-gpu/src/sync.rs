@@ -626,7 +626,7 @@ struct FenceRecord {
     failed: Option<Failure>,
     waiters: Vec<FenceWaiter>,
     producers: BTreeMap<u64, SubmissionId>,
-    producer_queue: Option<QueueId>,
+    producer_queues: BTreeMap<u64, QueueId>,
     signals: u64,
     duplicates: u64,
     stale: u64,
@@ -882,18 +882,26 @@ impl Tracker {
         if let Some(rec) = inner.live.get_mut(&id) {
             rec.fence = Some((fence, expected));
         }
+        let queue = inner.live.get(&id).map(|rec| rec.queue);
         let fence_rec = inner.fences.entry(fence).or_default();
         remember_producer(fence_rec, expected, id);
+        if let Some(queue) = queue {
+            remember_producer_queue(fence_rec, expected, queue);
+        }
         Ok(())
     }
 
     pub fn bind_fence(&self, id: SubmissionId, fence: FenceKey, expected: u64) {
         let mut inner = self.lock();
+        let queue = inner.live.get(&id).map(|rec| rec.queue);
         if let Some(rec) = inner.live.get_mut(&id) {
             rec.fence = Some((fence, expected));
         }
         let fence_rec = inner.fences.entry(fence).or_default();
         remember_producer(fence_rec, expected, id);
+        if let Some(queue) = queue {
+            remember_producer_queue(fence_rec, expected, queue);
+        }
     }
 
     pub fn complete(&self, id: SubmissionId) -> Result<(), TransitionError> {
@@ -1095,7 +1103,7 @@ impl Tracker {
     ) {
         let mut inner = self.lock();
         let rec = inner.fences.entry(fence).or_default();
-        rec.producer_queue = Some(queue);
+        remember_producer_queue(rec, value, queue);
         if let Some(p) = producer {
             remember_producer(rec, value, p);
         }
@@ -1232,6 +1240,11 @@ impl Tracker {
             for stalled in rr.stalled_queues {
                 if !report.stalled_queues.contains(&stalled) {
                     report.stalled_queues.push(stalled);
+                }
+            }
+            for failed in rr.failed_fences {
+                if !report.failed_fences.contains(&failed) {
+                    report.failed_fences.push(failed);
                 }
             }
         }
@@ -1732,11 +1745,26 @@ impl Tracker {
                     )
                 })
                 .collect();
+            let producer_queues: Vec<String> = rec
+                .waiters
+                .iter()
+                .filter(|w| w.expected > rec.completed)
+                .filter_map(|w| {
+                    rec.producer_queues
+                        .get(&w.expected)
+                        .map(|q| format!("{}:q{}", w.expected, q))
+                })
+                .collect();
             push(format!(
-                " {:#x} completed={} expected={} failed={} waiters={} oldest_wait={}ms waiters=[{}]",
+                " {:#x} completed={} expected={} producer_q={} failed={} waiters={} oldest_wait={}ms waiters=[{}]",
                 key.0,
                 rec.completed,
                 expected,
+                if producer_queues.is_empty() {
+                    "-".to_owned()
+                } else {
+                    producer_queues.join(",")
+                },
                 rec.failed
                     .as_ref()
                     .map(|f| format!("{}:{}", f.kind.name(), f.message))
@@ -2687,7 +2715,8 @@ impl Inner {
                 f.failed.is_none()
                     && f.waiters.iter().any(|w| {
                         w.expected > f.completed
-                            && (f.producer_queue == Some(queue) || w.queue == Some(queue))
+                            && (f.producer_queues.get(&w.expected) == Some(&queue)
+                                || w.queue == Some(queue))
                     })
             })
             .map(|(k, _)| *k)
@@ -2826,8 +2855,8 @@ impl Inner {
             {
                 remember_producer(rec, value, p);
             }
-            if producer_queue.is_some() {
-                rec.producer_queue = producer_queue;
+            if let Some(queue) = producer_queue {
+                remember_producer_queue(rec, value, queue);
             }
             self.note(
                 now,
@@ -2850,8 +2879,8 @@ impl Inner {
         if let Some(p) = producer {
             remember_producer(rec, value, p);
         }
-        if producer_queue.is_some() {
-            rec.producer_queue = producer_queue;
+        if let Some(queue) = producer_queue {
+            remember_producer_queue(rec, value, queue);
         }
         let mut satisfied = Vec::new();
         let mut remaining = Vec::new();
@@ -2970,6 +2999,19 @@ fn remember_producer(rec: &mut FenceRecord, value: u64, id: SubmissionId) {
             break;
         };
         rec.producers.remove(&oldest);
+    }
+}
+
+/// Remember which queue will signal a fence value. One shared fence can
+/// carry values from several queues; a queue stall must only fail waiters
+/// whose value that queue actually produces.
+fn remember_producer_queue(rec: &mut FenceRecord, value: u64, queue: QueueId) {
+    rec.producer_queues.insert(value, queue);
+    while rec.producer_queues.len() > 64 {
+        let Some(oldest) = rec.producer_queues.keys().next().copied() else {
+            break;
+        };
+        rec.producer_queues.remove(&oldest);
     }
 }
 
@@ -3262,6 +3304,94 @@ mod tests {
         assert!(snap.contains("MTL4CommandQueueErrorDomain"));
         assert!(snap.contains("code=3"));
         assert!(snap.contains("Insufficient Memory"));
+    }
+
+
+    #[test]
+    fn queue_stall_uses_the_producer_of_each_fence_value() {
+        let t = tracker();
+        let q1 = t.register_queue(QueueKind::Direct);
+        let q2 = t.register_queue(QueueKind::Compute);
+        let f = FenceKey(0x93);
+        // Two queues share one fence: q1 will signal value 1, q2 value 2.
+        t.fence_producer(f, q1, 1, None);
+        t.fence_producer(f, q2, 2, None);
+        assert_eq!(t.fence_wait(f, 1, None, None), WaitOutcome::Pending);
+        // Stall q2 first. It did not produce the awaited value 1, so the
+        // waiter on f must stay pending at this point.
+        let h = FenceKey(0x94);
+        let wait_q2 = t.create(q2, &[], &[]).unwrap();
+        to_queued(&t, wait_q2);
+        assert_eq!(
+            t.fence_wait(h, 1, Some(q2), Some(wait_q2)),
+            WaitOutcome::Pending
+        );
+        t.advance(450);
+        let report = t.evaluate_timeouts(&config());
+        assert!(report.stalled_queues.contains(&q2), "report: {report:?}");
+        assert!(
+            !report.failed_fences.contains(&f),
+            "q2 only produces f@2; f@1 must not be failed: {report:?}"
+        );
+        let snap = t.crash_snapshot("Normal");
+        assert!(snap.contains("producer_q=1:q"), "{snap}");
+        assert!(matches!(t.fence_wait(f, 1, None, None), WaitOutcome::Pending));
+        // Now stall q1, the actual producer of value 1. The waiter fails.
+        let g = FenceKey(0x95);
+        let wait_q1 = t.create(q1, &[], &[]).unwrap();
+        to_queued(&t, wait_q1);
+        assert_eq!(
+            t.fence_wait(g, 1, Some(q1), Some(wait_q1)),
+            WaitOutcome::Pending
+        );
+        t.advance(900);
+        let report = t.evaluate_timeouts(&config());
+        assert!(report.stalled_queues.contains(&q1), "report: {report:?}");
+        assert!(report.failed_fences.contains(&f), "report: {report:?}");
+        assert_eq!(t.fence_completed(f), 0);
+        assert!(matches!(t.wait_for_fence(f, 1, 10), WaitBlocking::Failed(_)));
+    }
+
+    /// Long-duration bookkeeping stress: 2,000 submissions and two shared
+    /// fences across two queues complete in order with no live work left and
+    /// bounded per-fence history. This is a synthetic tracker test, not a
+    /// Metal hardware soak.
+    #[test]
+    fn long_duration_submission_fencing_is_bounded() {
+        let t = tracker();
+        let q1 = t.register_queue(QueueKind::Direct);
+        let q2 = t.register_queue(QueueKind::Compute);
+        let (f1, f2) = (FenceKey(0x501), FenceKey(0x502));
+        let (mut c1, mut c2) = (0u64, 0u64);
+        for i in 1..=2000u64 {
+            let (q, f, completed) = if i % 2 == 1 {
+                c1 += 1;
+                (q1, f1, &mut c1)
+            } else {
+                c2 += 1;
+                (q2, f2, &mut c2)
+            };
+            let id = t.create(q, &[], &[]).unwrap();
+            submitted(&t, id, f, *completed);
+            let out = t.fence_signal(f, *completed, Some(id), Some(q));
+            assert_eq!(
+                out,
+                SignalOutcome::Advanced {
+                    previous: *completed - 1,
+                    value: *completed
+                }
+            );
+            t.complete(id).unwrap();
+            assert_eq!(t.live_count(), 0);
+            t.advance(i * 10);
+        }
+        assert_eq!(t.fence_completed(f1), 1000);
+        assert_eq!(t.fence_completed(f2), 1000);
+        assert_eq!(t.stats_snapshot().1, 2000);
+        assert!(t.diagnose(&config()).is_empty());
+        let snap = t.crash_snapshot("Normal");
+        assert!(snap.len() <= 8192, "snapshot bounded: {}", snap.len());
+        assert!(snap.contains("live=0"), "{snap}");
     }
 
     #[test]

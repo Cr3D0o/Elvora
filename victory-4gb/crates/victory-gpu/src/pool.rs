@@ -652,8 +652,9 @@ mod tests {
         assert_eq!(crate::cardmem::texture_spares(Some(near), true, false, false), 0);
         let over = crate::cardmem::figures_from(Some([5461 * mib, 5461 * mib, 0, 0])).unwrap();
         assert_eq!(crate::cardmem::texture_spares(Some(over), true, false, false), 0);
-        // With freed blocks not kept, or without the system's reading: the pool's own base.
-        assert_eq!(crate::cardmem::texture_spares(Some(over), false, false, false), SPARE);
+        // Over the target still drops the cache when freed blocks are not kept;
+        // without the system's reading: the pool's own base.
+        assert_eq!(crate::cardmem::texture_spares(Some(over), false, false, false), 0);
         assert_eq!(crate::cardmem::texture_spares(None, true, false, false), SPARE);
     }
 

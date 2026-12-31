@@ -63,7 +63,7 @@ unimplemented, so no complete game frame is claimed.
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | Built-in title | **Playable.** **Elvora: Open Road** ships inside `Elvora.app` as a native Rust app bundle and works with no game files, Wine or VIctory. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; general command-list draw lowering, GFX10 shader translation, general RDNA decoding, parts of AVX-256 arithmetic and the full GDK surface are not implemented. |
-| ARCANE Xbox session | **Native Rust launcher, early.** Play starts `arcane xbox-start <title> --execute 1000000 --session --window`; the launcher owns start, streaming status, stop and quit, and the engine shows the latest `PresentX` frame in a Metal window. Elvora's native launch exception allows Play while compatibility is partial and the title may present no frame, so the session reports its exact stop instead of failing to launch. A separate bounded `xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. Xbox Play also offers the VORTEX path using the in-repository `victory-4gb` runtime (`victory-4gb/`, GPL-3.0-or-later) as a separate Wine process; Part 9 reaches world load but still hits Metal out-of-memory on this 8 GB Mac, so GTA VI is not playable there yet. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md). |
+| ARCANE Xbox session | **Native Rust launcher, early.** Play starts `arcane xbox-start <title> --execute 1000000 --session --window`; the launcher owns start, streaming status, stop and quit, and the engine shows the latest `PresentX` frame in a Metal window. Elvora's native launch exception allows Play while compatibility is partial and the title may present no frame, so the session reports its exact stop instead of failing to launch. A separate bounded `xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. Xbox Play also offers the VORTEX path using the in-repository `victory-4gb` runtime (`victory-4gb/`, GPL-3.0-or-later) as a separate Wine process; Parts 9–10 reach the `Prestream` stage but still hit a title-generated-code access violation and Metal out-of-memory on this 8 GB Mac, so GTA VI is not playable there yet. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md). |
 | ASTRIX Vision | **Rust engine, opt-in.** `elvora-astrix` compiles the Metal kernels and runs the bounded frame-generation pipeline in Rust; its Swift host only captures a real game window and presents the returned textures. Off by default; no synthetic frames when capture is absent. |
 | Game compatibility | **Not claimed.** A real title still stops at an unsupported instruction, a guest breakpoint or an unbound library. |
 
@@ -308,7 +308,9 @@ Elvora 0.15.0-rc.1 adds a disk-backed spill store on the Samsung T7 Shield (`/Vo
 ## Launcher memory relief and swap-out tuning
 
 Elvora 0.16.0-rc.1 gives the launcher's own memory back to the Mac before and during an Xbox game
-(`MemoryRelief.swift`: URL cache, decoded artwork and allocator pages). Xbox Play can run through
-the in-repository `victory-4gb` VORTEX runtime, and the VORTEX tuning setting `swap_out` passes
-`VICTORY_SWAP_OUT=1` on the 8 GB ladder. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md) and
+(`MemoryRelief.swift`: URL cache, decoded artwork and allocator pages), carries the bundled
+`victory-4gb` Part 10 runtime work (per-value fence producers, crash mapping/register diagnostics,
+unified host+GPU card-target admission, Wine unit/bookkeeping validation suite), and passes `VICTORY_SWAP_OUT=1` on the
+8 GB ladder. GTA VI still stops in `Prestream` with a title `0xc0000005` and Metal OOM, so it is
+not playable on this 8 GB Mac. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md) and
 [docs/releases/0.16.0-rc.1.md](docs/releases/0.16.0-rc.1.md).

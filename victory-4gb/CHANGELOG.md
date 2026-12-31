@@ -4,6 +4,80 @@ Notable changes to this tree. Versions follow semantic versioning; the
 workspace version is the version of `victory.exe`. Each milestone produces a
 semantic-versioned GitHub release with build artifacts.
 
+## [Unreleased] — Part 10: World-Load Recovery & System Stabilisation
+
+Part 10 audits Parts 1–9 and adds targeted fixes without rewriting working
+components. It is bundled on `main` and carried by Elvora's `v0.16.0-rc.1`
+pre-release, but it is **not acceptance-complete**: GTA VI still stops in
+`Prestream` with a title `0xc0000005` and D3DMetal Metal 4 `Insufficient
+Memory` on the 8 GB M3. No v0.7.0 runtime release is claimed.
+
+### Fixed
+
+- `sync.rs`: fence producer queues are tracked per value
+  (`producer_queues`, 64-entry bound) and recorded by
+  `submit_with_fence`/`bind_fence`; a stalled queue fails only waiters whose
+  expected value it produces (or that wait on that queue), not every waiter
+  on the shared fence via the last producer. Crash snapshots print the
+  per-value `producer_q=` mapping; timeout reports propagate fences failed by
+  `stall_queue`. D3D12 barrier semantics are unchanged; no barrier is
+  removed.
+- `crash.rs`: crash reports add `rip`, `rflags`, `mxcsr`; `locate` names
+  executable anonymous/dynamic mappings and `[unmapped]` addresses;
+  `memory_at` reports the containing region and searches back up to 1 MiB
+  for the previous mapping after an overrun; leaf unwinding only follows
+  executable return addresses. Existing registers, stack frames and
+  minidump-save hooks stay in place.
+- `victory-hle/kernel.rs`: re-entry guard around the title's unhandled
+  exception filter prevents recursion when its WER/dbghelp handler faults;
+  the live run logged the dbghelp secondary fault once and continued to the
+  exit path.
+- `mem.rs`: on unified memory, host and GPU admission (including
+  essential/pending work and peer reservations) are held to the card target,
+  never the raw `maxWired` budget; dedicated-GPU behaviour is unchanged.
+- `cardmem.rs` / `pool.rs` (Part 9 follow-up): empty texture-pool spares drop
+  to 0 near/over the card target or while RAM is short (observed 448 MB/2
+  spares reduced to 256 MB/0 spares in the Part 10 run).
+- `run.rs`: `VICTORY_POKE` defaults to `71b6330:1` for
+  `game_scarlett_master.exe` when unset; an empty value disables it.
+
+### Added
+
+- `tools/macos/validate-part10.sh`: reproducible 14-check Wine
+  unit/bookkeeping validation suite covering the Part 10 areas (device setup
+  table, queue/fence bookkeeping, resources, copying, compute clamp shader
+  compile, ExecuteIndirect units, CPU pipelines, cross-queue tracker,
+  submission splitting, completion tracker, reclaim, memory pressure,
+  synthetic long-duration soak) plus crash diagnostic tests. A filter that
+  passes 0 tests now fails the check.
+- Focused tests for per-value producer stalls, timeout-report fence
+  propagation, unified host/GPU target admission, anonymous mapping and
+  dynamic-code crash locations, leaf unwinding and the 2,000-submission
+  tracker soak.
+
+### Verified and observed
+
+- `validate-part10.sh`: **15/15 Wine unit/bookkeeping checks passed, 0
+  failed** (sync 22, crash 20, mem 17/1 ignored, cardmem 8, shadow memory
+  19/1 ignored, indirect 27/10 ignored, submit 21/1 ignored, plus queue,
+  fence, relay, late, host submit, pipeline, resource, clamp and
+  long-duration tests). This is not a live D3D12/D3DMetal/Metal run: no check
+  creates a real GPU device or submits a Metal command buffer, and WARP is
+  unavailable so WARP-assisted indirect tests early-return. The optional
+  `tests/replay.rs` integration test still fails under Wine at an `E5017`
+  shader compile before its scene runs.
+- GTA VI direct launch on the 8 GB M3 reached `Prestream`
+  (`fbk_stry000_FBK_STRY000_INTRO_min`). The title WER at 1m37s reported
+  frame 1068, `0xc0000005` at `0x2126bd453` reading `0x7feb6f800000`
+  (unmapped), and `Unsignaled CrossQueueBarrier: f8dcd913` (title-generated
+  text, not runtime source). The final world-load pulse had 0.076 fps,
+  1,208 draws, 1,048 dropped, 862 indirect, 3,348,352 KiB (~3,270 MiB) live
+  shadow buffers (peak 3,708,800 KiB ≈ 3,622 MiB) and
+  1,457 MB RAM short. Metal 4 `Insufficient Memory` followed at 06:09:03
+  with `currentWired 5315 MiB` against `maxWired 5461 MiB`; exit code 5.
+  The title did not progress beyond `Prestream`; the external D3DMetal limit
+  and the title/translation access violation remain blockers.
+
 ## [Unreleased] — Part 9: World-Load GPU Recovery & Wired-Memory Optimisation
 
 Part 9 is an unreleased working-tree milestone. ExecuteIndirect compilation,

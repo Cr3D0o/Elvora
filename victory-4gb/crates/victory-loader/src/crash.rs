@@ -616,6 +616,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    line(format!(
+        "  rip {:#x} rflags {:#x} mxcsr {:#x}",
+        context.Rip, context.EFlags, context.MxCsr
+    ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -675,7 +679,16 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
             // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
+            let next = unsafe { (rsp as *const u64).read() };
+            // A leaf frame's "return address" is whatever word follows its
+            // frame. Only follow it when it points at executable memory;
+            // otherwise the stack walk would report data as callers. This
+            // runs on suspended threads, so the check must not allocate or
+            // take a loader lock (VirtualQuery only).
+            if !is_executable_address(next as usize) {
+                break;
+            }
+            context.Rip = next;
             context.Rsp += 8;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
@@ -700,9 +713,104 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
-/// `module+rva`, or the bare address.
+/// `module+rva`, or the address with its mapping when it is not in a loaded
+/// image (dynamic code, JIT, Wine/Rosetta-translated code, or unmapped).
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    if let Some(module) = module_of(address) {
+        return module;
+    }
+    match region_of(address) {
+        Some(region) if region.executable => format!(
+            "{address:#x} [dynamic code: {} at {:#x}..{:#x}]",
+            region.name, region.base, region.end
+        ),
+        Some(region) => format!(
+            "{address:#x} [{} at {:#x}..{:#x}]",
+            region.name, region.base, region.end
+        ),
+        None => format!("{address:#x} [unmapped]"),
+    }
+}
+
+/// A committed or reserved virtual-memory region.
+struct Region {
+    base: usize,
+    end: usize,
+    name: String,
+    executable: bool,
+}
+
+fn region_of(address: usize) -> Option<Region> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State == MEM_FREE {
+        return None;
+    }
+    let base = info.BaseAddress as usize;
+    let end = base.saturating_add(info.RegionSize);
+    if info.State == MEM_RESERVE {
+        return Some(Region {
+            base,
+            end,
+            name: "reserved, never committed".into(),
+            executable: false,
+        });
+    }
+    if info.Protect & PAGE_GUARD != 0 {
+        return Some(Region {
+            base,
+            end,
+            name: "guard page".into(),
+            executable: false,
+        });
+    }
+    let (name, executable) = match info.Protect & 0xff {
+        PAGE_NOACCESS => ("no access".to_owned(), false),
+        PAGE_READONLY => ("read-only".to_owned(), false),
+        PAGE_READWRITE => ("read-write".to_owned(), false),
+        PAGE_WRITECOPY => ("copy-on-write".to_owned(), false),
+        PAGE_EXECUTE => ("execute-only".to_owned(), true),
+        PAGE_EXECUTE_READ => ("read-execute".to_owned(), true),
+        PAGE_EXECUTE_READWRITE => ("read-write-execute".to_owned(), true),
+        PAGE_EXECUTE_WRITECOPY => ("copy-on-write, executable".to_owned(), true),
+        _ => (format!("protection {:#x}", info.Protect), false),
+    };
+    Some(Region {
+        base,
+        end,
+        name,
+        executable,
+    })
+}
+
+/// Whether `address` can hold a return address: committed executable memory
+/// (a loaded image's code or dynamic code/Wine/Rosetta translation). Used on
+/// suspended threads by [`unwind_into`], so it uses only `VirtualQuery`: no
+/// allocation and no loader lock.
+fn is_executable_address(address: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if address == 0 {
+        return false;
+    }
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return false;
+    }
+    matches!(
+        info.Protect & 0xff,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
 }
 
 fn module_of(address: usize) -> Option<String> {
@@ -733,9 +841,7 @@ fn module_of(address: usize) -> Option<String> {
 /// overrun, a write to code or constants.
 fn memory_at(address: usize) -> String {
     use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
-        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+        MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualQuery,
     };
     // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -746,25 +852,44 @@ fn memory_at(address: usize) -> String {
         // non-canonical address as all ones.
         return "outside the address space".into();
     }
-    let protect = match info.State {
-        MEM_FREE => return "nothing mapped there".into(),
-        MEM_RESERVE => return "reserved, never committed".into(),
-        _ if info.Protect & PAGE_GUARD != 0 => return "a guard page".into(),
-        _ => match info.Protect & 0xff {
-            PAGE_NOACCESS => "no access".into(),
-            PAGE_READONLY => "read-only".into(),
-            PAGE_READWRITE => "read-write".into(),
-            PAGE_WRITECOPY => "copy-on-write".into(),
-            PAGE_EXECUTE => "execute-only".into(),
-            PAGE_EXECUTE_READ => "read-execute".into(),
-            PAGE_EXECUTE_READWRITE => "read-write-execute".into(),
-            PAGE_EXECUTE_WRITECOPY => "copy-on-write, executable".into(),
-            _ => format!("protection {:#x}", info.Protect),
-        },
+    if info.State == MEM_FREE {
+        // A fault just past an allocation is common: name the mapping whose
+        // end it crossed, so the report shows which buffer was overrun.
+        // Walk back page by page to the mapping before this free range (up to
+        // 1 MiB). The faulting address may be a little past the end, or the
+        // free gap may start on the next page; naming the previous mapping
+        // shows which buffer was overrun.
+        let mut probe = (address & !0xfff).checked_sub(1);
+        for _ in 0..256 {
+            let Some(at) = probe else { break };
+            if let Some(previous) = region_of(at) {
+                return format!(
+                    "nothing mapped there (previous mapping {} at {:#x}..{:#x})",
+                    previous.name, previous.base, previous.end
+                );
+            }
+            probe = (at & !0xfff).checked_sub(1);
+        }
+        return "nothing mapped there".into();
+    }
+    let Some(region) = region_of(address) else {
+        return "nothing mapped there".into();
     };
+    if info.State == MEM_RESERVE {
+        return format!(
+            "reserved, never committed (region {:#x}..{:#x})",
+            region.base, region.end
+        );
+    }
+    if info.Protect & PAGE_GUARD != 0 {
+        return format!("a guard page (region {:#x}..{:#x})", region.base, region.end);
+    }
     match module_of(address) {
-        Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
-        _ => protect,
+        Some(module) if info.Type == MEM_IMAGE => format!(
+            "{}, in {module} (region {:#x}..{:#x})",
+            region.name, region.base, region.end
+        ),
+        _ => format!("{} (region {:#x}..{:#x})", region.name, region.base, region.end),
     }
 }
 
@@ -889,8 +1014,8 @@ mod tests {
     #[test]
     fn memory_at_names_what_an_access_hit() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
-            PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         // SAFETY: reserves four pages of ours and commits three of them;
         // nothing reads or writes them.
@@ -906,19 +1031,94 @@ mod tests {
             page(3, PAGE_NOACCESS);
             base as usize
         };
-        assert_eq!(memory_at(base + 8), "reserved, never committed");
-        assert_eq!(memory_at(base + 0x1008), "read-only");
-        assert_eq!(memory_at(base + 0x2008), "a guard page");
-        assert_eq!(memory_at(base + 0x3008), "no access");
+        assert!(
+            memory_at(base + 8).starts_with("reserved, never committed (region "),
+            "{}",
+            memory_at(base + 8)
+        );
+        let readonly = memory_at(base + 0x1008);
+        assert!(readonly.starts_with("read-only (region "), "{readonly}");
+        let guard = memory_at(base + 0x2008);
+        assert!(guard.starts_with("a guard page (region "), "{guard}");
+        let noaccess = memory_at(base + 0x3008);
+        assert!(noaccess.starts_with("no access (region "), "{noaccess}");
         // SAFETY: releases the reservation made above.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
-        assert_eq!(memory_at(base + 8), "nothing mapped there");
+        assert!(
+            memory_at(base + 8).starts_with("nothing mapped there"),
+            "{}",
+            memory_at(base + 8)
+        );
         assert_eq!(memory_at(0), "nothing mapped there");
         assert_eq!(memory_at(usize::MAX), "outside the address space");
         // This test's own code: an image page, named by its module.
         let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
         let named = code.starts_with("read-execute, in victory_loader-");
         assert!(named, "{code}");
+        assert!(code.contains("(region "), "{code}");
+        // An executable mapping outside every loaded image is named as
+        // dynamic code, and an access just past it names the mapping it
+        // crossed.
+        // SAFETY: allocates and releases one page of ours; nothing runs in it.
+        let dynamic = unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!p.is_null());
+            p
+        };
+        let at = dynamic as usize;
+        let where_ = locate(at + 0x20);
+        assert!(
+            where_.starts_with(&format!("{:#x} [dynamic code: read-write-execute at ", at + 0x20)),
+            "{where_}"
+        );
+        let past = memory_at(at + 0x1000 + 8);
+        assert!(
+            past.contains("nothing mapped there")
+                && past.contains("read-write-execute")
+                && past.contains(&format!("{at:#x}..{:#x}", at + 0x1000)),
+            "{past}"
+        );
+        // SAFETY: releases the page above.
+        unsafe { VirtualFree(dynamic, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+
+    #[test]
+    fn unwind_stops_leaf_walk_at_non_executable_words() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: one executable page of ours, filled with a `ret` byte and
+        // never called.
+        let code = unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!p.is_null());
+            *(p as *mut u8) = 0xc3;
+            p
+        };
+        assert!(is_executable_address(code as usize));
+        assert!(!is_executable_address(0));
+        let bogus = [0x1234usize, (code as usize) + 1, 0usize];
+        assert!(!is_executable_address(bogus.as_ptr() as usize), "stack data is not code");
+        let low = bogus.as_ptr() as usize;
+        let high = low + size_of_val(&bogus);
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = code as u64;
+        context.Rsp = low as u64;
+        let mut frames = Vec::new();
+        unwind_into(context, low, high, &mut frames);
+        assert_eq!(frames, vec![code as u64], "bogus leaf return stops the walk");
+        // A valid executable leaf return address is followed.
+        let next = (code as usize) + 1;
+        let valid = [next, 0usize];
+        let low = valid.as_ptr() as usize;
+        let high = low + size_of_val(&valid);
+        context.Rsp = low as u64;
+        let mut frames = Vec::new();
+        unwind_into(context, low, high, &mut frames);
+        assert_eq!(frames[0], code as u64);
+        assert_eq!(frames.get(1), Some(&(next as u64)));
+        // SAFETY: releases the page above.
+        unsafe { VirtualFree(code, 0, MEM_RELEASE) };
     }
 
     /// On an Intel CPU, the real instructions go through the vectored

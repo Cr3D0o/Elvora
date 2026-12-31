@@ -1,11 +1,12 @@
-# GPU synchronisation, cross-queue reliability and crash recovery (Part 8)
+# GPU synchronisation, cross-queue reliability and crash recovery (Parts 8–10)
 
 This page documents the Part 8 synchronisation layer added in v0.6.1. It
 covers the original execution paths, the new state model, fence ownership,
 dependency tracking, timeout and recovery rules, resource lifetime, Metal
 error reporting limits, crash diagnostics, tests and known limits. It is not
-a general GPU diagnostics dashboard (Part 10); Part 9's targeted world-load
-measurements are recorded in [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
+a general GPU diagnostics dashboard; Part 9 and Part 10's targeted world-load
+fixes and measurements are recorded in [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md)
+and in the Part 10 section below.
 
 ## Original architecture (before Part 8)
 
@@ -377,6 +378,28 @@ maxWired 5461 MiB) and the process was killed at timeout. The Metal error
 still bypasses D3D12 and is not a synchronisation failure; Part 9 does not
 resolve it. Details: [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
 
+**Part 10 working tree (bundled; acceptance not met).** The title's saved
+WER text prints `Unsignaled CrossQueueBarrier: <title hash>` (`cf82834d`
+earlier, `f8dcd913` in the Part 10 run); the string is not in this runtime's
+source and the hash cannot be mapped to a tracker queue. Part 10 fixes the
+tracker's own fence attribution: `FenceRecord` now keeps a bounded
+`producer_queues` map per fence value (filled by `fence_producer`,
+`submit_with_fence`, `bind_fence` and signals), so `stall_queue` fails only
+waiters whose expected value the stalled queue actually produces; crash
+snapshots print the per-value producer queue list and timeout reports keep
+fences failed through `stall_queue`. D3D12 barrier semantics and queue order
+are untouched. In the GTA VI direct launch, the final submission window had
+0 failures (`fences signalled/completed/failed 82/81/0`, 63 deferred, one
+flight outstanding), while the title crashed at `0xc0000005` at unmapped
+generated-code address `0x2126bd453` and D3DMetal later emitted Metal 4
+`Insufficient Memory` at `currentWired 5315 MiB` / `maxWired 5461 MiB`; both
+still bypass or precede any tracker-controlled recovery. Crash diagnostics
+now record `rip`/`rflags`/`mxcsr`, memory-region ranges, previous mappings
+and executable anonymous code locations, follow leaf return addresses only
+when executable, and guard the title's unhandled filter against re-entry
+during a WER/dbghelp fault. Full results:
+[`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
+
 ## Known limitations
 
 - D3D12/D3DMetal does not expose Metal command-buffer status or NSError
@@ -405,7 +428,9 @@ resolve it. Details: [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
 - Part 7's atomic closed command list limit remains: a single closed list
   larger than the device limit cannot be split at submission time.
   Recording-time splitting is not implemented.
-- Part 9 working-tree fixes and diagnostics are not a completed milestone: the
-  GTA VI world-load frame still exceeds the measured 5461 MiB Metal wired
-  limit on the 8 GB M3 under D3DMetal. The unified diagnostics dashboard
-  belongs to Part 10 and is not implemented.
+- Parts 9–10 fixes and diagnostics are not a completed milestone: GTA VI
+  still stops in `Prestream` with the title `0xc0000005` at unmapped
+  generated code and D3DMetal's Metal 4 `Insufficient Memory` at about
+  5315/5461 MiB `currentWired`/`maxWired` on the 8 GB M3. Real Metal
+  command-buffer status/error recovery and device reset are not implemented;
+  the full diagnostics dashboard is not part of this tree.

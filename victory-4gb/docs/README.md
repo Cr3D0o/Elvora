@@ -3,7 +3,7 @@
 Start here to find the design notes, measurements and operating guides for
 the bundled `victory-4gb/` subtree in Elvora's `main` branch. It was imported
 from the historical `codex/fps20-4gb` branch; the published evidence is
-**v0.6.1** (Part 8), plus the unreleased Part 9 working tree.
+**v0.6.1** (Part 8), plus the unreleased Part 9 and Part 10 working trees.
 
 ## Overview and status
 
@@ -20,7 +20,7 @@ from the historical `codex/fps20-4gb` branch; the published evidence is
 | Page | Read it for |
 | --- | --- |
 | [Architecture](architecture.md) | Main subsystems: loader, shaders, shadow memory, adaptive memory, command submission and synchronisation |
-| [GPU synchronisation](GPU_SYNCHRONISATION.md) | Part 8 submission states, cross-queue fences, dependencies, timeouts, recovery levels and crash snapshots |
+| [GPU synchronisation](GPU_SYNCHRONISATION.md) | Part 8–10 submission states, cross-queue fences/producers, dependencies, timeouts, recovery levels and crash snapshots |
 | [Indirect execution path](architecture.md#indirect-execution-path) | ExecuteIndirect clamps, batching and measurements |
 | [Ambient stand-in](architecture.md#ambient-stand-in) | Shader recovery for vkd3d/D3DMetal limitations |
 | [Shadow memory](architecture.md#shadow-memory) | Part 4–5 shadow buffer cells and windows |
@@ -31,7 +31,7 @@ from the historical `codex/fps20-4gb` branch; the published evidence is
 
 | Page | Read it for |
 | --- | --- |
-| [Build and run](BUILDING.md) | Branch guide, Windows prerequisites, build commands, `dathi` preset and the live monitor |
+| [Build and run](BUILDING.md) | Branch guide, Windows prerequisites, build commands, `dathi` preset, the live monitor and the Part 10 validation suite |
 | [Asset policy](asset-policy.md) | Allowed file types, why game files stay outside the repository and the one format-table exception |
 | [Credits and license](CREDITS.md) | Contributors, upstream projects and license notes |
 | [Bug journal](bug-journal.md) · [Findings](findings.md) · [Fork ray tracing](fork-ray-tracing.md) · [Replay](replay.md) | Research notes kept with the branch |

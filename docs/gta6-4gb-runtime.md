@@ -71,7 +71,25 @@ indirect drops**; two indirect pipeline waits were 1531/1539 ms with
 5.3 GB card use against the measured `maxWired` of 5461 MiB (5,726,633,984 B)
 and was killed at the 420 s timeout. It is **not playable on this 8 GB Mac
 yet**; Part 9 is not acceptance-complete. Part 9 Wine suites: 190 passed, 14
-ignored, 0 failed. Full evidence and the failed experimental switches are in
+ignored, 0 failed.
+
+**Part 10 measured status (bundled, Elvora v0.16.0-rc.1 preview):** per-value
+fence-producer tracking, crash-register/mapping diagnostics with a title
+filter re-entry guard, unified host+GPU admission held to the card target,
+zero texture-pool spares near/over pressure, and the 14-check
+`victory-4gb/tools/macos/validate-part10.sh` Wine unit/bookkeeping suite were
+added. The suite passes **15/15 checks, 0 failed**; it does not create a live
+D3D12 device or submit a Metal command buffer, and WARP is unavailable so
+WARP-assisted indirect tests early-return. A new GTA VI direct
+launch reached `Prestream` (`fbk_stry000_FBK_STRY000_INTRO_min`), reproduced
+the title's `0xc0000005` at unmapped generated-code address `0x2126bd453`
+(reading `0x7feb6f800000`), then exited 5 after Metal 4 `Insufficient Memory`
+at `currentWired 5315 MiB` against `maxWired 5461 MiB`. The final world-load
+pulse had 1,208 draws, 1,048 dropped, 862 indirect, 3,348,352 KiB
+(~3,270 MiB) live shadow buffers (peak 3,708,800 KiB ≈ 3,622 MiB) and
+1,457 MB RAM short. **Part 10 does not progress beyond
+`Prestream` and is not acceptance-complete.** Full table, reproduction,
+metrics and limits are in
 [the runtime release status](../victory-4gb/docs/RELEASE_STATUS.md).
 
 ## Checkout lookup order
@@ -106,7 +124,7 @@ existing configured checkout for the VORTEX route.
 
 - [Bundled runtime README](../victory-4gb/README.md) — quick start, profiles,
   live monitor and architecture links.
-- [Runtime release status](../victory-4gb/docs/RELEASE_STATUS.md) — Part 8
+- [Runtime release status](../victory-4gb/docs/RELEASE_STATUS.md) — Part 8–10
   release evidence and Part 9 limits.
 - [Runtime performance](../victory-4gb/docs/PERFORMANCE.md) — Dathi v17 and
   Parts 3–9 measurements.

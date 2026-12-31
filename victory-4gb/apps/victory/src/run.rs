@@ -233,11 +233,11 @@ pub fn run(
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
-    diagnostics(&image, &cfg);
+    diagnostics(&image, &cfg, exe_name.as_ref());
     // Outside the diagnostics too: a title's hang watchdog fires while the
     // first world frames wait for their compute pipelines.
     #[cfg(not(feature = "diagnostics"))]
-    poke(image.base(), image.info().size_of_image as usize);
+    poke(image.base(), image.info().size_of_image as usize, exe_name.as_ref());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -261,13 +261,13 @@ pub fn run(
 /// The debugging aids (README): scheduled stack dumps, watched values and
 /// memory saved on a crash.
 #[cfg(all(windows, feature = "diagnostics"))]
-fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
+fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config, exe_name: &str) {
     victory_loader::dump_stacks_on_schedule();
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
+    poke(image.base(), image.info().size_of_image as usize, exe_name);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -361,11 +361,14 @@ fn timers(base: usize, size: usize) {
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data. Grand Theft Auto VI's watchdog (title+0x2215a60)
 /// starts its count again on every pass while title+0x71b6330 has bit 0 set:
-/// `VICTORY_POKE=71b6330:1`.
+/// `VICTORY_POKE=71b6330:1`. When `VICTORY_POKE` is unset, that tick is the
+/// default for `game_scarlett_master.exe`; `VICTORY_POKE=` empty disables it.
 #[cfg(windows)]
-fn poke(base: usize, size: usize) {
-    let Ok(list) = std::env::var("VICTORY_POKE") else {
-        return;
+fn poke(base: usize, size: usize, exe_name: &str) {
+    let list = match std::env::var("VICTORY_POKE") {
+        Ok(list) => list,
+        Err(_) if exe_name.eq_ignore_ascii_case("game_scarlett_master.exe") => "71b6330:1".to_owned(),
+        Err(_) => return,
     };
     let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
     let pokes: Vec<(usize, u8)> = list

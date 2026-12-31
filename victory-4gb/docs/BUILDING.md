@@ -5,7 +5,7 @@ live monitor. For the short version, see the [README](../README.md).
 
 ## Pick the right source
 
-You are reading the `victory-4gb/` subtree of Elvora's `main` branch. It includes the live monitor, the updated window title, adaptive memory (Part 6), adaptive GPU submission (Part 7), GPU synchronisation/recovery (Part 8) and the unreleased Part 9 working tree. The historical branch names below belong to the archived `Cr3D0o/victory-4gb` fork; use the Elvora tree unless you need older evidence. The game build and the companion dashboard have independent versions.
+You are reading the `victory-4gb/` subtree of Elvora's `main` branch. It includes the live monitor, the updated window title, adaptive memory (Part 6), adaptive GPU submission (Part 7), GPU synchronisation/recovery (Part 8), the Part 9 working tree and the Part 10 stabilisation/validation tree. The historical branch names below belong to the archived `Cr3D0o/victory-4gb` fork; use the Elvora tree unless you need older evidence. The game build and the companion dashboard have independent versions.
 
 | Historical branch | Purpose |
 | --- | --- |
@@ -61,3 +61,28 @@ In a checkout of `main`, use its own launcher. Its `-Scale` argument and diagnos
 cargo build --locked --profile diag -p victory --features diagnostics
 .\scripts\play-4gb.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build diag -Scale 0.5
 ```
+
+## Part 10 validation suite
+
+The bundled runtime includes a reproducible Wine validation script with 14
+unit/bookkeeping checks mapped to the Part 10 areas plus crash diagnostics.
+It builds the Windows unit-test binaries and runs them with
+`--test-threads=1`:
+
+```sh
+cd victory-4gb
+VICTORY_WINE="$HOME/Documents/victory-4gb/target/wine-cx/bin/wine" \
+VICTORY_PREFIX="$HOME/Documents/victory-4gb/target/wineprefix-play" \
+tools/macos/validate-part10.sh
+```
+
+The script prints one `PASS`/`FAIL` line per check and exits non-zero if any
+check fails or if a filter matches 0 tests. Set `VICTORY_BUILD=0` to reuse
+existing test executables. These are deterministic API/translation/bookkeeping
+tests, **not a live D3D12/D3DMetal/Metal run**: no check creates a real GPU
+device or submits a Metal command buffer. WARP is unavailable in this Wine
+prefix, so WARP-assisted indirect tests early-return and compute dispatch is
+covered only by clamp shader compilation. The `tests/replay.rs` D3D12
+integration test is excluded because it still fails under Wine at its first
+shader compile (`E5017`). Current results and the GTA VI runtime outcome are
+in [Release status](RELEASE_STATUS.md).

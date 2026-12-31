@@ -875,16 +875,32 @@ impl Book {
                 return Err(Reason::Budget);
             }
         }
-        if space == Space::Gpu
+        if (space == Space::Gpu || unified)
             && let Some(f) = figures
         {
-            // The system's count for the card's own memory: ordinary work
-            // stays under the card's target, essential/pending under its
-            // budget itself.
-            let limit = if uses_reserve { f.budget } else { f.target() };
+            // The system's count for the card's own memory. On a dedicated
+            // card ordinary work stays under the target and essential/pending
+            // work under the budget itself. On unified memory host and GPU
+            // allocations draw from the same wired budget, so both are held
+            // to the target (never the raw maxWired budget), including
+            // essential work and peer reservations.
+            let limit = if unified {
+                f.target()
+            } else if uses_reserve {
+                f.budget
+            } else {
+                f.target()
+            };
+            let reserved = if unified {
+                self.reserved_host
+                    .checked_add(self.reserved_gpu)
+                    .ok_or(Reason::Overflow)?
+            } else {
+                self.reserved_gpu
+            };
             let total = f
                 .used
-                .checked_add(self.reserved_gpu)
+                .checked_add(reserved)
                 .and_then(|v| v.checked_add(bytes))
                 .ok_or(Reason::Overflow)?;
             if total > limit {
@@ -1995,6 +2011,132 @@ mod tests {
         );
         book.give(Space::Gpu, MIB);
         assert_eq!((book.reserved_gpu, book.reserved_host), (0, 0));
+    }
+
+    /// Unified memory: host shadow/copy allocations and GPU allocations
+    /// share the card target. Neither may pass maxWired minus the margin,
+    /// even when the policy class is essential, and pending reservations on
+    /// either side count against the other.
+    #[test]
+    fn unified_host_and_gpu_admission_share_card_target() {
+        let budget = 5 * GIB;
+        let figures = Figures {
+            budget,
+            system: budget,
+            used: budget / 2,
+        };
+        let target = figures.target();
+        let tight = Figures {
+            used: target - MIB + 1,
+            ..figures
+        };
+        let l = limits(64 * GIB, 64 * GIB);
+        let a = Accounted::default();
+        let mut book = Book::new();
+        assert_eq!(
+            book.try_take(
+                Space::Host,
+                Need::Essential,
+                MIB,
+                Pressure::Normal,
+                &a,
+                &l,
+                true,
+                Some(&tight)
+            ),
+            Err(Reason::CardBudget)
+        );
+        assert_eq!(
+            book.try_take(
+                Space::Gpu,
+                Need::Essential,
+                MIB,
+                Pressure::Normal,
+                &a,
+                &l,
+                true,
+                Some(&tight)
+            ),
+            Err(Reason::CardBudget),
+            "unified essential work is held to the target, not maxWired"
+        );
+        // Dedicated memory: host space is not gated by the card target.
+        assert_eq!(
+            book.try_take(
+                Space::Host,
+                Need::Essential,
+                MIB,
+                Pressure::Normal,
+                &a,
+                &l,
+                false,
+                Some(&tight)
+            ),
+            Ok(())
+        );
+        book.give(Space::Host, MIB);
+
+        let at_target = Figures {
+            used: target - MIB,
+            ..figures
+        };
+        // A host reservation blocks a GPU request that would pass the target.
+        assert_eq!(
+            book.try_take(
+                Space::Host,
+                Need::Essential,
+                MIB / 2,
+                Pressure::Normal,
+                &a,
+                &l,
+                true,
+                Some(&at_target)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            book.try_take(
+                Space::Gpu,
+                Need::Frequent,
+                MIB / 2 + 1,
+                Pressure::Normal,
+                &a,
+                &l,
+                true,
+                Some(&at_target)
+            ),
+            Err(Reason::CardBudget)
+        );
+        book.give(Space::Host, MIB / 2);
+        // And a GPU reservation blocks unified host essential work.
+        assert_eq!(
+            book.try_take(
+                Space::Gpu,
+                Need::Frequent,
+                MIB / 2,
+                Pressure::Normal,
+                &a,
+                &l,
+                true,
+                Some(&at_target)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            book.try_take(
+                Space::Host,
+                Need::Essential,
+                MIB / 2 + 1,
+                Pressure::Normal,
+                &a,
+                &l,
+                true,
+                Some(&at_target)
+            ),
+            Err(Reason::CardBudget)
+        );
+        book.give(Space::Gpu, MIB / 2);
+        assert_eq!((book.reserved_host, book.reserved_gpu), (0, 0));
     }
 
     /// Overflow-safe arithmetic and concurrent reservations: 16 threads

@@ -264,22 +264,45 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
 /// reports the crash first; the title still gets its own back.
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+thread_local! {
+    /// True while the title's unhandled filter is running on this thread.
+    /// If that filter faults (for example in dbghelp) the exception handler
+    /// calls us again; re-entry would recurse until the stack is gone.
+    static IN_TITLE_FILTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn enter_title_filter() -> bool {
+    IN_TITLE_FILTER.with(|active| !active.replace(true))
+}
+
+fn leave_title_filter() {
+    IN_TITLE_FILTER.with(|active| active.set(false));
+}
+
 pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     host::set_unhandled_exception_filter(report_unhandled);
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
 }
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
-    host::report_unhandled(info);
-    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
-        0 => 0, // EXCEPTION_CONTINUE_SEARCH
-        filter => {
-            type Filter = extern "system" fn(*const c_void) -> i32;
-            // SAFETY: the title registered this filter.
-            let filter: Filter = unsafe { std::mem::transmute(filter) };
-            filter(info)
-        }
+    if !enter_title_filter() {
+        return 0; // EXCEPTION_CONTINUE_SEARCH: a fault inside the filter itself
     }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host::report_unhandled(info);
+        match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+            0 => 0, // EXCEPTION_CONTINUE_SEARCH
+            filter => {
+                type Filter = extern "system" fn(*const c_void) -> i32;
+                // SAFETY: the title registered this filter.
+                let filter: Filter = unsafe { std::mem::transmute(filter) };
+                filter(info)
+            }
+        }
+    }))
+    .unwrap_or(0);
+    leave_title_filter();
+    result
 }
 
 /// See [`exit`]; only the current process is logged.
@@ -811,6 +834,15 @@ mod tests {
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
         assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
+    }
+
+    #[test]
+    fn unhandled_filter_is_not_reentered() {
+        assert!(enter_title_filter());
+        assert!(!enter_title_filter(), "a nested entry must be refused");
+        leave_title_filter();
+        assert!(enter_title_filter(), "the guard resets after the filter returns");
+        leave_title_filter();
     }
 
     /// No buffer: nothing written, the error says it was too small.
