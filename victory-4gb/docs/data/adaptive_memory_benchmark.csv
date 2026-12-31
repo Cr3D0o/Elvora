@@ -1,0 +1,10 @@
+metric,value,unit,notes
+accounting_call,21,ns,per accounting call
+admission_core,7,ns,per admission core check
+reserve_and_release,2.48,µs,real Part 6 reserve plus release
+fresh_window_allocation,743,µs,each of 16 fresh windows
+window_hit,0.036,µs,cached window hit
+critical_evicted_windows,14,of 16,fresh windows evicted under CRITICAL; 2 held windows kept
+critical_evicted_kib,57344,KiB,total evicted bytes in the CRITICAL benchmark
+rematerialised_windows,1,windows,4 MiB churn after eviction
+pooled_buffers_released,8,buffers,32 MiB released at once by one CRITICAL reclaim pass

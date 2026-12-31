@@ -1,0 +1,2 @@
+# Marker: this checkout is Dathinel/victory-4gb.
+# The launcher's 8 GB profile is tools/macos/sets/16gb.txt.

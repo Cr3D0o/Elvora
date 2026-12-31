@@ -202,9 +202,10 @@ extension AppModel {
 
     /// Starts the one deliberate recording run. The runtime book is only enabled for this plan.
     func recordVXManifest(_ game: Game) {
-        // VORTEX is retired as an Xbox launcher. Its legacy pipeline recording must not start the
-        // external VIctory/Wine process from Elvora; Xbox Play uses native ARCANE instead.
-        show("VORTEX is retired from Xbox Play. ARCANE is the Xbox launcher.", symbol: "xbox.logo")
+        // The legacy pipeline-recording action is disabled; normal Xbox Play starts the VORTEX
+        // runtime directly. Do not start the separate VIctory/Wine process from this panel.
+        show("Legacy VORTEX pipeline recording is disabled. Xbox Play starts the victory-4gb runtime directly.",
+             symbol: "xbox.logo")
     }
 
     /// Reads the manifest and exact warm result for the title's current cache. This is display
@@ -225,10 +226,10 @@ extension AppModel {
         return VXPrebuildStore().result(for: manifest)
     }
 
-    /// VORTEX is retired from Xbox Play; its legacy warm never starts an external VIctory process.
+    /// The legacy warm action is disabled; normal Xbox Play starts the VORTEX runtime directly.
     func warmVXSelection(_ game: Game) {
         _ = game
-        show("VORTEX is retired from Xbox Play. The legacy warm is not started; ARCANE is the Xbox launcher.",
+        show("Legacy VORTEX warm is disabled. Xbox Play starts the victory-4gb runtime directly.",
              symbol: "xbox.logo")
     }
 
@@ -236,10 +237,10 @@ extension AppModel {
         xboxVXWarmCancellation?.cancel()
     }
 
-    /// VORTEX is retired from Xbox Play; its legacy host prebuild never starts an external VIctory process.
+    /// The legacy host prebuild action is disabled; normal Xbox Play starts the VORTEX runtime directly.
     func prebuildVXSelection(_ game: Game) {
         _ = game
-        show("VORTEX is retired from Xbox Play. The legacy prebuild is not started; ARCANE is the Xbox launcher.",
+        show("Legacy VORTEX host prebuild is disabled. Xbox Play starts the victory-4gb runtime directly.",
              symbol: "xbox.logo")
     }
 

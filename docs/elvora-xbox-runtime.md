@@ -364,16 +364,17 @@ library instead of being skipped:
 - `GameLibrary.inspect` returns such a title as `Game.Executable.xbox` with a stable identifier
   derived from the image (base, entry, size), so the same dump in two folders is one game. It is
   never treated as a PS5 dump: the branch only runs when there is no `eboot.bin`.
-- `GameState.xbox` shows it with an Xbox mark in the grid. Play starts the custom built Rust
-  ARCANE session (`arcane xbox-start <title> --execute 1000000 --session --window`), streams its
-  status, shows the latest `PresentX` frame in a Metal window (older unconsumed frames may be
-  dropped), accepts `stop` on standard input (EOF also ends it) and cancels the child when Elvora
-  quits. The
-  stop path waits up to 15 seconds for the current slice's exact stop report before terminating the
-  child. The old VORTEX/VIctory external launch route is removed from Xbox Play; legacy warm and
-  prebuild actions also refuse to start the external process. `ConsoleEngine.forExecutable` maps
-  Xbox images to `.arcane`, while `.vx` survives only as the legacy performance-evidence identity.
-  The phone's game list shows the title as unavailable.
+- `GameState.xbox` shows it with an Xbox mark in the grid. Xbox Play starts the VORTEX path using
+  the in-repository `victory-4gb` runtime as a separate Wine/D3DMetal process (or an existing
+  configured checkout; see [GTA VI on 4 GB cards](gta6-4gb-runtime.md)). The native Rust ARCANE
+  session (`arcane xbox-start <title> --execute 1000000 --session --window`) remains the early
+  native launch path: it streams status, shows the latest `PresentX` frame in a Metal window
+  (older unconsumed frames may be dropped), accepts `stop` on standard input (EOF also ends it)
+  and cancels the child when Elvora quits. The stop path waits up to 15 seconds for the current
+  slice's exact stop report before terminating the child. Legacy VORTEX warm, prebuild and
+  pipeline-recording actions remain disabled and do not start the runtime. `ConsoleEngine.forExecutable`
+  maps Xbox images to `.arcane`, while `.vx` survives only as the legacy performance-evidence
+  identity. The phone's game list shows the title as unavailable.
 
 Elvora has an explicit native launch exception for this path:
 `ArcanePlay.allowsNativeLaunchWithoutFullCompatibility` is true, and

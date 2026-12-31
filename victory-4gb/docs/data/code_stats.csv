@@ -1,0 +1,12 @@
+area,rust_files,rust_lines,test_attributes
+crates/victory-core,4,456,13
+crates/victory-formats,6,5457,46
+crates/victory-game,2,243,3
+crates/victory-gpu,102,120105,601
+crates/victory-hle,36,23978,157
+crates/victory-loader,21,8494,74
+crates/victory-pe,4,1635,36
+crates/victory-pipeline,2,259,7
+crates/victory-shader,44,52048,323
+apps/victory,10,3622,15
+xtask,2,412,6

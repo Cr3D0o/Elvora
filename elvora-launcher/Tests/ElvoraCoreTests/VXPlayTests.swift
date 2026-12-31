@@ -390,8 +390,8 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(plan.source, game)
     }
 
-    /// Elvora no longer carries a runtime checkout inside the repository: without the user's
-    /// checkout or VICTORY_ROOT, planning fails instead of finding a bundled fallback.
+    /// An explicitly named absent checkout is refused: planning does not silently fall back
+    /// to the bundled or home checkout when the caller names one.
     func testNoBundledRuntimeFallbackIsAssumed() throws {
         let absent = root.appendingPathComponent("no-checkout", isDirectory: true)
         try manager.createDirectory(at: absent, withIntermediateDirectories: true)
@@ -403,6 +403,73 @@ final class VXPlayTests: XCTestCase {
                                              externalCheckout: absent)) { error in
             XCTAssertTrue(error.localizedDescription.contains("VIctory runtime is not set up"), error.localizedDescription)
         }
+    }
+
+    private func makeCheckoutScript(at root: URL, built: Bool = true) throws {
+        let script = root.appendingPathComponent("tools/macos/victory.sh")
+        try manager.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\nexit 0\n".write(to: script, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        if built {
+            let executable = root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
+            try manager.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("MZ".utf8).write(to: executable)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        }
+    }
+
+    func testBundledCheckoutBeatsLegacyHomeAndExplicitBeatsBundled() throws {
+        let bundled = root.appendingPathComponent("bundled/victory-4gb", isDirectory: true)
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let fork = home.appendingPathComponent("Documents/victory-4gb", isDirectory: true)
+        try makeCheckoutScript(at: bundled)
+        try makeCheckoutScript(at: fork)
+        let missing = root.appendingPathComponent("missing/victory-4gb", isDirectory: true)
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: home, candidates: [missing, bundled], fileManager: manager).path,
+            bundled.path
+        )
+        let explicit = root.appendingPathComponent("explicit", isDirectory: true)
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(externalCheckout: explicit, home: home,
+                                       candidates: [bundled], fileManager: manager).path,
+            explicit.path
+        )
+        let sourceOnly = root.appendingPathComponent("source-only/victory-4gb", isDirectory: true)
+        try makeCheckoutScript(at: sourceOnly, built: false)
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: home, candidates: [sourceOnly, bundled], fileManager: manager).path,
+            bundled.path
+        )
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: home, candidates: [sourceOnly], fileManager: manager).path,
+            fork.path,
+            "a source-only bundled tree must not shadow a built home checkout"
+        )
+        let emptyHome = root.appendingPathComponent("empty-home", isDirectory: true)
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: emptyHome, candidates: [sourceOnly], fileManager: manager).path,
+            sourceOnly.path,
+            "with no built checkout, readiness still sees the bundled tree"
+        )
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: home, candidates: [], fileManager: manager).path,
+            fork.path
+        )
+        let legacyHome = root.appendingPathComponent("legacy-home", isDirectory: true)
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: legacyHome, candidates: [], fileManager: manager).path,
+            legacyHome.appendingPathComponent("Documents/VIctory-macOS", isDirectory: true).path
+        )
+        let broken = root.appendingPathComponent("broken/victory-4gb", isDirectory: true)
+        let brokenScript = broken.appendingPathComponent("tools/macos/victory.sh")
+        try manager.createDirectory(at: brokenScript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\n".write(to: brokenScript, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: brokenScript.path)
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: home, candidates: [broken], fileManager: manager).path,
+            fork.path
+        )
     }
 
     func testVICTORYROOTSelectsTheOwnedRuntimeInsteadOfTheExternalCheckout() throws {

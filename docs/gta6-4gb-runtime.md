@@ -1,0 +1,119 @@
+# GTA VI on 4 GB cards — the in-repository `victory-4gb` runtime
+
+Elvora carries the 4 GB VIctory runtime in this repository at
+[`victory-4gb/`](../victory-4gb/). The former `Cr3D0o/victory-4gb` fork is
+historical; the canonical home for the runtime source and its guideline is
+`Cr3D0o/Elvora`. The subtree was imported from commit `6660742` (the Part 9
+working tree) with its own `LICENSE`, docs, scripts and `tools/macos/` switch
+sets. No game data, executables, Wine prefixes, build output or user data are
+included.
+
+`victory-4gb` is a separate **GPL-3.0-or-later** work. Its `LICENSE` stays in
+the subtree and it runs as its own process, outside Elvora's Swift process; the
+Elvora Source-Available Licence does not replace the subtree's GPL licence.
+The proprietary GTA VI executable is never modified or reproduced.
+
+## Two routes to GTA VI on a 4 GB card
+
+### 1. Windows x64 with a 4 GB AMD/NVIDIA card (Dathi v17)
+
+Requirements: Windows 11 x64, AVX2 CPU, Visual Studio C++ build tools, Windows
+SDK, Rust via rustup, and a Direct3D 12 GPU with Shader Model 6.6 mesh shaders.
+The pinned toolchain is Rust 1.98.1; omit `RUSTFLAGS` for a generic build.
+
+```powershell
+cd victory-4gb
+$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'   # used on the Ryzen test machine
+cargo build --release --locked -p victory
+$Game = 'D:\Games\MyDump\game_scarlett_master.exe'
+.\scripts\play-4gb.ps1 -Exe $Game -Quality dathi -Show
+.\scripts\play-4gb.ps1 -Exe $Game -Quality dathi
+```
+
+`Launch-4GB.cmd` opens the launcher window for the same script. The **dathi**
+profile targets 1280 × 720 output with 640 × 360 internal rendering, a 640 MiB
+card buffer cap and 600 MiB texture admission.
+
+Measured on an RTX 3050 Laptop 4 GB: **10.92 FPS** over 1,743 route frames
+and **16.02 FPS** over 4,042 stationary boat frames; only 86 of those 4,042
+stationary frames finished in 50 ms or less. The capture run measured 12.11
+FPS route and 14.95 FPS stationary. **The 20 FPS sustained target is not
+reached.** See [the runtime performance log](../victory-4gb/docs/PERFORMANCE.md)
+for the measured windows and limits.
+
+### 2. Apple silicon through Elvora's Xbox Play (VORTEX)
+
+Elvora's `XboxVXPlay.swift` starts an Xbox title through the VORTEX path, which
+runs `victory-4gb/tools/macos/victory.sh` as a separate Wine process under
+Apple's D3DMetal (or VIctory's own D3D12-on-Metal host when installed). The
+launcher gives back its own caches and allocator pages before and during the
+run (`MemoryRelief`), confirms the one local player on the account picker, and
+passes `VICTORY_SWAP_OUT=1` on the 8 GB ladder.
+
+- On an 8 GB Mac the default switch set is `16gb`
+  (`victory-4gb/tools/macos/sets/16gb.txt`); the
+  `victory-4gb/tools/macos/sets/dathi4gb.txt` marker tells the launcher this
+  checkout owns its Dathi tuning, so checkout mode is left in place unless
+  another mode is requested.
+- Requirements outside this source tree: a CrossOver Wine build at
+  `target/wine-cx/bin/wine` (or the cached Wine), `D3DMetal.framework`, a Wine
+  prefix, and a local `setup.sh` / Wine setup when available. The subtree has
+  no prebuilt Wine, D3DMetal, prefix or game files; Elvora's readiness check
+  reports missing pieces. Set `VICTORY_ROOT` to use an existing configured
+  checkout.
+- The runtime script builds `victory.exe` with Cargo on first launch unless a
+  verified `VXRuntimeManager` build record sets `VICTORY_SKIP_BUILD`.
+
+**Part 9 measured status on this 8 GB M3 (Wine/D3DMetal):** the direct launch
+reached world-load frame 3415 at 02:39:58 with **0 E5017/E5005** and **0
+indirect drops**; two indirect pipeline waits were 1531/1539 ms with
+`made=true`. It then logged Metal 4 `Insufficient Memory` at 02:40:05 at about
+5.3 GB card use against the measured `maxWired` of 5461 MiB (5,726,633,984 B)
+and was killed at the 420 s timeout. It is **not playable on this 8 GB Mac
+yet**; Part 9 is not acceptance-complete. Part 9 Wine suites: 190 passed, 14
+ignored, 0 failed. Full evidence and the failed experimental switches are in
+[the runtime release status](../victory-4gb/docs/RELEASE_STATUS.md).
+
+## Checkout lookup order
+
+The Swift `VXPlay` resolver chooses the checkout it passes to the Rust
+`vortex` backend in this order:
+
+1. An explicit `externalCheckout` passed by the caller.
+2. A runnable `victory-4gb/` checkout in this repository, found by walking
+   the launcher source, executable, app-resource and current-directory
+   ancestors for `victory-4gb/tools/macos/victory.sh`. Runnable means the
+   script is executable **and** `target/x86_64-pc-windows-gnullvm/release/victory.exe`
+   exists; the source-only subtree must not shadow a configured checkout.
+3. A runnable `~/Documents/victory-4gb`, then a runnable
+   `~/Documents/VIctory-macOS` checkout.
+4. If no checkout is built, the first bundled tree with an executable
+   `victory.sh` is returned so readiness can name what is missing, then
+   `~/Documents/victory-4gb`, then the legacy path.
+
+Inside the Rust backend, a caller's explicit script path is used first, then
+`VICTORY_ROOT` / `ELVORA_VICTORY_ROOT`, then an `ELVORA_VICTORY_SCRIPT` path,
+then the checkout from the Swift resolver. Each environment path is checked
+first and falls through only when its runtime script is not executable.
+
+Development builds and a source clone find the in-repository tree directly
+once it has a built runtime, or report its missing prerequisites when no
+built checkout exists. A packaged `Elvora.app` does not include Wine,
+D3DMetal, a configured prefix or the runtime source; set `VICTORY_ROOT` to an
+existing configured checkout for the VORTEX route.
+
+## Build, setup and more documentation
+
+- [Bundled runtime README](../victory-4gb/README.md) — quick start, profiles,
+  live monitor and architecture links.
+- [Runtime release status](../victory-4gb/docs/RELEASE_STATUS.md) — Part 8
+  release evidence and Part 9 limits.
+- [Runtime performance](../victory-4gb/docs/PERFORMANCE.md) — Dathi v17 and
+  Parts 3–9 measurements.
+- [macOS switch sets](../victory-4gb/tools/macos/sets) — `16gb.txt`,
+  `dathi4gb.txt` and other profiles.
+- [Windows 4 GB launcher](../victory-4gb/scripts/play-4gb.ps1) and
+  [Launch-4GB.cmd](../victory-4gb/Launch-4GB.cmd).
+
+Build products stay under `victory-4gb/target/` (ignored). Do not commit game
+files, dumps, screenshots, captures, Wine prefixes or saves.

@@ -1,0 +1,22 @@
+dataset,build,date,scene,frames,seconds,fps,lowest_interval_fps,interval_min_fps,interval_max_fps,intervals_above_14,intervals_total,frames_within_50ms,notes
+Dathi v17,Dathi Build v17,2026-12-14,Route,1743,159.62,10.92,5.95,5.95,16.13,4,30,109,"Release build, no diagnostics, RTX 3050 Laptop 4 GB; first 30 intervals"
+Dathi v17,Dathi Build v17,2026-12-14,Stationary boat,4042,252.24,16.02,14.84,14.84,16.77,49,49,86,Release build; next 49 intervals; 62.4 ms/frame mean; prep 49.4 ms; readback 12.3 ms; queue occupancy 95.6%
+Dathi v17,Dathi Build v17,2026-12-14,Route (capture),1908,157.51,12.11,,,,,,,Diagnostics and captures enabled; different cache state from release run
+Monitor v16,v13 profiling/AB,2026-12-14,Route,1789,158.28,11.3,,,,,,71,"Profiling and A/B changes; 1280x720 output, 640x360 internal"
+Monitor v16,v13 profiling/AB,2026-12-14,Stationary boat,3951,253.54,15.58,,,,,,19,Profiling and A/B changes
+Monitor v16,v14 release,2026-12-14,Route,1715,159.54,10.75,,,,,,68,Release without captures
+Monitor v16,v14 release,2026-12-14,Stationary boat,3897,252.96,15.41,,,,,,36,"Release without captures; prep 50.9 ms, copies 15.7 ms, textures 4.3 ms, queue busy 91.8%"
+December route,c4a0f0b baseline,2026-12-14,Route,1605,161.65,9.93,3.07,,,2,30,,Diagnostics build; GPU fills off
+December route,c4a0f0b + GPU fills,2026-12-14,Route,1868,156.91,11.91,6.93,,,4,30,,Diagnostics build; GPU fills on
+December route,aa03d6a + GPU fills,2026-12-14,Route,1906,157.38,12.11,5.74,,,8,30,,Diagnostics build; GPU fills on
+December route,aa03d6a + fills + queue hints,2026-12-14,Route,1856,159.04,11.67,4.77,,,8,30,,Diagnostics build; texture queue hints
+December boat,aa03d6a + GPU fills,2026-12-14,Boat (next 14),,72.11,15.46,14.46,,,14,14,,Without queue hints; combined 44-interval average 13.16 FPS
+December boat,aa03d6a + fills + queue hints,2026-12-14,Boat (next 14),,72.73,15.84,14.93,,,14,14,,With queue hints; combined 44-interval average 12.98 FPS
+Dathi v9,2a69da3,2026-12-14,Route,1813,157.88,11.48,6.06,,,6,30,,"First 30 reports, medium settings"
+Dathi v9,2a69da3,2026-12-14,Stationary boat,2357,155.2,15.19,13.78,,,29,30,,Next 30 reports
+Dathi v9,2a69da3,2026-12-14,Both windows,4170,313.08,13.32,6.06,,,35,60,,Combined windows
+Dathi v17,Dathi Build v17,2026-12-14,"Stationary boat (capture, next 10)",774,51.78,14.95,,,,,,,Diagnostics and captures enabled; next ten intervals; different cache state
+Dathi v9 A/B,2a69da3,2026-12-14,Stationary boat (A/B control),,,15.21,,,,,,,Six complete stationary cycles excluding first second; rounded phase-time weighted estimate
+Dathi v9 A/B,2a69da3,2026-12-14,Stationary boat (A/B first switch),,,15.23,,,,,,,VICTORY_RELAY_EACH; six cycles; estimate
+Dathi v9 A/B,2a69da3,2026-12-14,Stationary boat (A/B second switch),,,15.17,,,,,,,VICTORY_HEAP_SYNC_ON_WAIT; six cycles; estimate
+Dathi v9 A/B,2a69da3,2026-12-14,Stationary boat (A/B both switches),,,15.37,,,,,,,Both switches; beat control in 3 of 6 cycles; no demonstrated sustained speedup

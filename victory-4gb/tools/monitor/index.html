@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="es"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>VIctory 4 GB · Dathi Monitor v19 · Telemetría</title>
+<link rel="stylesheet" href="style.css">
+<script src="parser.js" defer></script>
+<script src="dashboard.js" defer></script>
+</head><body>
+<header><div class="wrap bar">
+  <h1><span class="sig">VI</span>ctory <span class="tag">4 GB</span></h1>
+  <span class="signature"><svg viewBox="0 0 32 30" aria-hidden="true"><path d="M3 27 10 3h11c17 0 11 24-6 24H9l2-6h5C25 21 27 9 20 9h-6L9 27Z" fill="currentColor"/></svg>Dathi <b>Monitor v19</b></span><span class="space"></span>
+  <span id="state" role="status">Sin registro</span><time id="when">—</time>
+</div></header>
+<main class="wrap">
+<nav aria-label="Registros">
+  <button id="live" class="accent">Seguir registro</button>
+  <label class="button">Abrir archivo<input type="file" id="open" accept=".log,.txt"></label>
+  <button id="resume" hidden>Volver al directo</button>
+  <button id="pin">Fijar referencia</button>
+  <label class="button">Comparar archivo<input type="file" id="compare" accept=".log,.txt"></label>
+  <button id="export">CSV</button>
+  <button id="shot">Captura PNG</button>
+  <select id="preset" aria-label="Ejemplos medidos">
+    <option value="" disabled>Registro propio</option>
+      <option value="dathi" selected>Lancha v17 · 252 s</option>
+      <option value="crossing">Recorrido v17 · 160 s</option>
+    <option value="latest">Lancha v14 · 253 s</option>
+    <option value="pair">Comparación v8</option>
+    <option value="route">Recorrido v9 vs. v8</option>
+    <option value="boat">Bote v9 · 155 s</option>
+    <option value="full">Sesión v9 · 313 s</option>
+  </select>
+  <span class="space"></span>
+  <label>Meta <input id="target" type="number" min="1" max="240" step="1" value="20"> FPS</label>
+</nav>
+<p id="message" role="status"></p>
+<div class="band"><strong id="series">Esperando datos</strong><label class="scene">Escena <input id="scene" placeholder="Anotar escena y ajustes" maxlength="48"></label><span id="window"></span></div>
+<section id="tiles" class="tiles" aria-label="Lecturas más recientes"></section>
+<div class="analysis">
+<section class="chart">
+  <div class="bar"><h2>Ritmo de presentación</h2><select id="metric" aria-label="Métrica de la gráfica"></select></div>
+  <div class="legend"><span id="currentKey">Actual</span><span id="baseKey">Referencia</span><span id="goalKey"></span></div>
+  <svg id="trend" viewBox="0 0 1050 222" role="img" aria-label="Últimas 60 muestras, de izquierda a derecha"></svg>
+  <div id="focus"></div>
+  <input type="range" id="cursor" aria-label="Seleccionar muestra del historial" min="0" max="0" value="0" disabled>
+  <div class="bar"><span id="average"></span><button id="latest">Ver la última</button></div>
+</section>
+<section class="cost">
+  <div class="bar"><h2>Tiempo por tarea</h2><small id="costTime"></small></div>
+  <div id="costBars"></div>
+  <p id="reading"></p>
+</section>
+</div>
+<section class="stability">
+  <div class="bar"><h2>Estabilidad por intervalo</h2><span id="spanInfo"></span><div id="bands"></div><button id="worst">Ver mayor demora</button></div>
+  <div id="heat" aria-label="Elegir intervalo por duración media de cuadro"></div>
+  <div id="stats"></div>
+  <div id="spacing" hidden></div>
+  <div id="commandStrip" hidden></div>
+  <p id="contrast"></p>
+</section>
+<div class="split">
+  <section><div class="bar"><h2>Motor · muestra seleccionada</h2><button id="clear">Quitar referencia</button></div>
+  <div class="scroller"><table><thead><tr><th>Medición</th><th>Actual</th><th>Ref.</th><th>Cambio</th></tr></thead><tbody id="details"></tbody></table></div></section>
+  <aside>
+  <section><h2>Tarjeta NVIDIA <small id="nvTime"></small></h2><div id="sensors"></div></section>
+  <section><h2>Cómo leer los datos</h2>
+  <p>Las llamadas por cuadro cuentan lo grabado en las listas de Direct3D. Una llamada indirecta puede lanzar varios trabajos o ninguno. El porcentaje de grabación usa las llamadas grabadas y omitidas que el motor contabilizó en el mismo intervalo.</p>
+  <p>Las omisiones por perfil incluyen las exclusiones configuradas y las etapas de trazado de rayos desactivadas. El porcentaje se calcula sobre los motivos registrados durante el intervalo. Incluye dibujos y cómputo, con posibles solapamientos con la cifra de indirectos. Otras omisiones pueden requerir revisar el registro.</p>
+  <p>El límite de texturas controla las copias nuevas. Una pasada sin espacio aún puede actualizar las que ya existen. La cola cuenta descriptores pendientes de revisión. Varios pueden apuntar a una misma textura.</p>
+  <p>Los tiempos de comandos requieren el perfilador de GPU y pueden incluir trabajo entre marcas. El perfilador también puede reducir los FPS. Los contadores de memoria y grupos pertenecen a la última lectura breve del resumen.</p>
+  <p>Seleccione un intervalo para revisar sus tiempos y guardar una captura. El p90 de la banda se calcula sobre medias. Si el motor mide cuadros individuales, la fila inferior indica su p90 y máximo en la selección. El umbral de 50 ms equivale a 20 FPS y se mantiene fijo al mover la meta.</p>
+  <p>La marca de cada barra indica el tiempo disponible por cuadro. Las copias y las texturas forman parte de la preparación. La escena es una anotación manual. Los sensores históricos solo aparecen si hay una lectura cercana.</p>
+  <p>El título y el pulso de diagnóstico se actualizan aproximadamente cada segundo. La gráfica usa los resúmenes del motor, normalmente cada cinco segundos.</p>
+  <p>Los FPS del intervalo se calculan con los cuadros y el tiempo transcurrido. Si faltan, se indica la última tasa comunicada. La referencia se alinea por el final de ambas series. Compare la misma escena y configuración.</p>
+  <p>La ocupación de la cola estima si hay trabajo enviado. El uso de NVIDIA incluye todas las aplicaciones y muestra la hora de lectura. Las capturas PNG usan el sensor más cercano dentro de ±2,5 segundos de la muestra seleccionada. Los tiempos de los hilos se solapan y no deben sumarse.</p>
+  <p>El cambio es la lectura actual menos la referencia. Entre paréntesis aparece el cambio relativo cuando la referencia es mayor que cero. El color verde señala una mejora de esa métrica.</p>
+  <p>Use <code>Watch-VIctory.ps1 -Log ruta</code> para seguir un archivo con sensores. Sin servidor ni envío de registros. Cierre el lector con Ctrl+C.</p></section>
+  </aside>
+</div>
+<footer>VIctory 4 GB · Dathi Monitor v19 · Los guiones indican datos sin medir. Se conservan hasta 180 resúmenes por archivo. Los ejemplos son mediciones del 14 dic 2026.</footer>
+</main></body></html>

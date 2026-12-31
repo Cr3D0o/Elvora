@@ -1,9 +1,10 @@
 import Foundation
 
-/// The VORTEX Xbox play path for an Xbox title: the user's VIctory checkout, started
-/// through its own `tools/macos/victory.sh` under CrossOver Wine and Apple's D3DMetal (or
-/// VIctory's own D3D12-on-Metal host when that Wine has it installed). The title still runs on
-/// VIctory's GPL runtime and Metal; no VIctory code is linked into the Elvora process or app.
+/// The VORTEX Xbox play path for an Xbox title: the bundled victory-4gb runtime (or an
+/// explicit/user checkout), started through its own `tools/macos/victory.sh` under CrossOver
+/// Wine and Apple's D3DMetal (or VIctory's own D3D12-on-Metal host when that Wine has it
+/// installed). The title still runs on VIctory's GPL runtime and Metal; no VIctory code is
+/// linked into the Elvora process or app.
 /// A verified `VXRuntimeManager` build record lets the script skip Cargo on later launches.
 ///
 /// The launcher owns the lifecycle around the script: one run at a time, a unique log and quit
@@ -13,16 +14,95 @@ public enum VXPlay {
     /// The environment switch a verified `VXRuntimeManager` record sets so the runtime script
     /// skips its own Cargo build. This is still a separate GPL runtime process under Wine.
     public static let runtimeSkipBuildKey = "VICTORY_SKIP_BUILD"
-    /// The checkout the launcher drives: the installed Dathinel victory-4gb build when its
-    /// runtime script is there, else the older `~/Documents/VIctory-macOS` checkout.
-    /// `VICTORY_ROOT` overrides both. Elvora does not bundle a runtime.
+    /// The checkout the launcher drives: an explicit `externalCheckout`; else a built
+    /// bundled `victory-4gb` subtree in this repository or app resources; else a built
+    /// `~/Documents/victory-4gb`; else the older built `~/Documents/VIctory-macOS` checkout.
+    /// When no checkout is built, the bundled script-only tree is still returned so readiness
+    /// can name what is missing. `VICTORY_ROOT` / `ELVORA_VICTORY_ROOT` still wins inside the
+    /// Rust backend.
     public static var userCheckout: URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        defaultUserCheckout(fileManager: .default)
+    }
+
+    /// Resolves a checkout without reading the real repository or user home: explicit
+    /// checkout first, then the first runnable bundled candidate (executable runtime script
+    /// and built `victory.exe`), then runnable home checkouts. If none is built, the first
+    /// bundled script-only candidate is returned for the readiness report, then the home
+    /// checkouts.
+    static func resolvedUserCheckout(externalCheckout: URL? = nil,
+                                     home: URL,
+                                     candidates: [URL],
+                                     fileManager: FileManager = .default) -> URL {
+        if let externalCheckout {
+            return externalCheckout
+        }
         let fork = home.appendingPathComponent("Documents/victory-4gb", isDirectory: true)
-        if FileManager.default.isExecutableFile(atPath: fork.appendingPathComponent("tools/macos/victory.sh").path) {
+        let legacy = home.appendingPathComponent("Documents/VIctory-macOS", isDirectory: true)
+        let homeCheckouts = [fork, legacy]
+        if let runnable = candidates.first(where: { isRunnable($0, fileManager: fileManager) }) {
+            return runnable
+        }
+        if let runnable = homeCheckouts.first(where: { isRunnable($0, fileManager: fileManager) }) {
+            return runnable
+        }
+        if let bundled = candidates.first(where: { hasRuntimeScript($0, fileManager: fileManager) }) {
+            return bundled
+        }
+        if hasRuntimeScript(fork, fileManager: fileManager) {
             return fork
         }
-        return home.appendingPathComponent("Documents/VIctory-macOS", isDirectory: true)
+        return legacy
+    }
+
+    private static func hasRuntimeScript(_ root: URL, fileManager: FileManager) -> Bool {
+        fileManager.isExecutableFile(atPath: root.appendingPathComponent("tools/macos/victory.sh").path)
+    }
+
+    /// The Windows runtime `victory.sh` builds and readiness checks. A source-only checkout
+    /// without it cannot pass Play, so a working configured checkout must win over it.
+    private static func isRunnable(_ root: URL, fileManager: FileManager) -> Bool {
+        hasRuntimeScript(root, fileManager: fileManager)
+            && fileManager.isExecutableFile(atPath: root.appendingPathComponent(
+                "target/x86_64-pc-windows-gnullvm/release/victory.exe").path)
+    }
+
+    private static func addCheckoutCandidates(from start: URL, depth: Int, into candidates: inout [URL]) {
+        var current = start.standardizedFileURL
+        var seen = Set(candidates.map { $0.standardizedFileURL.path })
+        for _ in 0..<depth {
+            for relative in ["victory-4gb", "Resources/victory-4gb"] {
+                let candidate = current.appendingPathComponent(relative, isDirectory: true).standardizedFileURL
+                if seen.insert(candidate.path).inserted {
+                    candidates.append(candidate)
+                }
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path || parent.path.isEmpty { break }
+            current = parent
+        }
+    }
+
+    private static func bundledUserCheckoutCandidates(fileManager: FileManager) -> [URL] {
+        var candidates: [URL] = []
+        if let resources = Bundle.main.resourceURL {
+            let candidate = resources.appendingPathComponent("victory-4gb", isDirectory: true).standardizedFileURL
+            if !candidates.contains(candidate) { candidates.append(candidate) }
+        }
+        addCheckoutCandidates(from: Bundle.main.bundleURL, depth: 3, into: &candidates)
+        if let executable = Bundle.main.executableURL {
+            addCheckoutCandidates(from: executable.deletingLastPathComponent(), depth: 5, into: &candidates)
+        }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        addCheckoutCandidates(from: source, depth: 5, into: &candidates)
+        let working = URL(fileURLWithPath: fileManager.currentDirectoryPath, isDirectory: true)
+        addCheckoutCandidates(from: working, depth: 5, into: &candidates)
+        return candidates
+    }
+
+    static func defaultUserCheckout(fileManager: FileManager = .default) -> URL {
+        resolvedUserCheckout(home: fileManager.homeDirectoryForCurrentUser,
+                             candidates: bundledUserCheckoutCandidates(fileManager: fileManager),
+                             fileManager: fileManager)
     }
 
     public static let supportedProfiles = ["16gb", "24gb", "m1max", "m5pro", "m5air-16gb", "fps30", "zerocopy"]
@@ -452,7 +532,10 @@ public enum VXPlay {
             "physicalMemory": NSNumber(value: memory),
             "home": home.path,
             "driverCacheURL": driverCacheURL?.path ?? NSNull(),
-            "externalCheckout": (externalCheckout ?? userCheckout).path,
+            "externalCheckout": (externalCheckout ?? resolvedUserCheckout(
+                home: home,
+                candidates: bundledUserCheckoutCandidates(fileManager: fileManager),
+                fileManager: fileManager)).path,
         ]
         guard let raw = try? RustBackend.jsonCommand("vx-readiness", payload: payload),
               let object = raw as? [String: Any],
@@ -479,9 +562,12 @@ public enum VXPlay {
     public static func setupScript(environment: [String: String] = ProcessInfo.processInfo.environment,
                                    fileManager: FileManager = .default) -> URL? {
         let home = fileManager.homeDirectoryForCurrentUser
+        let checkout = resolvedUserCheckout(home: home,
+                                            candidates: bundledUserCheckoutCandidates(fileManager: fileManager),
+                                            fileManager: fileManager)
         guard let raw = try? RustBackend.jsonCommand("vx-setup-script", payload: [
             "environment": environment,
-            "externalCheckout": userCheckout.path,
+            "externalCheckout": checkout.path,
             "home": home.path,
         ]),
         let object = raw as? [String: Any],
@@ -517,7 +603,10 @@ public enum VXPlay {
                             externalCheckout: URL? = nil) throws -> Plan {
         let manager = fileManager
         let home = home ?? manager.homeDirectoryForCurrentUser
-        let externalCheckout = externalCheckout ?? userCheckout
+        let externalCheckout = externalCheckout ?? resolvedUserCheckout(
+            home: home,
+            candidates: bundledUserCheckoutCandidates(fileManager: manager),
+            fileManager: manager)
         let plannedLog = log ?? home
             .appendingPathComponent("Library/Logs/Elvora/Victory/run-\(UUID().uuidString).log")
         let plannedQuit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")

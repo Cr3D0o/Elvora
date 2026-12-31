@@ -1,0 +1,6 @@
+policy,parts,max_lists,max_commands,max_est_kib,total_commit_us,total_wait_us,wall_us,commit_per_part_us
+Original static (16/4096),2,16,1600,100.0,5.9,456.7,510,2.95
+Adaptive NORMAL,2,16,1600,100.0,6.4,449.5,483,3.2
+Adaptive ELEVATED,4,8,800,50.0,6.0,469.6,499,1.5
+Adaptive HIGH,8,4,400,25.0,13.1,627.1,695,1.64
+Adaptive CRITICAL,32,1,100,6.2,32.6,3095.8,3223,1.02

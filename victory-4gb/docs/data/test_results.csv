@@ -1,0 +1,14 @@
+suite,scope,passed,failed,ignored,notes
+sync::tests,Part 8,20,0,0,Deterministic tracker tests: lifecycle, cross-queue dependencies, fence signal/wait, duplicates, failed submission, unsignaled fence, cycle, queue/timeout including fence-waiter hard timeout, resources, split order, device failure, shutdown, diagnostics and overhead
+fence::tests,Part 8,3,0,0,Virtual fence monotonic signal, bounded null-event wait and failed-fence event/signal rejection
+queue::tests,Part 8,5,0,0,Queue helpers and sync registration
+queue::behind::tests,Part 8,4,0,0,Async lane waits, signals and failed/stalled queue gating
+submit::tests,Part 7-8,21,0,1,20 planner/policy unit tests + 1 device test; 1 ignored benchmark measure_submission_splitting
+host::submit_tests,Part 7-8,7,0,0,Existing submission tests
+host::late_tests,Part 7-8,4,0,0,Late submission path
+host::relay_tests,Part 7-8,4,0,0,Relay path
+host::tests (descriptor skipped),Part 7-8,13,0,0,Host suites excluding unrelated descriptor tests
+mem::tests,Part 7-8,16,0,1,16 passed; 1 ignored benchmark measure_adaptive_memory
+indirect::tests::host_*,Part 7-8,9,0,1,9 passed; 1 pre-existing ignored host_list_budget_starts_empty_at_each_submission
+list::tests,Part 7-8,2,0,0,Command list helpers
+shadow::,Part 7-8,55,0,2,55 passed with --test-threads=1 (shared global memory counters flake in parallel); 2 ignored: runs_of_equal_pages and measure_shadow_memory benchmark

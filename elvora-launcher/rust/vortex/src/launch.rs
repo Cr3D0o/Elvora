@@ -57,21 +57,98 @@ fn home_directory(request_home: Option<&str>) -> PathBuf {
 }
 
 fn user_checkout(external_checkout: Option<&str>) -> PathBuf {
-    external_checkout
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_user_checkout)
+    if let Some(explicit) = external_checkout.filter(|value| !value.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    default_user_checkout()
 }
 
-/// The installed Dathinel victory-4gb build when its runtime script is there, else the older
-/// `~/Documents/VIctory-macOS` checkout. `external_checkout` / `VICTORY_ROOT` wins over both.
-fn default_user_checkout() -> PathBuf {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+fn has_runtime_script(root: &Path) -> bool {
+    is_executable(&root.join("tools/macos/victory.sh"))
+}
+
+fn has_built_runtime(root: &Path) -> bool {
+    is_executable(&root.join("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+}
+
+fn is_runnable_checkout(root: &Path) -> bool {
+    has_runtime_script(root) && has_built_runtime(root)
+}
+
+/// Resolution order for tests and callers: explicit checkout, a runnable bundled
+/// `victory-4gb` subtree, runnable home checkouts, then the bundled script-only tree for
+/// readiness, then script-only home checkouts. The source-only subtree must not shadow a
+/// configured checkout that can actually pass Play.
+fn resolve_checkout(external_checkout: Option<&str>, bundled: Option<&Path>, home: &Path) -> PathBuf {
+    if let Some(explicit) = external_checkout.filter(|value| !value.is_empty()) {
+        return PathBuf::from(explicit);
+    }
     let fork = home.join("Documents/victory-4gb");
-    if fork.join("tools/macos/victory.sh").is_file() {
+    let legacy = home.join("Documents/VIctory-macOS");
+    if let Some(bundled) = bundled.filter(|root| is_runnable_checkout(root)) {
+        return bundled.to_path_buf();
+    }
+    if is_runnable_checkout(&fork) {
         return fork;
     }
-    home.join("Documents/VIctory-macOS")
+    if is_runnable_checkout(&legacy) {
+        return legacy;
+    }
+    if let Some(bundled) = bundled.filter(|root| has_runtime_script(root)) {
+        return bundled.to_path_buf();
+    }
+    if has_runtime_script(&fork) {
+        return fork;
+    }
+    legacy
+}
+
+/// Finds a bundled `victory-4gb` checkout by walking ancestors of `start` (bounded).
+fn checkout_near(start: &Path, depth: usize) -> Option<PathBuf> {
+    let mut current = start.to_path_buf();
+    for _ in 0..depth {
+        for relative in ["victory-4gb", "Resources/victory-4gb"] {
+            let candidate = current.join(relative);
+            if has_runtime_script(&candidate) {
+                return Some(candidate);
+            }
+        }
+        let parent = current.parent()?;
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    None
+}
+
+/// The `victory-4gb` subtree in this repository, app resources, executable ancestors or the
+/// current directory. Compile-time manifest ancestors cover development builds.
+fn bundled_victory_checkout() -> Option<PathBuf> {
+    let mut starts = Vec::new();
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(folder) = executable.parent() {
+            starts.push(folder.to_path_buf());
+        }
+    }
+    if let Ok(working) = std::env::current_dir() {
+        starts.push(working);
+    }
+    starts.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    for start in starts {
+        if let Some(found) = checkout_near(&start, 6) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The bundled `victory-4gb` build when its runtime script and `victory.exe` exist, else a
+/// runnable home checkout; script-only candidates are kept for readiness only when no built
+/// checkout exists. `external_checkout` / `VICTORY_ROOT` wins over all.
+fn default_user_checkout() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    resolve_checkout(None, bundled_victory_checkout().as_deref(), &home)
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -2131,7 +2208,7 @@ pub fn launch_plan(request: &LaunchPlanRequest) -> Result<Value, LaunchPlanError
     });
     let profile = resolve_profile(profile_requested.as_deref(), &root, memory)?;
     environment.insert("VICTORY_SET".to_owned(), profile.clone());
-    // The installed victory-4gb build's Dathi profile owns its tuning; the old Mac-fork
+    // The bundled/installed victory-4gb build's Dathi profile owns its tuning; the old Mac-fork
     // "optimised" defaults would replace its VICTORY_LEAVE_OUT and other switches. Default such
     // a checkout to its profile unless the caller asks for another mode.
     let default_mode = if root.join("tools/macos/sets/dathi4gb.txt").is_file() {
@@ -2525,6 +2602,100 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn make_checkout(root: &Path, built: bool) {
+        let script = root.join("tools/macos/victory.sh");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        if built {
+            let executable = root.join("target/x86_64-pc-windows-gnullvm/release/victory.exe");
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(&executable, b"MZ\n").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            if built {
+                let executable = root.join("target/x86_64-pc-windows-gnullvm/release/victory.exe");
+                fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    fn make_runtime_checkout(root: &Path) {
+        make_checkout(root, true);
+    }
+
+    fn make_script_only_checkout(root: &Path) {
+        make_checkout(root, false);
+    }
+
+    #[test]
+    fn checkout_resolution_prefers_bundled_then_home_fallback() {
+        let temp = TempDir::new("checkout-order");
+        let home = temp.path().join("home");
+        let bundled = temp.path().join("repo/victory-4gb");
+        let fork = home.join("Documents/victory-4gb");
+        make_runtime_checkout(&bundled);
+        make_runtime_checkout(&fork);
+        assert_eq!(resolve_checkout(None, Some(&bundled), &home), bundled);
+        assert_eq!(
+            resolve_checkout(Some("/explicit/checkout"), Some(&bundled), &home),
+            PathBuf::from("/explicit/checkout")
+        );
+        assert_eq!(resolve_checkout(None, None, &home), fork);
+        let legacy_home = temp.path().join("legacy-home");
+        assert_eq!(
+            resolve_checkout(None, None, &legacy_home),
+            legacy_home.join("Documents/VIctory-macOS")
+        );
+        #[cfg(unix)]
+        {
+            let broken = temp.path().join("broken/victory-4gb");
+            fs::create_dir_all(broken.join("tools/macos")).unwrap();
+            fs::write(broken.join("tools/macos/victory.sh"), b"#!/bin/sh\n").unwrap();
+            assert_eq!(resolve_checkout(None, Some(&broken), &home), fork);
+        }
+    }
+
+    #[test]
+    fn built_bundled_checkout_shadows_script_only_and_home_checkout() {
+        let temp = TempDir::new("checkout-runnable");
+        let home = temp.path().join("home");
+        let bundled = temp.path().join("repo/victory-4gb");
+        let fork = home.join("Documents/victory-4gb");
+        make_script_only_checkout(&bundled);
+        make_runtime_checkout(&fork);
+        assert_eq!(
+            resolve_checkout(None, Some(&bundled), &home),
+            fork,
+            "a source-only bundled tree must not shadow a built home checkout"
+        );
+        assert_eq!(
+            resolve_checkout(None, Some(&bundled), &temp.path().join("empty-home")),
+            bundled,
+            "with no built checkout, readiness still sees the bundled tree"
+        );
+        make_runtime_checkout(&bundled);
+        assert_eq!(resolve_checkout(None, Some(&bundled), &home), bundled);
+    }
+
+    #[test]
+    fn bundled_checkout_discovery_walks_ancestors() {
+        let temp = TempDir::new("bundled-discovery");
+        let repo = temp.path().join("repo");
+        let release = repo.join("elvora-launcher/rust/target/release");
+        fs::create_dir_all(&release).unwrap();
+        let bundled = repo.join("victory-4gb");
+        make_runtime_checkout(&bundled);
+        assert_eq!(checkout_near(&release, 6), Some(bundled));
+        assert_eq!(checkout_near(&temp.path().join("elsewhere"), 3), None);
+        let resources = repo.join("Elvora.app/Contents/Resources");
+        let app_bundled = resources.join("victory-4gb");
+        make_runtime_checkout(&app_bundled);
+        assert_eq!(checkout_near(&resources, 3), Some(app_bundled));
     }
 
     #[test]

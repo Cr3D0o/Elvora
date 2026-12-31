@@ -1,0 +1,5 @@
+pressure,whole_copy_min_mib,slot_pool_cap,evict_after_ms,evict_most,trim_pools,runs,lists,commands,refs,payload_kib,payload_bytes
+NORMAL,16,8,none,0,false,0,16,4096,1024,256,262144
+ELEVATED,8,4,8000,8,false,0,8,2048,512,128,131072
+HIGH,4,2,1500,16,false,0,4,1024,256,64,65536
+CRITICAL,4,0,0,32,true,1,2,512,128,32,32768

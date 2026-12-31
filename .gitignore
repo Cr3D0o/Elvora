@@ -2,6 +2,7 @@
 elvora-launcher/.build/
 elvora-launcher/.swiftpm/
 elvora-launcher/rust/target/
+victory-4gb/target/
 elvora-launcher/dist/
 elvora-launcher/.release/
 .launcher-build.log

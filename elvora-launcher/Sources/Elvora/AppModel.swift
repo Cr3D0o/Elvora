@@ -2872,7 +2872,7 @@ final class AppModel: ObservableObject {
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
         case .xbox:
-            // Play starts the installed victory-4gb VORTEX runtime. A live session for this title
+            // Play starts the bundled (or installed) victory-4gb VORTEX runtime. A live session for this title
             // already returned above; a live session for another title blocks the launch.
             if xboxNative?.isLive == true {
                 show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill")

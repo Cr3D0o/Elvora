@@ -7,8 +7,8 @@ private enum XboxVXOutcome: Sendable {
     case failed(String)
 }
 
-/// Xbox Play through the launcher's VORTEX runtime: the installed Dathinel victory-4gb checkout,
-/// run as its own GPL process under Wine. One session at a time; the account picker gets Enter
+/// Xbox Play through the launcher's VORTEX runtime: the bundled victory-4gb runtime (or an
+/// explicit/user checkout), run as its own GPL process under Wine. One session at a time; the account picker gets Enter
 /// after the title asks for its user; Stop writes the quit file so the runtime exits cleanly.
 extension AppModel {
     /// Starts an Xbox title on VORTEX. Returns false when the launch was refused before starting.

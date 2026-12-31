@@ -1,0 +1,12 @@
+dataset,build,variant,metric,value,unit,notes
+Dathi v9 command timing,aa03d6a,VICTORY_GPU_TIMING=batch + VICTORY_TIMER_LOG=1,Total GPU commands,51.03,ms/frame,Ten stationary reports; instrumentation slows the run
+Dathi v9 command timing,aa03d6a,VICTORY_GPU_TIMING=batch + VICTORY_TIMER_LOG=1,Indirect commands,27.16,ms/frame,Ten stationary reports
+Dathi v9 command timing,aa03d6a,VICTORY_GPU_TIMING=batch + VICTORY_TIMER_LOG=1,Dispatch,19.01,ms/frame,Ten stationary reports
+Dathi v17 release,07b3fb6,"release, no captures",Frame time,62.4,ms/frame,"Stationary boat, next 49 intervals; average"
+Dathi v17 release,07b3fb6,"release, no captures",Submission preparation,49.4,ms/frame,Stationary boat; overlaps other tasks
+Dathi v17 release,07b3fb6,"release, no captures",Readback,12.3,ms/frame,Stationary boat; overlaps other tasks
+Dathi v17 release,07b3fb6,"release, no captures",Queue occupancy,95.6,%,Share of measured time
+Dathi v14 release,v14,"release, no captures",Submission preparation,50.9,ms/frame,Stationary boat; includes copies and texture work
+Dathi v14 release,v14,"release, no captures",Copies,15.7,ms/frame,Inside 50.9 ms preparation
+Dathi v14 release,v14,"release, no captures",Texture work,4.3,ms/frame,Inside 50.9 ms preparation
+Dathi v14 release,v14,"release, no captures",Queue occupancy,91.8,%,Share of measured time
