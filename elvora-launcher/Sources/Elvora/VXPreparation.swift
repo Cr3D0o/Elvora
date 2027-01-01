@@ -204,7 +204,7 @@ extension AppModel {
     func recordVXManifest(_ game: Game) {
         // The legacy pipeline-recording action is disabled; normal Xbox Play starts the VORTEX
         // runtime directly. Do not start the separate VIctory/Wine process from this panel.
-        show("Legacy VORTEX pipeline recording is disabled. Xbox Play starts the victory-4gb runtime directly.",
+        show("Legacy VORTEX pipeline recording is disabled. Xbox Play starts the VIctory runtime directly.",
              symbol: "xbox.logo")
     }
 
@@ -229,7 +229,7 @@ extension AppModel {
     /// The legacy warm action is disabled; normal Xbox Play starts the VORTEX runtime directly.
     func warmVXSelection(_ game: Game) {
         _ = game
-        show("Legacy VORTEX warm is disabled. Xbox Play starts the victory-4gb runtime directly.",
+        show("Legacy VORTEX warm is disabled. Xbox Play starts the VIctory runtime directly.",
              symbol: "xbox.logo")
     }
 
@@ -240,7 +240,7 @@ extension AppModel {
     /// The legacy host prebuild action is disabled; normal Xbox Play starts the VORTEX runtime directly.
     func prebuildVXSelection(_ game: Game) {
         _ = game
-        show("Legacy VORTEX host prebuild is disabled. Xbox Play starts the victory-4gb runtime directly.",
+        show("Legacy VORTEX host prebuild is disabled. Xbox Play starts the VIctory runtime directly.",
              symbol: "xbox.logo")
     }
 

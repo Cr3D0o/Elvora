@@ -32,9 +32,10 @@ One native macOS launcher with its own original Rust title, **Elvora: Open Road*
 Elvora is one macOS app. It ships **Elvora: Open Road**, an original top-down city-driving game
 written in Rust, and carries two console identities: **ARCANE** for PlayStation titles and
 **ARCANE · Xbox** for Xbox titles. ARCANE is the built-in native Rust engine and the custom built
-Rust Xbox launcher. Xbox Play also offers the VORTEX path, which runs the in-repository `victory-4gb`
-runtime as a separate GPL process under Wine/D3DMetal; [`victory-4gb/`](victory-4gb/) is part of
-this source repository, not an external checkout. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md).
+Rust Xbox launcher. Xbox Play also offers the VORTEX path, which runs the in-repository VIctory
+runtime as a separate GPL process under Wine/D3DMetal; [`elvora-launcher/rust/victory/`](elvora-launcher/rust/victory/)
+is part of this source repository and its Rust workspace, not an external checkout. See
+[GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md).
 (`VX` remains the internal code prefix and persisted key for the VORTEX path.)
 
 | | Part | What it does |
@@ -42,11 +43,11 @@ this source repository, not an external checkout. See [GTA VI on 4 GB cards](doc
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | 🏎 | **[Elvora: Open Road](#elvora-open-road)**, built in | An original native Rust title: a procedural neon city, arcade car physics, 12 beacons, HUD and minimap, all drawn by its own renderer, bitmap font and PNG writer. No third-party game assets or engines. It is first in the library and launches natively with Play, as Elvora's own built-in showcase instead of the external GTA VI / Americas path. |
 | ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. ARCANE has its own tested Metal window presenter and frame path for its own frames, but the current PlayStation play path still uses the relinker/MoltenVK bundle. |
-| 🎮 | **ARCANE · Xbox**, native Rust session launcher | The custom built Rust Xbox launcher. Play starts `arcane xbox-start <title> --execute 1000000 --session --window`, resumes guest state in 1,000,000-instruction slices, stops on request and shows the latest `PresentX` frame in a Metal window (older unconsumed frames may be dropped). A bounded `arcane xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. Elvora's launch exception permits this native session while compatibility is partial and the title may present no frame; it does not claim playability. Xbox Play also offers the in-repository `victory-4gb` VORTEX path under Wine/D3DMetal, a separate GPL process; see [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md). |
+| 🎮 | **ARCANE · Xbox**, native Rust session launcher | The custom built Rust Xbox launcher. Play starts `arcane xbox-start <title> --execute 1000000 --session --window`, resumes guest state in 1,000,000-instruction slices, stops on request and shows the latest `PresentX` frame in a Metal window (older unconsumed frames may be dropped). A bounded `arcane xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. Elvora's launch exception permits this native session while compatibility is partial and the title may present no frame; it does not claim playability. Xbox Play also offers the in-repository VIctory VORTEX path (`elvora-launcher/rust/victory/`) under Wine/D3DMetal, a separate GPL process; see [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md). |
 | ✨ | **ASTRIX Vision**, Rust frame generation | A native Rust Metal engine (`elvora-astrix`) owns the optical-flow and interpolation shaders, bounded texture pool, frame scheduling, GPU timing and scene/duplicate analysis. The Swift `AstrixVision` target keeps only the ScreenCaptureKit capture source and the Metal preview/controller UI. It is opt-in and off by default because it needs Screen Recording permission. |
 
 Everything in the launcher, Elvora: Open Road, ARCANE and the native Xbox session path is native:
-no Electron and no bundled Windows runtime binary. The optional VORTEX Xbox Play path drives the in-repository GPL `victory-4gb` source as a separate Wine process; it is not part of the native ARCANE
+no Electron and no bundled Windows runtime binary. The optional VORTEX Xbox Play path drives the in-repository GPL VIctory source (`elvora-launcher/rust/victory/`) as a separate Wine process; it is not part of the native ARCANE
 process. ARCANE has a genuine
 Metal-backed D3D12.X device, real buffer/texture resources,
 real DIRECT/COMPUTE/COPY command queues and genuine `MTLSharedEvent`-backed fences; the app-level
@@ -63,7 +64,7 @@ unimplemented, so no complete game frame is claimed.
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | Built-in title | **Playable.** **Elvora: Open Road** ships inside `Elvora.app` as a native Rust app bundle and works with no game files, Wine or VIctory. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; general command-list draw lowering, GFX10 shader translation, general RDNA decoding, parts of AVX-256 arithmetic and the full GDK surface are not implemented. |
-| ARCANE Xbox session | **Native Rust launcher, early.** Play starts `arcane xbox-start <title> --execute 1000000 --session --window`; the launcher owns start, streaming status, stop and quit, and the engine shows the latest `PresentX` frame in a Metal window. Elvora's native launch exception allows Play while compatibility is partial and the title may present no frame, so the session reports its exact stop instead of failing to launch. A separate bounded `xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. Xbox Play also offers the VORTEX path using the in-repository `victory-4gb` runtime (`victory-4gb/`, GPL-3.0-or-later) as a separate Wine process; Parts 9–10 reach the `Prestream` stage but still hit a title-generated-code access violation and Metal out-of-memory on this 8 GB Mac, so GTA VI is not playable there yet. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md). |
+| ARCANE Xbox session | **Native Rust launcher, early.** Play starts `arcane xbox-start <title> --execute 1000000 --session --window`; the launcher owns start, streaming status, stop and quit, and the engine shows the latest `PresentX` frame in a Metal window. Elvora's native launch exception allows Play while compatibility is partial and the title may present no frame, so the session reports its exact stop instead of failing to launch. A separate bounded `xbox-start` check without `--window` stays headless and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with 0 frames. Xbox Play also offers the VORTEX path using the in-repository VIctory runtime (`elvora-launcher/rust/victory/`, GPL-3.0-or-later) as a separate Wine process; Parts 9–10 reach the `Prestream` stage but still hit a title-generated-code access violation and Metal out-of-memory on this 8 GB Mac, so GTA VI is not playable there yet. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md). |
 | ASTRIX Vision | **Rust engine, opt-in.** `elvora-astrix` compiles the Metal kernels and runs the bounded frame-generation pipeline in Rust; its Swift host only captures a real game window and presents the returned textures. Off by default; no synthetic frames when capture is absent. |
 | Game compatibility | **Not claimed.** A real title still stops at an unsupported instruction, a guest breakpoint or an unbound library. |
 
@@ -75,7 +76,7 @@ PlayStation unlock/play path. Performance work is tracked in
 [docs/performance-lab.md](docs/performance-lab.md); this build has no measured GTA VI A/B run.
 Elvora: Open Road is now the built-in showcase instead of the external GTA VI / Americas
 path. User-supplied Xbox dumps are detected read-only. Xbox Play uses the VORTEX path with the
-in-repository `victory-4gb` runtime as a separate Wine/D3DMetal process (or a configured checkout
+in-repository VIctory runtime (`elvora-launcher/rust/victory/`) as a separate Wine/D3DMetal process (or a configured checkout
 set with `VICTORY_ROOT`); the native Rust ARCANE session remains the early native launch path.
 No complete game frame or full compatibility is claimed yet. See
 [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md).
@@ -130,10 +131,10 @@ partial and the title may present no frame. The exception never changes the comp
 title is rewritten only where clean-room Rust code exists; the proprietary GTA VI executable is
 never modified or reproduced, and unsupported code or imports stop with an exact report.
 
-## VORTEX Xbox Play (in-repository victory-4gb)
+## VORTEX Xbox Play (in-repository VIctory runtime)
 
 Elvora also offers Xbox Play through the VORTEX path: a separate Wine/D3DMetal process running
-the 4 GB runtime at [`victory-4gb/`](victory-4gb/). The launcher passes its profile and
+the 4 GB runtime at [`elvora-launcher/rust/victory/`](elvora-launcher/rust/victory/). The launcher passes its profile and
 tuning, confirms the one local player, and stops the process cleanly. The runtime source, switch
 sets and measurements are in this repository; a built in-repository checkout is preferred, and
 an existing configured checkout still works. A packaged `Elvora.app` does not ship Wine,
@@ -148,6 +149,7 @@ Apple silicon route, checkout lookup and the remaining world-load limit.
 - macOS 14+ on Apple silicon
 - Xcode 15+ / Swift 5.9+
 - Stable Rust (`rustup`)
+- Homebrew `llvm`, `lld` and `mingw-w64`, plus the `x86_64-pc-windows-gnullvm` Rust target, for the Windows VIctory runtime that `scripts/build-rust.sh` builds
 - `cmake` and `ninja` only if you build an external toolkit
 
 ### Launcher
@@ -162,14 +164,16 @@ scripts/bundle.sh             # build dist/Elvora.app
 ### The launcher's Rust workspace
 
 The ARCANE engine, the ASTRIX Vision engine (`elvora-astrix`), Elvora: Open Road, the read-only
-Xbox tools, the conversion backend and the unlock supervisor are crates of one workspace under
-`elvora-launcher/rust`. `scripts/build-rust.sh` builds the programs the app carries, including
-ASTRIX's static library and the original title.
+Xbox tools, the conversion backend, the unlock supervisor and the separate GPL VIctory runtime
+crates are members of one workspace under `elvora-launcher/rust`. The runtime keeps its own
+GPL-3.0-or-later metadata and cross-build directory `victory/target/`. `scripts/build-rust.sh`
+builds the programs the app carries, including ASTRIX's static library and the original title,
+and builds the Windows `victory.exe` runtime.
 
 ```sh
 cd elvora-launcher/rust
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo check --workspace --locked
 cargo run -q -p arcane -- hello
 cargo run -q -p arcane -- selftest
 cargo run --release -p xbox-detect --bin xbox-compat -- /path/to/dump
@@ -232,8 +236,9 @@ elvora-launcher/        the product: SwiftUI app and its one Rust workspace
   rust/titles/openroad/ original Rust title: Elvora: Open Road
   rust/krypta/          read-only game-processing toolkit
   rust/xbox/            read-only Xbox crates and tools (xbox-compat, xbox-stream, …)
+  rust/victory/         in-repository 4 GB VIctory runtime source (GPL-3.0-or-later, separate process;
+                        workspace member, cross-build in rust/victory/target/)
   scripts/              build, bundle and release
-victory-4gb/            in-repository 4 GB VIctory runtime source (GPL-3.0-or-later, separate process)
 patches/                game patch descriptors (data only)
 docs/                   design notes, runtime boundaries and investigations
 ```
@@ -248,8 +253,8 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
-| [docs/gta6-4gb-runtime.md](docs/gta6-4gb-runtime.md) | GTA VI on 4 GB cards: Windows Dathi v17 route, Elvora Xbox Play through the in-repository victory-4gb runtime, checkout lookup order and measured limits |
-| [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | Historical VORTEX identity, the external VIctory comparison and performance evidence; current VORTEX Xbox Play uses the in-repository victory-4gb runtime |
+| [docs/gta6-4gb-runtime.md](docs/gta6-4gb-runtime.md) | GTA VI on 4 GB cards: Windows Dathi v17 route, Elvora Xbox Play through the in-repository VIctory runtime (`elvora-launcher/rust/victory/`), checkout lookup order and measured limits |
+| [docs/vortex-engine-2026-12-07.md](docs/vortex-engine-2026-12-07.md) | Historical VORTEX identity, the external VIctory comparison and performance evidence; current VORTEX Xbox Play uses the in-repository VIctory runtime (`elvora-launcher/rust/victory/`) |
 | [elvora-launcher/rust/titles/openroad/README.md](elvora-launcher/rust/titles/openroad/README.md) | Elvora: Open Road: controls, headless rendering, PNG output and the original Rust title layout |
 | [docs/releases/0.14.0-rc.1.md](docs/releases/0.14.0-rc.1.md) | 0.14.0-rc.1 release notes: two-plane PresentX frames, window delivery, command-list and pipeline-state recording, native GFX10 stage decoding, GPU residency policy and PS5 pthread attributes |
 | [docs/releases/0.13.0-rc.1.md](docs/releases/0.13.0-rc.1.md) | 0.13.0-rc.1 release notes: native ARCANE Xbox Play only, logical frame clock and fatal worker wake-up, clean-room PS5 path and canary page, and Xbox memory benchmarks |
@@ -309,7 +314,7 @@ Elvora 0.15.0-rc.1 adds a disk-backed spill store on the Samsung T7 Shield (`/Vo
 
 Elvora 0.16.0-rc.1 gives the launcher's own memory back to the Mac before and during an Xbox game
 (`MemoryRelief.swift`: URL cache, decoded artwork and allocator pages), carries the bundled
-`victory-4gb` Part 10 runtime work (per-value fence producers, crash mapping/register diagnostics,
+bundled VIctory Part 10 runtime work (`elvora-launcher/rust/victory/`; per-value fence producers, crash mapping/register diagnostics,
 unified host+GPU card-target admission, Wine unit/bookkeeping validation suite), and passes `VICTORY_SWAP_OUT=1` on the
 8 GB ladder. GTA VI still stops in `Prestream` with a title `0xc0000005` and Metal OOM, so it is
 not playable on this 8 GB Mac. See [GTA VI on 4 GB cards](docs/gta6-4gb-runtime.md) and

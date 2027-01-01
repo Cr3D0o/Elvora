@@ -1,0 +1,15 @@
+[package]
+name = "victory-pe"
+description = "Read-only analysis of PE32+ images and COFF import libraries."
+version = "0.6.1"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+object.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

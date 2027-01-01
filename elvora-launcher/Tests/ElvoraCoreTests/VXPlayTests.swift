@@ -419,12 +419,14 @@ final class VXPlayTests: XCTestCase {
     }
 
     func testBundledCheckoutBeatsLegacyHomeAndExplicitBeatsBundled() throws {
-        let bundled = root.appendingPathComponent("bundled/victory-4gb", isDirectory: true)
+        let bundled = root.appendingPathComponent("bundled/elvora-launcher/rust/victory", isDirectory: true)
+        let legacyBundled = root.appendingPathComponent("legacy/victory-4gb", isDirectory: true)
         let home = root.appendingPathComponent("home", isDirectory: true)
         let fork = home.appendingPathComponent("Documents/victory-4gb", isDirectory: true)
         try makeCheckoutScript(at: bundled)
+        try makeCheckoutScript(at: legacyBundled)
         try makeCheckoutScript(at: fork)
-        let missing = root.appendingPathComponent("missing/victory-4gb", isDirectory: true)
+        let missing = root.appendingPathComponent("missing/elvora-launcher/rust/victory", isDirectory: true)
         XCTAssertEqual(
             VXPlay.resolvedUserCheckout(home: home, candidates: [missing, bundled], fileManager: manager).path,
             bundled.path
@@ -435,7 +437,12 @@ final class VXPlayTests: XCTestCase {
                                        candidates: [bundled], fileManager: manager).path,
             explicit.path
         )
-        let sourceOnly = root.appendingPathComponent("source-only/victory-4gb", isDirectory: true)
+        XCTAssertEqual(
+            VXPlay.resolvedUserCheckout(home: home, candidates: [legacyBundled], fileManager: manager).path,
+            legacyBundled.path,
+            "the legacy top-level victory-4gb checkout is still a runnable fallback"
+        )
+        let sourceOnly = root.appendingPathComponent("source-only/elvora-launcher/rust/victory", isDirectory: true)
         try makeCheckoutScript(at: sourceOnly, built: false)
         XCTAssertEqual(
             VXPlay.resolvedUserCheckout(home: home, candidates: [sourceOnly, bundled], fileManager: manager).path,
@@ -461,7 +468,7 @@ final class VXPlayTests: XCTestCase {
             VXPlay.resolvedUserCheckout(home: legacyHome, candidates: [], fileManager: manager).path,
             legacyHome.appendingPathComponent("Documents/VIctory-macOS", isDirectory: true).path
         )
-        let broken = root.appendingPathComponent("broken/victory-4gb", isDirectory: true)
+        let broken = root.appendingPathComponent("broken/elvora-launcher/rust/victory", isDirectory: true)
         let brokenScript = broken.appendingPathComponent("tools/macos/victory.sh")
         try manager.createDirectory(at: brokenScript.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "#!/bin/sh\n".write(to: brokenScript, atomically: true, encoding: .utf8)
@@ -470,6 +477,45 @@ final class VXPlayTests: XCTestCase {
             VXPlay.resolvedUserCheckout(home: home, candidates: [broken], fileManager: manager).path,
             fork.path
         )
+    }
+
+    func testBundledCheckoutDiscoveryFindsRepositoryRuntimeAndAppResources() throws {
+        let repo = root.appendingPathComponent("discovery/repo", isDirectory: true)
+        let release = repo.appendingPathComponent("elvora-launcher/rust/target/release", isDirectory: true)
+        try manager.createDirectory(at: release, withIntermediateDirectories: true)
+        let bundled = repo.appendingPathComponent("elvora-launcher/rust/victory", isDirectory: true)
+        let legacyBundled = repo.appendingPathComponent("victory-4gb", isDirectory: true)
+        try makeCheckoutScript(at: bundled)
+        try makeCheckoutScript(at: legacyBundled)
+
+        var repoCandidates: [URL] = []
+        VXPlay.addCheckoutCandidates(from: release, depth: 6, into: &repoCandidates)
+        let bundledPath = bundled.standardizedFileURL.path
+        let legacyPath = legacyBundled.standardizedFileURL.path
+        let bundledIndex = repoCandidates.firstIndex { $0.standardizedFileURL.path == bundledPath }
+        let legacyIndex = repoCandidates.firstIndex { $0.standardizedFileURL.path == legacyPath }
+        XCTAssertNotNil(bundledIndex, "the repository workspace path must be a bundled candidate")
+        XCTAssertNotNil(legacyIndex, "the legacy top-level checkout must remain a fallback")
+        if let bundledIndex, let legacyIndex {
+            XCTAssertLessThan(bundledIndex, legacyIndex)
+        }
+
+        let resources = repo.appendingPathComponent("Elvora.app/Contents/Resources", isDirectory: true)
+        let appBundled = resources.appendingPathComponent("victory", isDirectory: true)
+        let legacyAppBundled = resources.appendingPathComponent("victory-4gb", isDirectory: true)
+        try makeCheckoutScript(at: appBundled)
+        try makeCheckoutScript(at: legacyAppBundled)
+        var appCandidates: [URL] = []
+        VXPlay.addCheckoutCandidates(from: resources, depth: 3, into: &appCandidates)
+        let appPath = appBundled.standardizedFileURL.path
+        let legacyAppPath = legacyAppBundled.standardizedFileURL.path
+        let appIndex = appCandidates.firstIndex { $0.standardizedFileURL.path == appPath }
+        let legacyAppIndex = appCandidates.firstIndex { $0.standardizedFileURL.path == legacyAppPath }
+        XCTAssertNotNil(appIndex, "Resources/victory must be a bundled candidate")
+        XCTAssertNotNil(legacyAppIndex, "Resources/victory-4gb must remain a fallback")
+        if let appIndex, let legacyAppIndex {
+            XCTAssertLessThan(appIndex, legacyAppIndex)
+        }
     }
 
     func testVICTORYROOTSelectsTheOwnedRuntimeInsteadOfTheExternalCheckout() throws {

@@ -1,6 +1,6 @@
 import Foundation
 
-/// The VORTEX Xbox play path for an Xbox title: the bundled victory-4gb runtime (or an
+/// The VORTEX Xbox play path for an Xbox title: the bundled VIctory runtime (or an
 /// explicit/user checkout), started through its own `tools/macos/victory.sh` under CrossOver
 /// Wine and Apple's D3DMetal (or VIctory's own D3D12-on-Metal host when that Wine has it
 /// installed). The title still runs on VIctory's GPL runtime and Metal; no VIctory code is
@@ -15,8 +15,9 @@ public enum VXPlay {
     /// skips its own Cargo build. This is still a separate GPL runtime process under Wine.
     public static let runtimeSkipBuildKey = "VICTORY_SKIP_BUILD"
     /// The checkout the launcher drives: an explicit `externalCheckout`; else a built
-    /// bundled `victory-4gb` subtree in this repository or app resources; else a built
-    /// `~/Documents/victory-4gb`; else the older built `~/Documents/VIctory-macOS` checkout.
+    /// bundled `elvora-launcher/rust/victory` tree in this repository or `Resources/victory`
+    /// in app resources; else a built legacy `~/Documents/victory-4gb`; else the older built
+    /// `~/Documents/VIctory-macOS` checkout.
     /// When no checkout is built, the bundled script-only tree is still returned so readiness
     /// can name what is missing. `VICTORY_ROOT` / `ELVORA_VICTORY_ROOT` still wins inside the
     /// Rust backend.
@@ -66,11 +67,17 @@ public enum VXPlay {
                 "target/x86_64-pc-windows-gnullvm/release/victory.exe").path)
     }
 
-    private static func addCheckoutCandidates(from start: URL, depth: Int, into candidates: inout [URL]) {
+    static func addCheckoutCandidates(from start: URL, depth: Int, into candidates: inout [URL]) {
         var current = start.standardizedFileURL
         var seen = Set(candidates.map { $0.standardizedFileURL.path })
         for _ in 0..<depth {
-            for relative in ["victory-4gb", "Resources/victory-4gb"] {
+            for relative in [
+                "elvora-launcher/rust/victory",
+                "Resources/victory",
+                "victory",
+                "Resources/victory-4gb",
+                "victory-4gb",
+            ] {
                 let candidate = current.appendingPathComponent(relative, isDirectory: true).standardizedFileURL
                 if seen.insert(candidate.path).inserted {
                     candidates.append(candidate)
@@ -85,8 +92,10 @@ public enum VXPlay {
     private static func bundledUserCheckoutCandidates(fileManager: FileManager) -> [URL] {
         var candidates: [URL] = []
         if let resources = Bundle.main.resourceURL {
-            let candidate = resources.appendingPathComponent("victory-4gb", isDirectory: true).standardizedFileURL
-            if !candidates.contains(candidate) { candidates.append(candidate) }
+            for relative in ["victory", "victory-4gb"] {
+                let candidate = resources.appendingPathComponent(relative, isDirectory: true).standardizedFileURL
+                if !candidates.contains(candidate) { candidates.append(candidate) }
+            }
         }
         addCheckoutCandidates(from: Bundle.main.bundleURL, depth: 3, into: &candidates)
         if let executable = Bundle.main.executableURL {

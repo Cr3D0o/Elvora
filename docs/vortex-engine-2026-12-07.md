@@ -30,15 +30,17 @@ natively, that component is **ARCANE**, not VORTEX. VORTEX does not replace ARCA
 become a second native runtime.
 
 > Historical note: this page describes the repository on 7 December 2026. The 4 GB runtime
-> source is now in this repository at [`victory-4gb/`](../victory-4gb/), imported as a separate
-> GPL-3.0-or-later subtree; statements below that VIctory is not in this repository describe the
-> earlier state. See [GTA VI on 4 GB cards](gta6-4gb-runtime.md).
+> source is now in this repository at [`elvora-launcher/rust/victory/`](../elvora-launcher/rust/victory/),
+> as a member of Elvora's Rust workspace under GPL-3.0-or-later; statements below that VIctory is
+> not in this repository describe the earlier state. See [GTA VI on 4 GB cards](gta6-4gb-runtime.md).
 
-The boundary is deliberate: no VIctory crate is in Elvora's Cargo workspace or `Package.swift`,
-the runtime and its source are not copied into `Elvora.app` or this repository, and VORTEX drives
+The historical boundary was deliberate: no VIctory crate was in Elvora's Cargo workspace or
+`Package.swift`, the runtime and its source were not copied into `Elvora.app`, and VORTEX drove
 only the user's separate external VIctory checkout across a process boundary. VORTEX is an
 aggregation and control layer, not a combined work. The earlier vendored VIctory tree and
-`victory-bridge` were removed.
+`victory-bridge` were removed. The 4 GB runtime source now lives at
+`elvora-launcher/rust/victory/` as a separate GPL workspace member; it still runs as its own
+process and is not shipped in `Elvora.app`.
 
 ## 2. VORTEX vs VIctory: the new Elvora layer and the old external engine
 

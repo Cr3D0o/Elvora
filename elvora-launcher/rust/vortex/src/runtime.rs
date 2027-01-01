@@ -243,7 +243,11 @@ fn source_fingerprint(status: &str, top: &Path) -> String {
 }
 
 fn git_state(root: &Path) -> Option<(String, String, String)> {
-    let head = git_output(root, &["log", "-1", "--format=%H", "--", "."])?;
+    // Scope the commit and status to the runtime tree. Before the tree's first commit, fall back
+    // to HEAD so a newly moved or untracked working tree still matches victory.sh's manifest.
+    let head = git_output(root, &["log", "-1", "--format=%H", "--", "."])
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| git_output(root, &["rev-parse", "HEAD"]))?;
     let status = git_output(root, &["status", "--porcelain", "--", "."])?;
     let clean_head = head.trim().to_owned();
     if clean_head.is_empty() {

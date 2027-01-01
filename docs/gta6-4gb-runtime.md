@@ -1,16 +1,18 @@
-# GTA VI on 4 GB cards — the in-repository `victory-4gb` runtime
+# GTA VI on 4 GB cards — the in-repository VIctory runtime
 
 Elvora carries the 4 GB VIctory runtime in this repository at
-[`victory-4gb/`](../victory-4gb/). The former `Cr3D0o/victory-4gb` fork is
+[`elvora-launcher/rust/victory/`](../elvora-launcher/rust/victory/). The former
+`Cr3D0o/victory-4gb` fork and the old top-level `victory-4gb/` subtree are
 historical; the canonical home for the runtime source and its guideline is
-`Cr3D0o/Elvora`. The subtree was imported from commit `6660742` (the Part 9
-working tree) with its own `LICENSE`, docs, scripts and `tools/macos/` switch
-sets. No game data, executables, Wine prefixes, build output or user data are
-included.
+`Cr3D0o/Elvora`. The source is a member of Elvora's single Rust workspace
+(`elvora-launcher/rust/Cargo.toml`, shared lockfile) and keeps its own
+`LICENSE`, docs, scripts, `tools/macos/` switch sets and cross-build directory
+`elvora-launcher/rust/victory/target/`. No game data, executables, Wine
+prefixes, build output or user data are included.
 
-`victory-4gb` is a separate **GPL-3.0-or-later** work. Its `LICENSE` stays in
-the subtree and it runs as its own process, outside Elvora's Swift process; the
-Elvora Source-Available Licence does not replace the subtree's GPL licence.
+VIctory is a separate **GPL-3.0-or-later** work. Its `LICENSE` stays in the
+runtime tree and it runs as its own process, outside Elvora's Swift process; the
+Elvora Source-Available Licence does not replace the runtime's GPL licence.
 The proprietary GTA VI executable is never modified or reproduced.
 
 ## Two routes to GTA VI on a 4 GB card
@@ -22,7 +24,7 @@ SDK, Rust via rustup, and a Direct3D 12 GPU with Shader Model 6.6 mesh shaders.
 The pinned toolchain is Rust 1.98.1; omit `RUSTFLAGS` for a generic build.
 
 ```powershell
-cd victory-4gb
+cd elvora-launcher/rust/victory
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'   # used on the Ryzen test machine
 cargo build --release --locked -p victory
 $Game = 'D:\Games\MyDump\game_scarlett_master.exe'
@@ -38,21 +40,21 @@ Measured on an RTX 3050 Laptop 4 GB: **10.92 FPS** over 1,743 route frames
 and **16.02 FPS** over 4,042 stationary boat frames; only 86 of those 4,042
 stationary frames finished in 50 ms or less. The capture run measured 12.11
 FPS route and 14.95 FPS stationary. **The 20 FPS sustained target is not
-reached.** See [the runtime performance log](../victory-4gb/docs/PERFORMANCE.md)
+reached.** See [the runtime performance log](../elvora-launcher/rust/victory/docs/PERFORMANCE.md)
 for the measured windows and limits.
 
 ### 2. Apple silicon through Elvora's Xbox Play (VORTEX)
 
 Elvora's `XboxVXPlay.swift` starts an Xbox title through the VORTEX path, which
-runs `victory-4gb/tools/macos/victory.sh` as a separate Wine process under
+runs `elvora-launcher/rust/victory/tools/macos/victory.sh` as a separate Wine process under
 Apple's D3DMetal (or VIctory's own D3D12-on-Metal host when installed). The
 launcher gives back its own caches and allocator pages before and during the
 run (`MemoryRelief`), confirms the one local player on the account picker, and
 passes `VICTORY_SWAP_OUT=1` on the 8 GB ladder.
 
 - On an 8 GB Mac the default switch set is `16gb`
-  (`victory-4gb/tools/macos/sets/16gb.txt`); the
-  `victory-4gb/tools/macos/sets/dathi4gb.txt` marker tells the launcher this
+  (`elvora-launcher/rust/victory/tools/macos/sets/16gb.txt`); the
+  `elvora-launcher/rust/victory/tools/macos/sets/dathi4gb.txt` marker tells the launcher this
   checkout owns its Dathi tuning, so checkout mode is left in place unless
   another mode is requested.
 - Requirements outside this source tree: a CrossOver Wine build at
@@ -77,7 +79,7 @@ ignored, 0 failed.
 fence-producer tracking, crash-register/mapping diagnostics with a title
 filter re-entry guard, unified host+GPU admission held to the card target,
 zero texture-pool spares near/over pressure, and the 14-check
-`victory-4gb/tools/macos/validate-part10.sh` Wine unit/bookkeeping suite were
+`elvora-launcher/rust/victory/tools/macos/validate-part10.sh` Wine unit/bookkeeping suite were
 added. The suite passes **15/15 checks, 0 failed**; it does not create a live
 D3D12 device or submit a Metal command buffer, and WARP is unavailable so
 WARP-assisted indirect tests early-return. A new GTA VI direct
@@ -90,7 +92,7 @@ pulse had 1,208 draws, 1,048 dropped, 862 indirect, 3,348,352 KiB
 1,457 MB RAM short. **Part 10 does not progress beyond
 `Prestream` and is not acceptance-complete.** Full table, reproduction,
 metrics and limits are in
-[the runtime release status](../victory-4gb/docs/RELEASE_STATUS.md).
+[the runtime release status](../elvora-launcher/rust/victory/docs/RELEASE_STATUS.md).
 
 ## Checkout lookup order
 
@@ -98,11 +100,14 @@ The Swift `VXPlay` resolver chooses the checkout it passes to the Rust
 `vortex` backend in this order:
 
 1. An explicit `externalCheckout` passed by the caller.
-2. A runnable `victory-4gb/` checkout in this repository, found by walking
-   the launcher source, executable, app-resource and current-directory
-   ancestors for `victory-4gb/tools/macos/victory.sh`. Runnable means the
+2. A runnable runtime checkout in this repository, found by walking the
+   launcher source, executable, app-resource and current-directory ancestors
+   for `elvora-launcher/rust/victory/tools/macos/victory.sh` (or the relative
+   `victory/` candidate when walking from `elvora-launcher/rust`). App
+   resources look for `Resources/victory/`; the old `victory-4gb/` and
+   `Resources/victory-4gb/` names remain legacy fallbacks. Runnable means the
    script is executable **and** `target/x86_64-pc-windows-gnullvm/release/victory.exe`
-   exists; the source-only subtree must not shadow a configured checkout.
+   exists; the source-only tree must not shadow a configured checkout.
 3. A runnable `~/Documents/victory-4gb`, then a runnable
    `~/Documents/VIctory-macOS` checkout.
 4. If no checkout is built, the first bundled tree with an executable
@@ -122,16 +127,16 @@ existing configured checkout for the VORTEX route.
 
 ## Build, setup and more documentation
 
-- [Bundled runtime README](../victory-4gb/README.md) — quick start, profiles,
+- [Bundled runtime README](../elvora-launcher/rust/victory/README.md) — quick start, profiles,
   live monitor and architecture links.
-- [Runtime release status](../victory-4gb/docs/RELEASE_STATUS.md) — Part 8–10
+- [Runtime release status](../elvora-launcher/rust/victory/docs/RELEASE_STATUS.md) — Part 8–10
   release evidence and Part 9 limits.
-- [Runtime performance](../victory-4gb/docs/PERFORMANCE.md) — Dathi v17 and
+- [Runtime performance](../elvora-launcher/rust/victory/docs/PERFORMANCE.md) — Dathi v17 and
   Parts 3–9 measurements.
-- [macOS switch sets](../victory-4gb/tools/macos/sets) — `16gb.txt`,
+- [macOS switch sets](../elvora-launcher/rust/victory/tools/macos/sets) — `16gb.txt`,
   `dathi4gb.txt` and other profiles.
-- [Windows 4 GB launcher](../victory-4gb/scripts/play-4gb.ps1) and
-  [Launch-4GB.cmd](../victory-4gb/Launch-4GB.cmd).
+- [Windows 4 GB launcher](../elvora-launcher/rust/victory/scripts/play-4gb.ps1) and
+  [Launch-4GB.cmd](../elvora-launcher/rust/victory/Launch-4GB.cmd).
 
-Build products stay under `victory-4gb/target/` (ignored). Do not commit game
+Build products stay under `elvora-launcher/rust/victory/target/` (ignored). Do not commit game
 files, dumps, screenshots, captures, Wine prefixes or saves.

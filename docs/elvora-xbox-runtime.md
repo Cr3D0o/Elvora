@@ -365,7 +365,7 @@ library instead of being skipped:
   derived from the image (base, entry, size), so the same dump in two folders is one game. It is
   never treated as a PS5 dump: the branch only runs when there is no `eboot.bin`.
 - `GameState.xbox` shows it with an Xbox mark in the grid. Xbox Play starts the VORTEX path using
-  the in-repository `victory-4gb` runtime as a separate Wine/D3DMetal process (or an existing
+  the in-repository VIctory runtime (`elvora-launcher/rust/victory/`) as a separate Wine/D3DMetal process (or an existing
   configured checkout; see [GTA VI on 4 GB cards](gta6-4gb-runtime.md)). The native Rust ARCANE
   session (`arcane xbox-start <title> --execute 1000000 --session --window`) remains the early
   native launch path: it streams status, shows the latest `PresentX` frame in a Metal window

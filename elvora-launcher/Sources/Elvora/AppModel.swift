@@ -233,7 +233,7 @@ struct XboxNativeState: Equatable {
     var isLive: Bool { phase == .starting || phase == .running || phase == .stopping }
 }
 
-/// One run of VORTEX on an Xbox title: the separate GPL victory-4gb process under Wine.
+/// One run of VORTEX on an Xbox title: the separate GPL VIctory process under Wine.
 struct XboxVXState: Equatable {
     enum Phase: Equatable {
         case starting, running, stopping, stopped, failed
@@ -672,7 +672,7 @@ final class AppModel: ObservableObject {
     private var xboxNativeTask: Task<Void, Never>?
     /// The native session child's process ID for the local control snapshot.
     var xboxNativeProcessIdentifier: Int32? { xboxNativeRun?.processIdentifier }
-    /// The live VORTEX/victory-4gb Xbox Play session: a separate GPL process under Wine.
+    /// The live VORTEX Xbox Play session: a separate GPL VIctory process under Wine.
     @Published var xboxVX: XboxVXState?
     var xboxVXSession: VXPlay.Session?
     var xboxVXTask: Task<Void, Never>?
@@ -1967,7 +1967,7 @@ final class AppModel: ObservableObject {
             case .stopped, .failed: break
             }
         }
-        // A live VORTEX (victory-4gb) session is the game's state the same way.
+        // A live VORTEX session is the game's state the same way.
         if let vx = xboxVX, vx.gameID == game.id {
             switch vx.phase {
             case .starting: return .starting
@@ -2872,7 +2872,7 @@ final class AppModel: ObservableObject {
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
         case .xbox:
-            // Play starts the bundled (or installed) victory-4gb VORTEX runtime. A live session for this title
+            // Play starts the bundled (or installed) VIctory VORTEX runtime. A live session for this title
             // already returned above; a live session for another title blocks the launch.
             if xboxNative?.isLive == true {
                 show(T.text(.xboxPlayNativeAlreadyRunning), symbol: "exclamationmark.triangle.fill")

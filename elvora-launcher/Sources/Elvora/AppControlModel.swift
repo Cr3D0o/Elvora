@@ -125,7 +125,7 @@ extension AppModel {
             guard !game.isDecoy else {
                 return AppControlReply(success: false, error: "This is a decoy build and cannot be launched.")
             }
-            // Xbox titles use the bundled (or installed) victory-4gb VORTEX runtime. A title without an Xbox
+            // Xbox titles use the bundled (or installed) VIctory VORTEX runtime. A title without an Xbox
             // image falls back to the native ARCANE launch when that is allowed.
             if game.executable == .xbox {
                 if game.xbox != nil {

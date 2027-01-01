@@ -1,0 +1,20 @@
+[package]
+name = "victory-pipeline"
+description = "Offline conversion of user-supplied game data into host formats, with a content-addressed cache."
+version = "0.6.1"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+victory-core.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

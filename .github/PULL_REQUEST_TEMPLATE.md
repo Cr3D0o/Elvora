@@ -6,8 +6,8 @@
 
 <!-- Commands you ran and what they printed. Say plainly what was not tested. -->
 
-- [ ] `cd elvora-launcher/rust && cargo test --workspace`
-- [ ] `cd elvora-launcher/rust && cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] `cd elvora-launcher/rust && cargo test --workspace --locked`
+- [ ] `cd elvora-launcher/rust && cargo check --workspace --locked`
 - [ ] `cd elvora-launcher && swift test --filter ElvoraTests`
 - [ ] Not applicable / explained below
 
